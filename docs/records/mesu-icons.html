@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Icons for Mesu</title>
-<link rel="icon" href="assets/mesu-blue.svg">
+<link rel="icon" href="assets/utils-tiles.svg">
 <link rel="stylesheet" href="../shared/globals.css">
 <script src="../shared/doc.js"></script>
 <style>
@@ -66,11 +66,11 @@ main.doc .icon-card h4 { margin: 12px 0 2px; }
 <main class="doc">
 <header class="doc-head">
   <h1>Icons for Mesu</h1>
-  <p class="byline">31 December 2026. None is chosen yet.</p>
+  <p class="byline">31 December 2026. The program keeps Tiles.</p>
 </header>
 
-<p>The app is now called Mesu, after メス, the Japanese word for a surgeon's knife. Here are five drawings for it. Until one is
-chosen, the program keeps <a href="icons.html#utils-tiles">Tiles</a>.</p>
+<p>The app is now called Mesu, after メス, the Japanese word for a surgeon's knife. Here are five drawings that were
+proposed for it. None of them is in use: the program keeps <a href="icons.html#utils-tiles">Tiles</a>.</p>
 
 <h2>Try them</h2>
 <p>Choose one. The window and the bars below show it at the size that it has in use.</p>
@@ -146,8 +146,8 @@ chosen, the program keeps <a href="icons.html#utils-tiles">Tiles</a>.</p>
 </ul>
 
 <h2>How they are drawn</h2>
-<p>Each icon has 16 rows of 16 square pixels, and the five colours of <a href="icons.html">the first record of the icons</a>. The
-chosen one goes into <code>src/ui/icon.blood</code>, and <code>src/tools/icon.py</code> makes the file for Windows from it.</p>
+<p>Each icon has 16 rows of 16 square pixels, and the five colours of <a href="icons.html">the first record of the icons</a>. To
+use one, put its rows into <code>src/ui/icon.blood</code>. Then <code>src/tools/icon.py</code> makes the file for Windows from it.</p>
 <div class="table-wrap"><table>
 <thead><tr><th>Letter</th><th>Colour</th><th>In the SVG</th><th>Used for</th></tr></thead>
 <tbody>
@@ -159,6 +159,9 @@ chosen one goes into <code>src/ui/icon.blood</code>, and <code>src/tools/icon.py
 </tbody>
 </table></div>
 <p>The SVG files name their colours in hex, because many programs that open SVG files do not read <code>oklch()</code>.</p>
+
+<h2>Decision</h2>
+<p><a href="icons.html#utils-tiles">Tiles</a> stays the icon of the program. The new name did not change that.</p>
 </main>
 <script>
 (() => {

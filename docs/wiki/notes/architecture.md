@@ -82,7 +82,7 @@ All icons are 16 rows of 16 square pixels, written as text. `ui/icon.blood` has 
 `tools/icon.py` makes the file for Windows from it. Run that tool again after a change of the drawing. The icons of the
 tools are in a file of their own, because `icon.py` takes every row that it finds in `icon.blood`. The other proposals
 are in [the first record of the icons](../../records/icons.html), and five scalpels are in
-[the record for Mesu](../../records/mesu-icons.html).
+[the record for Mesu](../../records/mesu-icons.html). The person kept Tiles.
 
 ## Name
 
