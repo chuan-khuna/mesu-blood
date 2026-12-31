@@ -1,4 +1,4 @@
-/// The icon of the app: a tile for each tool, and one that falls into loose pixels. This is its only drawing. The
+/// The icon of the app: a scalpel, which is what its name means, and a drop of blood. This is its only drawing. The
 /// title strip shows it, and `tools/icon.py` makes `assets/mesu.ico` from it, for Explorer.
 namespace mesu
 
@@ -6,23 +6,23 @@ namespace mesu
 pub const ICON: [str; 16] = [
     ".kkkkkkkkkkkkkk.",
     "kkkkkkkkkkkkkkkk",
-    "kkhhhhkhhhhhhhkk",
-    "kkmmmmkmmmmmmmkk",
-    "kkmmmmkmmmmmmmkk",
-    "kkmmmmkmmmmmmmkk",
-    "kkmmmmkkkkkkkkkk",
-    "kkmmmmkaaaaaaakk",
-    "kkmmmmkaaaaakakk",
-    "kkmmmmkaaakakakk",
-    "kkmmmmkaakakakkk",
-    "kkmmmmkakakakkkk",
-    "kkmmmmkakkkkkkak",
-    "kkllllkkkakkakkk",
-    "kkkkkkkkkkkkkkkk",
+    "kkkkkkkkkkkkmmkk",
+    "kkkkkkkkkkkmmlkk",
+    "kkkkkkkkkkmmlkkk",
+    "kkkkkkkkkmmlkkkk",
+    "kkkkkkkkmmlkkkkk",
+    "kkkkkkkllkkkkkkk",
+    "kkkkkkmhkkkkkkkk",
+    "kkkkkmhhkkkakkkk",
+    "kkkkmhhhkkaaakkk",
+    "kkkmhhhkkkaaakkk",
+    "kkkmhhkkkaaaaakk",
+    "kkhhkkkkkahaaakk",
+    "kkkkkkkkkkaaakkk",
     ".kkkkkkkkkkkkkk.",
 ]
 
-/// The ground, the tiles, their lit and their dark edges, and the tile that falls apart.
+/// The ground, the handle and the back of the blade, the edge of the blade, the shade, and the drop.
 priv const ICON_COLORS: [(str, u32); 5] = [("k", 0x0b121c), ("m", 0x6ea8fe), ("h", 0xb8d4ff), ("l", 0x3f74c9), ("a", 0x5fd4e6)]
 
 /// The colour of a letter of `ICON`.
