@@ -26,6 +26,11 @@ change in the code.
 - **Blood's `image` reads and writes pictures, and Windows reads the rest**, above all AVIF. AVIF needs the AV1
   extension. Very small AVIF pictures (8 by 6) fail there too.
 - **A conversion that fails keeps the original file**, and the window says so. Animations count as failed.
+- **Retries wait 1, 2, 4 .. 30 seconds**, less up to half at random, so that images that failed together do not
+  come back together. `Retry-After` is added in front. Above 60 seconds the image fails and says how long the
+  server asks to wait. Only what may work later is tried again: no answer, a lost connection, and HTTP 408, 425,
+  429, 500, 502, 503, 504 and from 520 on. `http.Client.Retry` is not used, because it can neither report the
+  wait to the window nor end it when the person clicks Stop.
 - **The bytes decide the format**, not the link or the content type. Only known image endings are ever written.
 - **The box for links is our own editor** (`ui/sheet.blood`). `v.field` in Blood's `ui` flattens line breaks, and
   `v.editor` does not process typing on Windows.
@@ -60,6 +65,8 @@ rounded to whole pixels, so that the pattern stays sharp at any scale.
 
 ## Pitfalls in Blood 0.0.27
 
+- `http` reports a connection that ends in the middle of a body as `ResponseError.Malformed`, not as a lost
+  connection, and `ClientError.is_retryable` says no to it.
 - `std.text.ascii_lower_str` can return a view of its argument. Clone a slice before the call.
 - `.clone()` on a `view str` gives another view. `.to_owned()` gives a copy.
 - A `priv layer` is visible only in its own file. A script that two test files share must be `pub`.

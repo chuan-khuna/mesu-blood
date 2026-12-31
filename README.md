@@ -12,9 +12,12 @@ Saves the images behind a list of links. It is a window for Windows, written in
 
 The images go into `downloads\yyyy-mm-dd-hhmm\` beside the program. Two runs in one minute share a folder.
 
-- Five images download at the same time. The settings button at the top changes that, and the JPEG quality.
+- Five images download at the same time. The settings button at the top changes that, the number of
+  retries and the JPEG quality.
 - A red line in the box is not a link. The run skips it, and it skips repeated links.
 - A file never replaces another one. A second `photo.jpg` becomes `photo-2.jpg`.
+- When the connection is lost or a server is busy, the program tries again, normally three times. It waits longer
+  before each retry, and as long as the server asks, up to a minute.
 - The **Failed** tab tells why an image was not saved, and can try it again.
 - Animations and files that Windows cannot read are not converted. They stay as they came.
 - To convert AVIF, Windows needs its AV1 extension, which Windows 11 normally has.

@@ -232,6 +232,16 @@ test "the run shows what downloads, what is saved and what failed" {
     assert p.shows("Every image is saved.") && p.s.saved.len() == 3
 }
 
+test "an image that waits for a retry says so in its place" {
+    let p = running(2)
+    p.run(.FileWaits { item: item(0), retry: Retry { number: 1, most: 3, seconds: 4 } })
+    assert p.shows("Retry 1 of 3 in 4 s")
+    p.run(.FileWaits { item: item(0), retry: Retry { number: 1, most: 3, seconds: 0 } })
+    assert p.shows("Retry 1 of 3") && !p.shows(" in 4 s") && p.s.transfers.len() == 1
+    p.run(.FileStarted { item: item(0), total: .Some(2_000_000) })
+    assert p.shows("0.0 of 2.0 MB") && !p.shows("Retry 1 of 3")
+}
+
 test "a click opens a picture, but shows a drawing in its folder" {
     let p = running(2)
     p.run(file_saved(0))
@@ -303,12 +313,13 @@ test "the settings are remembered at once and count for the next run" {
     p.click("Settings")
     assert p.shows("Images at the same time") && p.ses.scene.focused() == at_once_id(5)
     p.click("10")
+    p.click("0")
     p.click("75")
-    assert p.asked == [Ask.Remember { choice: .AtOnce(10) }, Ask.Remember { choice: .JpegQuality(75) }]
+    assert p.asked == [Ask.Remember { choice: .AtOnce(10) }, Ask.Remember { choice: .Retries(0) }, Ask.Remember { choice: .JpegQuality(75) }]
     p.key(.Escape)
     assert !p.shows("Images at the same time") && p.ses.scene.focused() == settings_button_id()
     p.click("Start")
-    assert p.jobs()[0].choices == Choices { at_once: 10, jpeg_quality: 75 }
+    assert p.jobs()[0].choices == Choices { at_once: 10, retries: 0, jpeg_quality: 75 }
 }
 
 test "the settings button is where Windows leaves the pointer to it, and the list ends above the edge" {

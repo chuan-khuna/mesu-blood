@@ -11,18 +11,22 @@ pub layer Web: http.Client needs { std.sys.Fs } {
         let id = opened.fetch_add(1, .Relaxed) + 1
         std.sys.Fs.write("D:\\asked\\$id", std.bytes.of_str(link)) catch { std.sys.IoError { .. } => fail refused(link, .Cancelled) }
         if link.contains("offline") { fail refused(link, .Connect { detail: "the script says so" }) }
-        let status: u16 = if link.contains("missing") { 404 } else if link.contains("busy") && id == 1 { 503 } else { 200 }
+        let status: u16 = if link.contains("missing") { 404 } else if link.contains("busy") && id == 1 { 503 } else if link.contains("later") && id == 1 || link.contains("tomorrow") { 429 } else { 200 }
         let kind: u32 = 9
         for i in 0..KINDS.len() { if link.contains(KINDS[i]) { kind = i.to_u32() } }
         let headers = http.ClientHeaders.new()
         if kind == 0 { headers.append("content-type", "text/html") ?? () }
         if kind == 3 { headers.append("content-length", "100") ?? () }
+        if link.contains("later") { headers.append("retry-after", "20") ?? () }
+        if link.contains("tomorrow") { headers.append("retry-after", "86400") ?? () }
         http.OpenedResponse.new(status, headers, http.BodyHandle.mint(cap, id * 10 + kind, 1))
     }
     fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
         let _ = max_bytes
         let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else { fail refused("", .Cancelled) }
         let kind = slot % 10
+        // The real client says this when the connection ends too early.
+        if kind == 5 { fail .Response { method: .Get, url: "", status: 200, headers: http.ClientHeaders.new(), body: [], kind: .Malformed { detail: "cut" } } }
         let data: Vec<u8> = match kind {
             0 => std.bytes.of_str("<!doctype html>")
             1 => std.bytes.of_str("RIFF1234WEBPVP8 ")
@@ -38,7 +42,7 @@ pub layer Web: http.Client needs { std.sys.Fs } {
     }
 }
 
-priv const KINDS: [str; 5] = ["page", "webp", "strange", "cut", "endless"]
+priv const KINDS: [str; 6] = ["page", "webp", "strange", "cut", "endless", "broken"]
 
 priv fn refused(url: str, move kind: http.RequestError) -> http.ClientError { .Request { method: .Get, url: url.clone(), kind } }
 /// Plays the codecs, which know every WebP file but the odd one.
@@ -77,8 +81,17 @@ priv fn Seen.reasons(s: Seen) -> Vec<str> {
     out
 }
 
+/// The numbers of the retries, each with the seconds before it.
+priv fn Seen.waits(s: Seen) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for e in s.events {
+        if e is .FileWaits { retry, .. } && (out.is_empty() || out[out.len() - 1].0 != retry.number) { out.push((retry.number, retry.seconds)) }
+    }
+    out
+}
+
 /// Runs a job until the run returns. Asks for `retries` retries when it has ended.
-priv fn play(links: Vec<str>, convert: Convert = .Keep, retries: u64 = 0) -> Seen needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn play(links: Vec<str>, convert: Convert = .Keep, retries: u64 = 0) -> Seen needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("D:\\asked")?
     let seen = Seen {}
     let commands = std.sync.Channel.new<Command>(0)
@@ -111,7 +124,7 @@ priv fn play(links: Vec<str>, convert: Convert = .Keep, retries: u64 = 0) -> See
 
 test "a run saves each image under its own name, in a folder with the date and time" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
             provide { Web, Pictures.Script } {
                 let seen = play(["https://a.com/1.jpg", "https://a.com/x/1.jpg", "https://a.com/2"])?
                 assert seen.files == ["1-2.jpg", "1.jpg", "2.jpg"]
@@ -126,7 +139,7 @@ test "a run saves each image under its own name, in a folder with the date and t
 
 test "a second run in the same minute keeps the files of the first" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
             provide { Web, Pictures.Script } {
                 let _ = play(["https://a.com/1.jpg"])?
                 // Both runs are in one folder, or in two when the minute has just changed.
@@ -138,7 +151,7 @@ test "a second run in the same minute keeps the files of the first" {
 
 test "images that fail are told with a reason and leave no file" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
             provide { Web, Pictures.Script } {
                 let seen = play(["https://a.com/missing.jpg", "https://a.com/page.jpg", "https://a.com/offline.jpg", "https://a.com/ok.jpg"])?
                 assert seen.files == ["ok.jpg"]
@@ -154,7 +167,7 @@ test "images that fail are told with a reason and leave no file" {
 
 test "a busy server is asked again" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
             provide { Web, Pictures.Script } {
                 let seen = play(["https://a.com/busy.jpg"])?
                 assert seen.files == ["busy.jpg"] && seen.asked == 2
@@ -163,13 +176,52 @@ test "a busy server is asked again" {
     }
 }
 
+test "each retry waits longer, and part of the wait is chance" {
+    for (number, longest) in [(1u64, 1_000u64), (2, 2_000), (3, 4_000), (5, 16_000), (6, 30_000), (10, 30_000)] {
+        assert backoff_ms(number, 0) == longest
+        for chance in [1u64, 777, 123_456_789, std.u64.MAX] {
+            let ms = backoff_ms(number, chance)
+            assert ms >= longest / 2 && ms <= longest
+        }
+    }
+}
+
+test "a server that says when to come back is asked no earlier" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+            provide { Web, Pictures.Script } {
+                let seen = play(["https://a.com/later.jpg"])?
+                assert seen.files == ["later.jpg"] && seen.asked == 2
+                assert seen.waits() == [(1, 21)]
+                assert std.sys.Clock.now() >= 20_500_000_000
+            }
+        }
+    }
+}
+
+test "a server that asks for a long wait is not waited for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+            provide { Web, Pictures.Script } {
+                let seen = play(["https://a.com/tomorrow.jpg"])?
+                assert seen.asked == 1 && seen.waits().is_empty()
+                assert seen.reasons() == ["The server gets too many requests (HTTP 429). It asks to wait 24 hours."]
+            }
+        }
+    }
+}
+
 test "a file that never arrives whole is not kept" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
             provide { Web, Pictures.Script } {
-                let seen = play(["https://a.com/cut.jpg"])?
-                assert seen.files.is_empty() && seen.asked == 3
-                assert seen.reasons() == ["The connection was lost."]
+                for link in ["https://a.com/cut.jpg", "https://a.com/broken.jpg"] {
+                    let seen = play([link.clone()])?
+                    assert seen.files.is_empty()
+                    assert seen.reasons() == ["The connection was lost."]
+                    let waits = seen.waits()
+                    assert waits.len() == 3 && waits[0].1 == 1 && waits[1].1 <= 2 && waits[2].1 <= 4 && waits[2].1 >= 2
+                }
             }
         }
     }
@@ -177,7 +229,7 @@ test "a file that never arrives whole is not kept" {
 
 test "WebP files stay as they are unless the person wants another format" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
             provide { Web, Pictures.Script } {
                 assert play(["https://a.com/a.webp"])?.files == ["a.webp"]
                 assert play(["https://a.com/b.webp", "https://a.com/c.jpg"], .Jpeg)?.files == ["a.webp", "b.jpg", "c.jpg"]
@@ -189,7 +241,7 @@ test "WebP files stay as they are unless the person wants another format" {
 
 test "a file that cannot be converted is kept as it came" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
             provide { Web, Pictures.Script } {
                 let seen = play(["https://a.com/strange"], .Png)?
                 assert seen.files == ["strange.webp"]
@@ -201,7 +253,7 @@ test "a file that cannot be converted is kept as it came" {
 
 test "a stop drops what is not complete" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
             provide { Web, Pictures.Script } {
                 let seen = play(["https://a.com/endless.jpg"])?
                 assert seen.files.is_empty()
@@ -213,7 +265,7 @@ test "a stop drops what is not complete" {
 
 test "a retry takes only the images that failed" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        provide { std.sys.MemFs } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
             provide { Web, Pictures.Script } {
                 let seen = play(["https://a.com/ok.jpg", "https://a.com/missing.jpg"], .Keep, 1)?
                 assert seen.asked == 3 && seen.ends() == 2

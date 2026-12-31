@@ -24,6 +24,8 @@ pub struct Transfer {
     pub item: Item
     pub received: u64
     pub total: Option<u64>
+    /// Set while it waits for another try.
+    pub retry: Option<Retry> = .None
 }
 
 @derive(Copy, Eq)
@@ -500,9 +502,10 @@ priv fn State.hear(mut s: State, event: Event, mut cmds: ui.Cmds<Msg>) {
     match event {
         .FolderMade { folder } => { s.folder = folder.clone() }
         .FileStarted { item, total } => {
-            let t = Transfer { item: item.clone(), received: 0, total }
-            let place = s.place_of(item.number) ?? (s.free_place() ?? s.transfers.len())
-            if place < s.transfers.len() { s.transfers[place] = .Some(t) } else { s.transfers.push(.Some(t)) }
+            s.put(Transfer { item: item.clone(), received: 0, total })
+        }
+        .FileWaits { item, retry } => {
+            s.put(Transfer { item: item.clone(), received: 0, total: .None, retry: .Some(retry) })
         }
         .BytesReceived { number, received, total } => {
             if s.place_of(number) is .Some(place) && s.transfers[place] is .Some(t) {
@@ -546,6 +549,12 @@ priv fn State.place_of(s: State, number: u64) -> Option<u64> {
 priv fn State.free_place(s: State) -> Option<u64> {
     for i in 0..s.transfers.len() { if s.transfers[i].is_none() { return .Some(i) } }
     .None
+}
+
+/// Shows a transfer where its image was before, or in a free place.
+priv fn State.put(mut s: State, move t: Transfer) {
+    let place = s.place_of(t.item.number) ?? (s.free_place() ?? s.transfers.len())
+    if place < s.transfers.len() { s.transfers[place] = .Some(t) } else { s.transfers.push(.Some(t)) }
 }
 
 priv fn State.clear_place(mut s: State, number: u64) {

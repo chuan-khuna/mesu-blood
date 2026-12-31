@@ -55,6 +55,8 @@ pub enum Event {
     FolderMade { folder: str }
     FileStarted { item: Item, total: Option<u64> }
     BytesReceived { number: u64, received: u64, total: Option<u64> }
+    /// The last try failed, and the next one begins after `retry.seconds`. Comes again each second, down to 0.
+    FileWaits { item: Item, retry: Retry }
     /// `not_converted` tells that the file should have another format, and that Windows could not make it.
     FileFinished { item: Item, path: str, bytes: u64, not_converted: bool }
     FileFailed { failed: FailedFile }
@@ -62,10 +64,22 @@ pub enum Event {
     RunEnded { outcome: Outcome }
 }
 
-/// How often a request that may work later is sent again.
-priv const RETRIES: u64 = 2
+/// A download that is tried again.
+@derive(Copy, Eq, Show)
+pub struct Retry {
+    /// From 1 to `most`.
+    pub number: u64
+    pub most: u64
+    /// The time left until it begins.
+    pub seconds: u64
+}
+
+/// The wait before the first retry. Each one after that waits twice as long as the one before.
+priv const FIRST_WAIT_MS: u64 = 1_000
+priv const LONGEST_WAIT_MS: u64 = 30_000
+/// When a server asks for a longer wait than this, the image fails, and the person decides when to try again.
+priv const MOST_ASKED_MS: u64 = 60_000
 priv const CHUNK: u64 = 64 * 1024
-priv const SECOND: i64 = 1_000_000_000
 /// The longest time for which a stop goes unread while a download waits to try again.
 priv const NAP: std.time.Duration = std.time.millis(100)
 
@@ -129,17 +143,19 @@ priv enum Attempt {
     Complete { ending: str, bytes: u64 }
     /// The same request may work later.
     Lost { reason: str }
+    /// The same, and the server asks to wait for so long. 0 when it does not say.
+    Busy { reason: str, asked_ms: u64 }
     Refused { reason: str }
     Interrupted
 }
 
 /// Downloads every image of `job`. The caller must keep receiving events, because a full channel makes the run
 /// wait. Close `commands` when there is nothing left to ask.
-pub fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>) needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>) needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     provide { LiveFront(commands, events) } { go(job) }
 }
 
-priv fn go(job: Job) needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Front } {
+priv fn go(job: Job) needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Front } {
     let folder = in_folder(job.downloads, folder_name(std.sys.Clock.wall()))
     let taken: Set<str> = Set.new()
     try {
@@ -192,7 +208,7 @@ pub fn folder_of(path: str) -> str { (try std.path.parent_in(std.path.host_flavo
 pub fn downloads_beside(program: str) -> str { in_folder(folder_of(program), "downloads") }
 
 /// Downloads one image, converts it if the person wants that, and gives it its name.
-priv fn download(folder: str, item: Item, choices: Choices, names: std.sync.Mutex<Set<str>>) -> Ending needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, Front } {
+priv fn download(folder: str, item: Item, choices: Choices, names: std.sync.Mutex<Set<str>>) -> Ending needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.sys.Random, Front } {
     // Another program that runs in the same minute has another time here.
     let part = in_folder(folder, "${item.number}-${std.sys.Clock.wall().ns}.part")
     let made = "$part.new"
@@ -203,16 +219,17 @@ priv fn download(folder: str, item: Item, choices: Choices, names: std.sync.Mute
     let tries: u64 = 0
     loop {
         if Front.is_stopped() { return .Interrupted }
-        match fetch(part, item) {
+        let (reason, asked_ms): (str, u64) = match fetch(part, item) {
             .Interrupted => return .Interrupted
             .Refused { reason } => return .Failed(reason.clone())
-            .Lost { reason } => {
-                if tries == RETRIES { return .Failed(reason.clone()) }
-                tries += 1
-                rest(tries.to_i64() * SECOND)
-            }
             .Complete { ending, bytes } => return save(folder, item, choices, names, part, made, ending, bytes)
+            .Lost { reason } => (reason.clone(), 0)
+            .Busy { reason, asked_ms } => (reason.clone(), asked_ms)
         }
+        if asked_ms > MOST_ASKED_MS { return .Failed("$reason It asks to wait ${long_wait(asked_ms / 1000)}.") }
+        if tries == choices.retries { return .Failed(reason) }
+        tries += 1
+        rest(item, tries, choices.retries, asked_ms + backoff_ms(tries, chance()))
     }
 }
 
@@ -233,29 +250,63 @@ priv fn save(folder: str, item: Item, choices: Choices, names: std.sync.Mutex<Se
     .Saved
 }
 
-/// Waits before the next try, unless the run stops.
-priv fn rest(ns: i64) needs { std.sys.Clock, Front } {
-    let until = std.sys.Clock.wall().ns + ns
-    while !Front.is_stopped() && std.sys.Clock.wall().ns < until { std.sys.Clock.sleep(NAP) }
+/// How long to wait before retry `number`, which is 1 for the first. `chance` is any number: it takes up to half
+/// of the wait away, so that images that failed together do not all come back together.
+pub fn backoff_ms(number: u64, chance: u64) -> u64 {
+    let longest = FIRST_WAIT_MS
+    for _ in 1..number { longest = std.num.min(longest * 2, LONGEST_WAIT_MS) }
+    longest - chance % (longest / 2 + 1)
+}
+
+priv fn chance() -> u64 needs { std.sys.Random } {
+    let n: u64 = 0
+    // Without random numbers the wait is only longer.
+    for b in (try std.sys.Random.bytes(4)).ok() ?? [] { n = n * 256 + b.to_u64() }
+    n
+}
+
+/// `2 minutes` or `3 hours`, never less than `seconds`, which is above 60.
+priv fn long_wait(seconds: u64) -> str {
+    let minutes = seconds / 60 + (if seconds % 60 > 0 { 1 } else { 0 })
+    if minutes < 120 { "$minutes minutes" } else { "${(minutes + 59) / 60} hours" }
+}
+
+/// Waits before retry `number`, unless the run stops, and reports the seconds that are left.
+priv fn rest(item: Item, number: u64, most: u64, ms: u64) needs { std.sys.Clock, Front } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let told: Option<u64> = .None
+    while !Front.is_stopped() {
+        let now = std.sys.Clock.now()
+        let seconds: u64 = if now < until { (until - now + 999_999_999) / 1_000_000_000 } else { 0 }
+        if told != .Some(seconds) { Front.report(.FileWaits { item: item.clone(), retry: Retry { number, most, seconds } }) }
+        if seconds == 0 { return }
+        told = .Some(seconds)
+        std.sys.Clock.sleep(NAP)
+    }
 }
 
 priv fn remove_quiet(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
 
 /// Sends one request and writes its body to `part`.
-priv fn fetch(part: str, item: Item) -> Attempt needs { http.Client, std.sys.Fs, Front } {
+priv fn fetch(part: str, item: Item) -> Attempt needs { http.Client, std.sys.Fs, std.sys.Clock, Front } {
     let .Ok(request) = try image_request(item.link) else { return .Refused("The link is not a web address that can be used.") }
     let opened = try { http.Client.open(request)? } catch { e => return lost_or_refused(e) }
     let (status, headers, body) = opened.into_parts()
     defer body.close_quiet()
     if status != 200 {
         let reason = status_words(status)
-        return if status == 408 || status == 429 || status >= 500 { .Lost(reason) } else { .Refused(reason) }
+        // From 520 on, a cache such as Cloudflare tells that it does not reach the server behind it.
+        if !http.is_retryable_status(status) && status < 520 { return .Refused(reason) }
+        let asked = http.parse_retry_after_ns(headers.get("retry-after") ?? "") ?? 0
+        return .Busy { reason, asked_ms: asked / 1_000_000 }
     }
     let content_type = headers.get("content-type") ?? ""
     let total = (try std.num.parse_u64(headers.get("content-length") ?? "")).ok()
     Front.report(.FileStarted { item: item.clone(), total })
     try { receive(mut body, part, item, content_type, total)? } catch {
         std.sys.IoError { kind, .. } => .Refused("The file could not be written: ${kind.message()}.")
+        // This is also what `http` says when the connection ends in the middle of the body.
+        http.ClientError.Response { kind: .Malformed { .. }, .. } => .Lost("The connection was lost.")
         e => lost_or_refused(e)
     }
 }

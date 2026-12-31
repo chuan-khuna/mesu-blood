@@ -70,6 +70,13 @@ pub fn page_words(s: State) -> str {
     "$first-${first + files.end - files.first - 1} of ${s.listed}"
 }
 
+/// What a transfer does now.
+pub fn transfer_words(t: Transfer) -> str {
+    let .Some(r) = t.retry else { return progress_words(t.received, t.total) }
+    let which = "Retry ${r.number} of ${r.most}"
+    if r.seconds == 0 { which } else { "$which in ${r.seconds} s" }
+}
+
 /// `0.4 of 3.2 MB`, or `0.4 MB` when the size is not known.
 pub fn progress_words(received: u64, total: Option<u64>) -> str {
     if total is .Some(t) { "${tenths(received, 1_000_000)} of ${size_words(t)}" } else { size_words(received) }

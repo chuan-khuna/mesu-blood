@@ -10,7 +10,7 @@ pub service Engine {
     fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>)
 }
 
-pub layer Engine.Real: Engine needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub layer Engine.Real: Engine needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>) { imgdl.run(job, commands, events) }
 }
 
@@ -35,7 +35,7 @@ priv const MOST_LIST_BYTES: u64 = 16 * 1024 * 1024
 
 /// Shows the window until the person closes it. A run that still goes on is stopped cleanly first. The settings
 /// file and the downloads are beside `program`.
-pub fn show(program: str) needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, Desk } {
+pub fn show(program: str) needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ui.WindowHost, Desk } {
     provide { Engine.Real } {
         let r = ui.app.Runner<ui.app.Main, Msg>.open()
         defer r.close()

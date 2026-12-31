@@ -7,6 +7,8 @@ pub struct Choices {
     pub convert: Convert = .Keep
     /// Images that download at the same time.
     pub at_once: u64 = 5
+    /// How often a download that may work later is tried again.
+    pub retries: u64 = 3
     /// From 1 to 100. More is a better picture and a larger file.
     pub jpeg_quality: u32 = 92
 }
@@ -16,6 +18,7 @@ pub struct Choices {
 pub enum Choice {
     Convert { convert: Convert }
     AtOnce { n: u64 }
+    Retries { n: u64 }
     JpegQuality { quality: u32 }
 }
 
@@ -23,11 +26,13 @@ pub fn Choices.take(mut c: Choices, choice: Choice) {
     match choice {
         .Convert { convert } => c.convert = convert
         .AtOnce { n } => c.at_once = n
+        .Retries { n } => c.retries = n
         .JpegQuality { quality } => c.jpeg_quality = quality
     }
 }
 
 pub const MOST_AT_ONCE: u64 = 10
+pub const MOST_RETRIES: u64 = 10
 
 /// A sentence about a settings file that cannot be used.
 @derive(Eq)
@@ -45,16 +50,17 @@ pub fn load_choices(path: str) -> Choices needs { std.sys.Fs } fails { BadSettin
                 let .Str(word) = e.value else { fail unusable(path, "convert", "\"keep\", \"jpeg\" or \"png\"") }
                 out.convert = Convert.parse(word) ?? fail unusable(path, "convert", "\"keep\", \"jpeg\" or \"png\"")
             }
-            "images_at_once" => out.at_once = number(path, e, MOST_AT_ONCE)?
-            "jpeg_quality" => out.jpeg_quality = number(path, e, 100)?.to_u32()
+            "images_at_once" => out.at_once = number(path, e, 1, MOST_AT_ONCE)?
+            "retries" => out.retries = number(path, e, 0, MOST_RETRIES)?
+            "jpeg_quality" => out.jpeg_quality = number(path, e, 1, 100)?.to_u32()
             _ => {}
         }
     }
     out
 }
 
-priv fn number(path: str, e: toml.Entry, most: u64) -> u64 fails { BadSettings } {
-    if e.value is .Int(n) && n >= 1 && n <= most.to_i64() { n.to_u64() } else { fail unusable(path, e.key, "a number from 1 to $most") }
+priv fn number(path: str, e: toml.Entry, least: u64, most: u64) -> u64 fails { BadSettings } {
+    if e.value is .Int(n) && n >= least.to_i64() && n <= most.to_i64() { n.to_u64() } else { fail unusable(path, e.key, "a number from $least to $most") }
 }
 
 priv fn unusable(path: str, key: str, use: str) -> BadSettings { BadSettings { problem: "Setting `$key` in $path: use $use." } }
@@ -66,6 +72,7 @@ pub fn remember(path: str, choice: Choice) needs { std.sys.Fs } fails { BadSetti
     let op: toml.EditOp = match choice {
         .Convert { convert } => .Set { path: "convert", raw_value: convert.word(), as_string: true }
         .AtOnce { n } => .Set { path: "images_at_once", raw_value: "$n", as_string: false }
+        .Retries { n } => .Set { path: "retries", raw_value: "$n", as_string: false }
         .JpegQuality { quality } => .Set { path: "jpeg_quality", raw_value: "$quality", as_string: false }
     }
     let new = try { toml.edit(old, [op])? } catch { _ => fail BadSettings { problem: "The settings file $path could not be changed." } }
