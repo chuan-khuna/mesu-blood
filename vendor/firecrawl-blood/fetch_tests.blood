@@ -1,0 +1,238 @@
+namespace fcb
+
+/// A site that gives those who take markdown the reply `any`, and those who do not `html`; 0 hangs up.
+priv layer Picky(any: u16, html: u16): Web {
+    fn send(req: http.ClientRequest, _follow: bool) -> http.ClientResponse fails { http.ClientError } {
+        let markdown = (req.headers.get("Accept") ?? "").contains("markdown")
+        let status = if markdown { any } else { html }
+        if status == 0 { fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Timeout { phase: .Header } } }
+        let body = if status >= 400 { "<p>Not here</p>" } else { "<p>Welcome</p><a href=\"/next\">next</a>" }
+        http.ClientResponse { status, url: req.url.clone(), body: std.bytes.of_str(body) }
+    }
+}
+
+priv const OFF: CloudCfg = CloudCfg { on: false }
+
+test "a site that answers 404 to anyone who takes markdown is scraped, crawled and mapped" {
+    provide { Names, Picky(404, 200), std.tasks.PoolTasks } {
+        let s = scrape_url("https://e.com/", true, 1000, OFF)
+        assert s.markdown.contains("Welcome")
+        assert s.data_json.contains("\"statusCode\":200")
+        assert crawl_site("https://e.com/", CrawlOpts { limit: 1 }).pages.len() == 1
+        assert map_site("https://e.com/", 10, "").contains("https://e.com/next")
+    }
+}
+
+priv fn status_of(any: u16, html: u16) -> u16 {
+    provide { Picky(any, html) } {
+        let away = false
+        let r = fetch_page("https://e.com/", 1000, true, [], mut away) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return 0 }
+        r.status
+    }
+}
+
+test "only a 4xx is asked about again, and only a better reply replaces it" {
+    assert status_of(406, 200) == 200
+    assert status_of(404, 302) == 302
+    assert status_of(200, 500) == 200
+    assert status_of(429, 200) == 429
+    assert status_of(503, 200) == 503
+    assert status_of(404, 410) == 404
+    assert status_of(404, 503) == 404
+    assert status_of(404, 0) == 404
+    assert status_of(0, 200) == 0
+}
+
+/// Fails the first `times` requests in the way of `kind`, and answers the n-th with status 200 + n.
+priv layer Flaky(times: u16, kind: http.RequestError): Web {
+    let seen: std.sync.Shared<std.sync.Mutex<u16>> = std.sync.Shared.new_mutex<u16>(0)
+    fn send(req: http.ClientRequest, _follow: bool) -> http.ClientResponse fails { http.ClientError } {
+        let n: u16 = std.sync.Shared.with_mutex(seen) { mut s => s += 1; s }
+        if n <= times { fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: kind.clone() } }
+        http.ClientResponse { status: 200 + n, url: req.url.clone() }
+    }
+}
+
+/// The status of the answer, or 0.
+priv fn answer(req: http.ClientRequest) -> u16 needs { Web } {
+    let r = Web.send(req, false) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return 0 }
+    r.status
+}
+
+test "a connection that fails is tried once more, and other failures are not" {
+    let refused = http.RequestError.Connect { detail: "" }
+    let broken = http.RequestError.Transport { detail: "" }
+    let get = request("https://e.com/", 5000)
+    let post = http.ClientRequest.post("https://e.com/")
+    // What was sent in full may have arrived, and sending it again could do it twice.
+    let cases: Vec<(u16, http.RequestError, http.ClientRequest, u16)> = [
+        (0, refused.clone(), get.clone(), 201),
+        (1, refused.clone(), get.clone(), 202),
+        (2, refused.clone(), get.clone(), 0),
+        (1, broken.clone(), get.clone(), 202),
+        (1, .Dns { host: "e.com", detail: "" }, get.clone(), 202),
+        (1, .Timeout { phase: .Connect }, get.clone(), 0),
+        (1, .Timeout { phase: .Connect }, post.clone(), 0),
+        (1, .Timeout { phase: .Header }, get.clone(), 0),
+        (1, .Timeout { phase: .Total }, get.clone(), 0),
+        (1, .Tls { kind: .Expired, detail: "" }, get.clone(), 0),
+        (1, .PrivateAddress { host: "e.com", addr: "" }, get.clone(), 0),
+        (1, refused.clone(), post.clone(), 202),
+        (1, broken.clone(), post.clone(), 0),
+    ]
+    let wrong: Vec<str> = []
+    for i in 0..cases.len() {
+        let (times, kind, req, want) = cases[i].clone()
+        let got = provide { Flaky(times, kind), Still } { provide { Patient } { answer(req) } }
+        if got != want { wrong.push("case $i: $got") }
+    }
+    assert wrong == []
+}
+
+test "a slow site has all of the time it was given" {
+    let t = request("https://e.com/", 90_000).timeout
+    assert t.total_ms == 90_000
+    assert t.headers_ms == 90_000
+    assert t.idle_ms == 90_000
+}
+
+/// What is said of a TLS connection that did not come about.
+priv fn tls_fault(kind: http.TlsErrorKind, detail: str) -> str {
+    fault_of(http.ClientError.Request { method: .Get, url: "https://e.com/", kind: .Tls { kind, detail: detail.clone() } }).error
+}
+
+test "a site with neither TLS 1.3 nor 1.2 is named as one" {
+    assert tls_fault(.Handshake, "over TLS 1.2, the site refused with alert 70").starts_with("The site took neither a TLS 1.3 nor a TLS 1.2 connection")
+    assert !tls_fault(.Expired, "at: Phase.Certificate").contains("1.3")
+}
+
+test "a map whose page can't be read says why" {
+    let down: http.StubReply = .Err { kind: .Connect { detail: "Connection refused" } }
+    provide { Names, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(down) }), Direct, AtOnce, Still, std.sys.Stdio.Null } {
+        let c = api.Crawl.map(api.MapSpec { url: "https://e.com/" }, test_key())?
+        let warnings: Vec<str> = ["Before."]
+        assert run_map(move c, "", mut warnings).len() == 0
+        assert warnings.len() == 2
+        assert warnings[1].starts_with("https://e.com/ could not be read, so its links are missing: ")
+        assert warnings[1].ends_with("Connection refused")
+    }
+}
+
+/// The markdown of a page of `body` bytes that came with the Content-Type `ctype`.
+priv fn read_as(ctype: str, body: Vec<u8>, gz: bool) -> str {
+    let headers = http.ClientHeaders.new()
+    headers.append("Content-Type", ctype) ?? ()
+    if gz { headers.append("Content-Encoding", "gzip") ?? () }
+    let sent = if gz { std.compress.gzip.compress(body) } else { body.clone() }
+    provide { Names, http.Client.Stub(http.ClientStubConfig { default_reply: .Some(.Ok { status: 200, headers, body: sent }) }), Direct } {
+        scrape_url("https://e.com/", false, 1000, OFF).markdown
+    }
+}
+
+test "a charset name that is not ASCII is one nobody knows" {
+    for name in ["é", "utf-8é", "\u{130}", "漢字", "\u{1f600}"] {
+        for page in ["<meta charset=$name><p>caf\u{e9}</p>", "<meta charset=\"$name\"><p>caf\u{e9}</p>", "<meta http-equiv=content-type content='text/html;charset=$name'><p>caf\u{e9}</p>", "<?xml version='1.0' encoding='$name'?><p>caf\u{e9}</p>"] {
+            assert read_as("text/html", std.bytes.of_str(page), false) == "café"
+        }
+        assert read_as("text/html; charset=$name", b"<p>caf\xc3\xa9</p>", false) == "café"
+    }
+}
+
+test "a page is read in the charset its header names" {
+    assert read_as("text/html; charset=Shift_JIS", b"<p>\x88\xa2\x95\x94 \x8a\xb0</p>", false) == "阿部 寛"
+    assert read_as("text/html;charset=\"EUC-JP\"", b"<p>\xc6\xfc\xcb\xdc</p>", true) == "日本"
+    assert read_as("text/html; charset=iso-8859-1", b"<p>caf\xe9 \x93hi\x94 \x80</p>", false) == "café “hi” €"
+    assert read_as("text/html; charset=gb2312", b"<p>\xd6\xd0\xce\xc4 \x81\x30\x81\x30</p>", true) == "中文 \u{80}"
+    assert read_as("text/html; charset=big5", b"<p>\xa4\xa4\xa4\xe5 \x87\x40</p>", false) == "中文 䏰"
+    assert read_as("text/html; charset=euc-kr", b"<p>\xc7\xd1\xb1\xdb</p>", false) == "한글"
+    assert read_as("text/html; charset=windows-1251", b"<p>\xcf\xf0\xe8\xe2\xe5\xf2</p>", false) == "Привет"
+    assert read_as("text/html; charset=iso-2022-jp", b"<p>\x1b$BF|K\\\x1b(B</p>", false) == "日本"
+    assert read_as("text/plain; charset=koi8-r", b"\xf0\xd2\xc9\xd7\xc5\xd4", false) == "Привет"
+}
+
+test "a page is read in the charset it names itself, when its header names none that is known" {
+    let sjis = b"<p>\x93\xfa\x96\x7b</p>"
+    let heads = [
+        "<meta charset=shift_jis>",
+        "<META HTTP-EQUIV='Content-Type' CONTENT='text/html; charset=Shift_JIS'>",
+        "<!-- <meta charset=big5> --><script charset=\"euc-kr\"></script><meta charset = \"x-sjis\" />",
+        "<meta name=\"description\" content=\"the euc-jp charset=euc-jp\"><meta charset=\"sjis\">",
+        "<?xml version=\"1.0\" encoding=\"Shift_JIS\"?>",
+    ]
+    for h in heads {
+        let page = std.bytes.of_str(h)
+        page.push_bytes(sjis)
+        assert read_as("text/html", page, false) == "日本"
+        assert read_as("text/html; charset=nonsense", page, true) == "日本"
+        // The header has the last word.
+        assert read_as("text/html; charset=windows-1252", page, false) == "“ú–{"
+    }
+}
+
+test "a byte-order mark outranks the header, and does not reach the text" {
+    assert read_as("text/html; charset=shift_jis", b"\xef\xbb\xbf<p>\xe6\x97\xa5\xe6\x9c\xac</p>", false) == "日本"
+    assert read_as("text/html", b"\xff\xfe<\x00p\x00>\x00\xe5\x65\x2c\x67", false) == "日本"
+    assert read_as("text/plain", b"\xfe\xff\x65\xe5\x67\x2c", false) == "日本"
+}
+
+test "UTF-8 is still the default, and plain text about charsets is not a page that names one" {
+    assert read_as("text/html", b"<p>\xe6\x97\xa5\xe6\x9c\xac</p>", true) == "日本"
+    assert read_as("text/html", b"<meta charset=utf-16><p>\xe6\x97\xa5\xe6\x9c\xac</p>", false) == "日本"
+    assert read_as("text/html; charset=utf-8", b"<meta charset=shift_jis><p>\xe6\x97\xa5\xff</p>", false) == "日\u{fffd}"
+    assert read_as("text/markdown", b"`<meta charset=big5>` \xe6\x97\xa5", false) == "`<meta charset=big5>` 日"
+}
+
+test "a stray lead byte does not swallow the tag after it" {
+    for c in ["shift_jis", "euc-jp", "gbk", "big5", "euc-kr"] {
+        let md = read_as("text/html; charset=$c", b"<p>one\x88</p><p>two</p>", false)
+        assert md == "one\u{fffd}\n\ntwo"
+    }
+}
+
+/// A resolver that counts how often it is asked.
+priv layer Counted(asked: std.sync.Shared<std.sync.Mutex<u64>>): http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        std.sync.Shared.with_mutex<u64, ()>(asked, |mut n: u64| { n += 1 })
+        if host == "gone.example.com" { fail http.FetchError.NoAddress { host: host.clone() } }
+        if host == "metadata.example.com" { return ["169.254.169.254"] }
+        ["93.184.215.14", "fe80::1"]
+    }
+}
+
+test "a site's address is looked up once, not for every request, and is still checked every time" {
+    let asked = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex<u64>(move asked)
+    provide { std.sys.Host } {
+        provide { Counted(asked), Guarded } {
+            for _ in 0..50 { assert http.HostLookup.resolve("docs.example.com")? == ["93.184.215.14"] }
+            assert std.sync.Shared.with_mutex<u64, u64>(asked, |mut n: u64| -> u64 { n }) == 1
+            for host in ["metadata.example.com", "metadata.example.com", "gone.example.com"] {
+                let failed = try { let _ = http.HostLookup.resolve(host)?; false } catch { http.FetchError.PrivateAddress { .. } | http.FetchError.NoAddress { .. } => true, e => fail e }
+                assert failed
+            }
+        }
+    }
+}
+
+priv fn pem_now() -> str needs { std.sys.TlsRoots } {
+    match std.sys.TlsRoots.system_roots() catch { std.sys.IoError { .. } => return "failed" } {
+        .Pem { bytes } => std.text.from_utf8_lossy(bytes.view_of()),
+        .Der { .. } => "der",
+    }
+}
+
+test "the file SSL_CERT_FILE names takes the place of the system's certificates" {
+    provide { std.sys.MemFs, std.sys.TlsRoots.Test } {
+        std.sys.Fs.write("/ours.pem", b"ours")?
+        std.sys.TlsRoots.Test.set_pem(b"the system's")
+        assert provide { RootsIn("") } { pem_now() } == "the system's"
+        assert provide { RootsIn("/ours.pem") } { pem_now() } == "ours"
+        assert provide { RootsIn("/gone.pem") } { pem_now() } == "failed"
+    }
+}
+
+test "a body that can't be unpacked says whose fault it is" {
+    assert undecoded("gzip") == "The compressed body is damaged or too large."
+    assert undecoded("br").contains("'br'")
+    assert undecoded("gzip, br") == "The compressed body is damaged or too large."
+}

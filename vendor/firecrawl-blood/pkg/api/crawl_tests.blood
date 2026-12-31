@@ -1,0 +1,409 @@
+namespace fcb.api
+
+priv fn test_key() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([3u8; 16]) }
+
+/// A site: a path, and what is there. "-> /x" is a redirect, "!" a failure, anything else the links
+/// of a page or, for the two files, their text.
+priv fn answer(site: Vec<(str, str)>, t: Task) -> Landed {
+    let there: Option<str> = .None
+    for (path, what) in site { if t.url == "https://e.com$path" || t.url == path { there = .Some(what.clone()) } }
+    match t.purpose {
+        .Robots => .Robots(parse_robots(there ?? "")),
+        .Sitemap => .Sitemap(read_sitemap(there ?? "")),
+        .Page => {
+            let what = there ?? "!"
+            if what == "!" { return .Failed(Fault { code: "FETCH_FAILED", error: "HTTP 404" }) }
+            if what.starts_with("-> ") { return .Moved { to: if what.starts_with("-> http") { what[3..].clone() } else { "https://e.com${what[3..]}" } } }
+            let links: Vec<str> = []
+            if t.want_links { for l in what.split(" ") { if l.len() > 0 { links.push(if l.starts_with("http") { l.clone() } else { "https://e.com$l" }) } } }
+            .Page { url: t.url.clone(), links }
+        },
+    }
+}
+
+/// Runs a job to its end, with at most `width` fetches out at once, and answers the pages in the
+/// order they were fetched. The oldest fetch lands first.
+priv fn drive(mut c: Crawl, site: Vec<(str, str)>, width: u64) -> Vec<str> {
+    let out: Vec<Task> = []
+    let pages: Vec<str> = []
+    let now: u64 = 0
+    for _ in 0u64..10_000u64 {
+        let step = if out.len() < width { c.next(now) } else { Step.Busy }
+        match step {
+            .Fetch(t) => out.push(t.clone()),
+            .Wait { ms } => now += ms,
+            .Busy => {
+                let t = out.remove(0) catch { NotFound { .. } => { pages.push("STUCK"); return pages } }
+                now += 1
+                let got = answer(site, t)
+                if c.landed(t, move got, now) { pages.push(t.url.replace("https://e.com", "")) }
+            }
+            .Done => return pages,
+        }
+    }
+    pages.push("ENDLESS")
+    pages
+}
+
+priv fn site() -> Vec<(str, str)> {
+    [
+        ("/robots.txt", "User-agent: *\nDisallow: /secret\n"),
+        ("/", "/a /b/ /secret/x /gone https://other.com/ https://docs.e.com/d /logo.png"),
+        ("/a", "/b /c /a#top"),
+        ("/b/", ""),
+        ("/c", "/"),
+        ("https://docs.e.com/d", ""),
+        ("https://other.com/", ""),
+    ]
+}
+
+test "a crawl visits each page once, in order, by the address it was first linked with, and keeps out of what robots.txt forbids" {
+    let c = Crawl.new(CrawlSpec { url: "e.com" }, test_key())?
+    assert drive(mut c, site(), 1) == ["/", "/a", "/b/", "/c"]
+    assert c.blocked == ["https://e.com/secret/x"]
+    assert c.errors.len() == 1 && c.errors[0].url == "https://e.com/gone"
+    assert c.is_done() && c.counts().0 == 4
+    let wide = Crawl.new(CrawlSpec { url: "e.com" }, test_key())?
+    assert drive(mut wide, site(), 8).len() == 4
+}
+
+test "a failed page gives its place back, and the limit holds at any width" {
+    for width in 1u64..9u64 {
+        for limit in 1u64..5u64 {
+            let c = Crawl.new(CrawlSpec { url: "https://e.com/", limit, concurrency: width }, test_key())?
+            assert drive(mut c, site(), 64).len() == limit
+        }
+    }
+}
+
+test "depth, subdomains and other sites" {
+    let flat = Crawl.new(CrawlSpec { url: "https://e.com/", max_depth: 0 }, test_key())?
+    assert drive(mut flat, site(), 1) == ["/"]
+    let one = Crawl.new(CrawlSpec { url: "https://e.com/", max_depth: 1 }, test_key())?
+    assert drive(mut one, site(), 1) == ["/", "/a", "/b/"]
+    let sub = Crawl.new(CrawlSpec { url: "https://e.com/", subdomains: true }, test_key())?
+    assert drive(mut sub, site(), 1).contains("https://docs.e.com/d")
+    let all = Crawl.new(CrawlSpec { url: "https://e.com/", external: true }, test_key())?
+    assert drive(mut all, site(), 1).contains("https://other.com/")
+}
+
+test "a crawl stays under its start path unless the entire domain is asked for" {
+    let pages: Vec<(str, str)> = [("/docs", "/docs/a /blog/b"), ("/docs/a", ""), ("/blog/b", "")]
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/docs" }, test_key())?
+    assert drive(mut c, pages, 1) == ["/docs", "/docs/a"]
+    let d = Crawl.new(CrawlSpec { url: "https://e.com/docs", entire_domain: true }, test_key())?
+    assert drive(mut d, pages, 1) == ["/docs", "/docs/a", "/blog/b"]
+}
+
+test "patterns match anywhere in the path, exclude wins, and the start page is always fetched" {
+    let pages: Vec<(str, str)> = [("/", "/blog/a /blog/draft-b /about /x?p=blog"), ("/blog/a", ""), ("/blog/draft-b", ""), ("/about", ""), ("/x?p=blog", "")]
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/", include_paths: ["blog"], exclude_paths: ["/draft-\\w+$$"] }, test_key())?
+    assert drive(mut c, pages, 1) == ["/", "/blog/a"]
+    let no = Crawl.new(CrawlSpec { url: "https://e.com/", exclude_paths: ["^/blog"] }, test_key())?
+    assert drive(mut no, pages, 1) == ["/", "/about", "/x?p=blog"]
+    let full = Crawl.new(CrawlSpec { url: "https://e.com/", include_paths: ["p=blog$$"], patterns_on_url: true }, test_key())?
+    assert drive(mut full, pages, 1) == ["/", "/x?p=blog"]
+}
+
+test "patterns take what Rust's take" {
+    let cases: Vec<(str, str, bool)> = [
+        ("^/docs/", "/docs/a", true), ("^/docs/", "/x/docs/a", false), ("(?i)DOCS", "/docs", true), ("/(en|de)/", "/de/a", true),
+        ("^/blog/\\d{4}/", "/blog/2026/a", true), ("^/blog/\\d{4}/", "/blog/20/a", false), ("(?P<lang>en|de)$$", "/a/en", true),
+        ("[a-z&&[^b]]$$", "/b", false), ("\\.html\\z", "/a.html", true), (".*", "", true), ("", "/a", true), ("/a?b+?c*", "/bb", true),
+    ]
+    for (p, path, want) in cases {
+        let list = patterns([p.clone()])?
+        assert any_match(list, path) == want
+    }
+    for p in ["(", "a(?=b)", "(?<!a)b", "(a)\\1", "[z-a]", "a".repeat(2001)] {
+        let refused = try { let _ = patterns([p.clone()])?; false } catch { Fault { code, .. } => code == "BAD_REQUEST" }
+        assert refused
+    }
+}
+
+test "a pattern that would make a backtracking engine hang does not" {
+    let list = patterns(["(a+)+$$", "(a|aa)*b", "(.*)*x"])?
+    let t = std.perf.now_ns()
+    assert any_match(list, "/${"a".repeat(20_000)}!") == false
+    assert std.perf.now_ns() - t < 5_000_000_000
+}
+
+test "sitemaps: read first, followed through an index, used alone or not at all" {
+    let pages: Vec<(str, str)> = [
+        ("/robots.txt", "Sitemap: https://e.com/index.xml\nSitemap: https://e.com/index.xml\n"),
+        ("/index.xml", "<sitemapindex><sitemap><loc> https://e.com/s1.xml </loc></sitemap></sitemapindex>"),
+        ("/s1.xml", "<urlset><url><loc><![CDATA[https://e.com/hidden?a=1&b=2]]></loc></url><url><loc>https://e.com/x&amp;y</loc></url><url><loc>https://other.com/no</loc></url></urlset>"),
+        ("/", "/linked"), ("/linked", ""), ("/hidden?a=1&b=2", "/deep"), ("/x&y", ""), ("/deep", ""),
+    ]
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/" }, test_key())?
+    assert drive(mut c, pages, 1) == ["/", "/hidden?a=1&b=2", "/x&y", "/linked", "/deep"]
+    let only = Crawl.new(CrawlSpec { url: "https://e.com/", sitemap: .Only }, test_key())?
+    assert drive(mut only, pages, 1) == ["/hidden?a=1&b=2", "/x&y"]
+    let skip = Crawl.new(CrawlSpec { url: "https://e.com/", sitemap: .Skip }, test_key())?
+    assert drive(mut skip, pages, 1) == ["/", "/linked"]
+}
+
+test "sitemap text: entities, and what only looks like one" {
+    let s = read_sitemap("<loc>a&lt;&#65;&#x42;&bogus;&&amp;&#xD800;&#0;</loc><loc>cut")
+    assert s.urls == ["a<AB&bogus;&&&#xD800;&#0;"]
+}
+
+test "redirects: followed in scope, reported out of it, and never for ever" {
+    let pages: Vec<(str, str)> = [("/", "/old /away /loop /self"), ("/old", "-> /new"), ("/new", ""), ("/away", "-> .evil.com/"), ("/loop", "-> /loop"), ("/self", "-> /self/"), ("/self/", "")]
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/" }, test_key())?
+    assert drive(mut c, pages, 1) == ["/", "/new", "/self/"]
+    assert c.errors.len() == 1 && c.errors[0].error.contains("outside this crawl")
+    let chain: Vec<(str, str)> = [("/", "-> /1")]
+    for i in 1u64..40u64 { chain.push(("/$i", "-> /${i + 1}")) }
+    let d = Crawl.new(CrawlSpec { url: "https://e.com/" }, test_key())?
+    assert drive(mut d, chain, 1).len() == 0
+    assert d.errors.len() == 1 && d.errors[0].error.contains("more than 10 redirects")
+}
+
+test "a crawl delay means one page at a time, spaced out" {
+    let slow = site()
+    slow.push(("/robots.txt", "User-agent: *\nCrawl-delay: 2.5\n"))
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/", concurrency: 8, sitemap: .Skip }, test_key())?
+    let .Fetch(robots) = c.next(0) else { assert false; return }
+    let _ = c.landed(robots, answer(slow, robots), 10)
+    let .Fetch(first) = c.next(20) else { assert false; return }
+    assert c.next(20) is .Busy
+    assert c.landed(first, answer(slow, first), 100)
+    assert c.next(100) is .Wait { ms: 2500 }
+    assert c.next(2599) is .Wait { ms: 1 }
+    assert c.next(2600) is .Fetch(_)
+    assert c.site_delay_ms() == 2500
+    let own = Crawl.new(CrawlSpec { url: "https://e.com/", delay_ms: 100, concurrency: 8, sitemap: .Skip }, test_key())?
+    let .Fetch(r2) = own.next(0) else { assert false; return }
+    let _ = own.landed(r2, answer(slow, r2), 0)
+    let .Fetch(p2) = own.next(0) else { assert false; return }
+    let _ = own.landed(p2, answer(slow, p2), 0)
+    assert own.width() == 1 && own.site_delay_ms() == 0 && own.next(0) is .Wait { ms: 100 }
+}
+
+test "Crawl-delay: ours before everybody's, capped, and nonsense is none" {
+    assert parse_robots("User-agent: *\nCrawl-delay: 5\n").delay_ms == 5000
+    assert parse_robots("User-agent: *\nCrawl-delay: 5\nUser-agent: FirecrawlLocal\nCrawl-delay: 0.5\n").delay_ms == 500
+    assert parse_robots("User-agent: *\nCrawl-delay: 86400\n").delay_ms == 30_000
+    for d in ["-1", "nan", "soon", "", "1e999"] { assert parse_robots("User-agent: *\nCrawl-delay: $d\n").delay_ms <= 30_000 }
+    assert parse_robots("User-agent: other\nCrawl-delay: 5\n").delay_ms == 0
+}
+
+test "pages that differ in their query are one page when asked" {
+    let pages: Vec<(str, str)> = [("/", "/p?a=1 /p?a=2 /p"), ("/p?a=1", ""), ("/p?a=2", ""), ("/p", "")]
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/", ignore_query: true }, test_key())?
+    assert drive(mut c, pages, 1) == ["/", "/p?a=1"]
+}
+
+test "a batch fetches what it is given, and nothing else" {
+    let c = Crawl.batch(BatchSpec { urls: ["https://e.com/a", "https://e.com/gone", "https://e.com/a"] }, test_key())
+    assert drive(mut c, site(), 4) == ["/a", "/a"]
+    assert c.errors.len() == 1
+    let none = Crawl.batch(BatchSpec { urls: [] }, test_key())
+    assert none.next(0) is .Done
+}
+
+test "a map lists the site's links once, subdomains included unless told otherwise" {
+    let m = Crawl.map(MapSpec { url: "https://e.com/" }, test_key())?
+    let _ = drive(mut m, site(), 1)
+    assert m.links("") == ["https://e.com/", "https://e.com/a", "https://e.com/b", "https://e.com/secret/x", "https://e.com/gone", "https://docs.e.com/d", "https://e.com/logo.png"]
+    let n = Crawl.map(MapSpec { url: "https://e.com/", subdomains: false, limit: 2 }, test_key())?
+    let _ = drive(mut n, site(), 1)
+    assert n.links("") == ["https://e.com/", "https://e.com/a"]
+    let s = Crawl.map(MapSpec { url: "https://e.com/" }, test_key())?
+    let _ = drive(mut s, site(), 1)
+    assert s.links("DOCS") == ["https://docs.e.com/d"]
+}
+
+test "a job that was stopped ignores what still comes in" {
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/", sitemap: .Skip, ignore_robots: true }, test_key())?
+    let .Fetch(t) = c.next(0) else { assert false; return }
+    c.stop()
+    assert c.next(0) is .Done
+    assert !c.landed(t, answer(site(), t), 1)
+    assert c.counts().1 == 0
+}
+
+test "a caller's headers are for the site it names" {
+    let wrong: Vec<str> = []
+    for (url, same) in [
+        ("https://e.com/x?y", true), ("https://e.com:443/", true), ("https://E.com/", true),
+        ("http://e.com/", false), ("https://www.e.com/", false), ("https://e.com:8443/", false), ("https://e.com.evil.com/", false), ("https://e.com@evil.com/", false), ("file:///e.com", false), ("", false),
+    ] { if is_same_site("https://e.com/a", url) != same { wrong.push(url.clone()) } }
+    for (from, to, same) in [("http://e.com/", "https://e.com/", true), ("http://e.com:80/", "https://e.com:443/", true), ("http://e.com:8080/", "https://e.com:8080/", false), ("http://e.com/", "https://e.com:8443/", false), ("http://e.com/", "https://evil.com/", false), ("http://[::1]/", "https://[::1]/", true)] {
+        if is_same_site(from, to) != same { wrong.push("$from $to") }
+    }
+    assert wrong == []
+    for name in ["Authorization", "cookie", "X-Api-Key", "Referer", "X-Anything"] { assert is_private_header(name) }
+    for name in ["User-Agent", "accept-language", "Accept"] { assert !is_private_header(name) }
+}
+
+/// Runs a job on its own clock, as `drive` does, against a site that puts tasks off: `waits` says for how
+/// long, by path and by how often that path was asked for before. Answers what was fetched, and when it was over.
+priv fn drive_slowly(mut c: Crawl, site: Vec<(str, str)>, width: u64, waits: |str, u64, u64| -> u64) -> (Vec<str>, u64) {
+    let out: Vec<Task> = []
+    let asked: Vec<str> = []
+    let now: u64 = 0
+    for _ in 0u64..10_000u64 {
+        let step = if out.len() < width { c.next(now) } else { Step.Busy }
+        match step {
+            .Fetch(t) => { asked.push(t.url.replace("https://e.com", "")); out.push(t.clone()) }
+            .Wait { ms } => if out.len() == 0 { now += ms } else { step = Step.Busy }
+            _ => {}
+        }
+        if step is .Done { return (asked, now) }
+        if step is .Busy {
+            let t = out.remove(0) catch { NotFound { .. } => { asked.push("STUCK"); return (asked, now) } }
+            now += 1
+            let path = t.url.replace("https://e.com", "")
+            let before: u64 = 0
+            for a in asked { if a == path { before += 1 } }
+            for o in out { if o.url == t.url { before -= 1 } }
+            let wait = waits(path, before - 1, now)
+            if wait > 0 && c.put_off(t, wait, now) { continue }
+            let got = if wait > 0 { Landed.Failed(Fault { code: "HTTP_ERROR", error: "HTTP 429" }) } else { answer(site, t) }
+            let _ = c.landed(t, move got, now)
+        }
+    }
+    asked.push("ENDLESS")
+    (asked, now)
+}
+
+priv fn once(_path: str, before: u64, _now: u64) -> u64 { if before == 0 { 1500 } else { 0 } }
+
+priv fn twenty() -> Vec<(str, str)> {
+    let links = ""
+    let pages: Vec<(str, str)> = []
+    for i in 0u64..20u64 { links.push(" /p$i"); pages.push(("/p$i", "")) }
+    pages.push(("/", links))
+    pages
+}
+
+test "a site's Retry-After holds the whole crawl once, and no page is lost" {
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/", concurrency: 8, sitemap: .Skip, ignore_robots: true }, test_key())?
+    // The start page, then everything until second 2 is put off: eight pages at once, for one pause.
+    let (asked, over) = drive_slowly(mut c, twenty(), 8, |path: str, _n: u64, now: u64| -> u64 { if path != "/" && now < 2000 { 2000 } else { 0 } })
+    assert c.counts().1 == 21 && c.errors.len() == 0
+    assert asked.len() == 21 + 8
+    assert over > 2000 && over < 2100
+    assert c.told == ["The site asks for a pause, so nothing is fetched for 2 s."]
+}
+
+test "a pause that is too long ends the crawl with errors, not with a request for every page" {
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/", concurrency: 2, sitemap: .Skip, ignore_robots: true }, test_key())?
+    let (asked, over) = drive_slowly(mut c, twenty(), 2, |path: str, _n: u64, _now: u64| -> u64 { if path == "/" { 0 } else { 31_000 } })
+    assert asked.len() <= 5 && over < 100
+    assert c.counts().1 == 1 && c.errors.len() == 20
+    assert c.errors[0].error == "HTTP 429"
+    assert [e.url.clone() for e in c.errors if e.error.starts_with("not fetched")].len() == 16
+    assert c.told.len() == 1 && c.told[0].contains("so 16 more page(s) were not fetched")
+}
+
+test "all pauses together have a limit, whatever a site answers" {
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/", concurrency: 8, sitemap: .Skip, ignore_robots: true }, test_key())?
+    let (asked, over) = drive_slowly(mut c, twenty(), 8, |path: str, _n: u64, _now: u64| -> u64 { if path == "/" { 0 } else { 1 } })
+    assert over <= 31_000
+    assert asked.len() < 300 && c.errors.len() == 20
+}
+
+test "one page that is always put off, or for very long, does not cost the others" {
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/", concurrency: 4, sitemap: .Skip, ignore_robots: true }, test_key())?
+    let (asked, over) = drive_slowly(mut c, twenty(), 4, |path: str, _n: u64, _now: u64| -> u64 { if path == "/p3" { 1000 } else if path == "/p9" { 3_600_000 } else { 0 } })
+    assert c.counts().1 == 19 && over < 6000
+    let bad = [e.url.clone() for e in c.errors]
+    assert bad == ["https://e.com/p9", "https://e.com/p3"] || bad == ["https://e.com/p3", "https://e.com/p9"]
+    assert [a.clone() for a in asked if a == "/p3"].len() == 6
+}
+
+test "robots.txt and sitemaps are asked for again too, in a crawl and in a map" {
+    let pages: Vec<(str, str)> = [("/robots.txt", "User-agent: *\nDisallow: /no\n"), ("/sitemap.xml", "<urlset><loc>https://e.com/a</loc><loc>https://e.com/no</loc></urlset>"), ("/", ""), ("/a", "")]
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/", concurrency: 1 }, test_key())?
+    let (asked, over) = drive_slowly(mut c, pages, 1, once)
+    assert asked == ["/robots.txt", "/robots.txt", "/sitemap.xml", "/sitemap.xml", "/", "/", "/a", "/a"]
+    assert over >= 6000 && c.told.len() == 4 && c.errors.len() == 0
+    let m = Crawl.map(MapSpec { url: "https://e.com/" }, test_key())?
+    let _ = drive_slowly(mut m, pages, 1, once)
+    assert m.links("") == ["https://e.com/a", "https://e.com/no", "https://e.com/"]
+}
+
+test "a pause leaves the site's Crawl-delay as it is, and a sitemap that can't be waited for is named" {
+    let pages: Vec<(str, str)> = [("/robots.txt", "User-agent: *\nCrawl-delay: 5\n"), ("/", "/a"), ("/a", "")]
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/" }, test_key())?
+    let (asked, over) = drive_slowly(mut c, pages, 8, |path: str, before: u64, _now: u64| -> u64 { if path == "/sitemap.xml" { 60_000 } else if path == "/a" && before == 0 { 1000 } else { 0 } })
+    assert asked == ["/robots.txt", "/sitemap.xml", "/", "/a", "/a"]
+    assert over >= 10_000 && over < 11_000
+    assert c.told.len() == 2 && c.told[0].starts_with("https://e.com/sitemap.xml asks for a longer pause")
+}
+
+test "the pages of a batch are on many sites, so none waits for another" {
+    let c = Crawl.batch(BatchSpec { urls: ["https://e.com/a", "https://e.com/b/"] }, test_key())
+    let (_, over) = drive_slowly(mut c, site(), 2, |path: str, _n: u64, _now: u64| -> u64 { if path == "/a" { 5000 } else { 0 } })
+    assert over < 100 && c.errors.len() == 1 && c.counts().1 == 1
+}
+
+/// A site with `n` sitemaps of ten pages each. Page 3 of each is a guide.
+priv fn many_sitemaps(n: u64) -> Vec<(str, str)> {
+    let index = "<sitemapindex>"
+    let pages: Vec<(str, str)> = [("/", "")]
+    for s in 0u64..n {
+        index.push("<loc>https://e.com/s$s.xml</loc>")
+        let urls = "<urlset>"
+        for p in 0u64..10u64 { urls.push(if p == 3 { "<loc>https://e.com/Guide/$s</loc>" } else { "<loc>https://e.com/x/$s/$p</loc>" }) }
+        pages.push(("/s$s.xml", urls))
+    }
+    pages.push(("/sitemap.xml", index))
+    pages
+}
+
+/// Runs a job to its end and answers how many sitemaps it asked for.
+priv fn sitemaps_read(mut c: Crawl, site: Vec<(str, str)>) -> u64 {
+    let n: u64 = 0
+    while c.next(0) is .Fetch(t) {
+        if t.purpose == Purpose.Sitemap { n += 1 }
+        let _ = c.landed(t, answer(site, t), 0)
+    }
+    n
+}
+
+test "what a search or a pattern drops does not use up the limit, and without them nothing more is read" {
+    let site = many_sitemaps(20)
+    let plain = Crawl.map(MapSpec { url: "https://e.com/", limit: 10 }, test_key())?
+    assert sitemaps_read(mut plain, site) == 3 && plain.links("").len() == 10
+    let m = Crawl.map(MapSpec { url: "https://e.com/", limit: 10, search: "guide" }, test_key())?
+    assert sitemaps_read(mut m, site) == 21 && m.links("guide").len() == 10
+    let few = Crawl.map(MapSpec { url: "https://e.com/", limit: 4, include_paths: ["^/Guide/"] }, test_key())?
+    assert sitemaps_read(mut few, site) == 9 && few.links("").len() == 4 && few.told == []
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/", limit: 5, exclude_paths: ["^/x/"] }, test_key())?
+    assert sitemaps_read(mut c, site) == 21
+    let d = Crawl.new(CrawlSpec { url: "https://e.com/", limit: 5 }, test_key())?
+    assert sitemaps_read(mut d, site) == 3
+}
+
+test "a search ends after 50 sitemaps or ten seconds, and says so" {
+    let m = Crawl.map(MapSpec { url: "https://e.com/", limit: 100, search: "guide" }, test_key())?
+    assert sitemaps_read(mut m, many_sitemaps(80)) == 50
+    assert m.links("guide").len() == 49
+    assert m.told.len() == 1 && m.told[0].contains("more sitemaps")
+    let slow = Crawl.map(MapSpec { url: "https://e.com/", limit: 5, search: "guide" }, test_key())?
+    let now: u64 = 0
+    let read: u64 = 0
+    while slow.next(now) is .Fetch(t) {
+        if t.purpose == Purpose.Sitemap {
+            read += 1
+            now += std.num.min(t.timeout_ms, 4000)
+        }
+        let _ = slow.landed(t, answer(many_sitemaps(80), t), now)
+    }
+    // The index and one sitemap at their own pace, then ten seconds.
+    assert read == 5 && now == 18_000
+    assert slow.links("guide").len() == 4
+}
+
+test "the home page with and without its slash is one page" {
+    let pages: Vec<(str, str)> = [("/sitemap.xml", "<urlset><loc>https://e.com</loc><loc>https://e.com/a</loc><loc>https://e.com?q=1</loc></urlset>"), ("/", "https://e.com https://docs.e.com https://docs.e.com/ /?q=1"), ("/a", ""), ("https://e.com?q=1", "")]
+    let c = Crawl.new(CrawlSpec { url: "https://e.com/" }, test_key())?
+    assert drive(mut c, pages, 1) == ["/", "/a", "?q=1"]
+    let m = Crawl.map(MapSpec { url: "https://e.com/" }, test_key())?
+    let _ = drive(mut m, pages, 1)
+    assert m.links("") == ["https://e.com", "https://e.com/a", "https://e.com?q=1", "https://docs.e.com"]
+}

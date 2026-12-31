@@ -1,0 +1,12 @@
+/// Added by the Utils app. Firecrawl's tests scrape through a function that may ask its cloud. That part is not here,
+/// so this stands in for it and reads the page on this machine.
+namespace fcb
+
+priv struct CloudCfg { on: bool = true, search: bool = true }
+priv struct Saved {}
+priv shareable service Uplink {
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError };
+    fn saved() -> Saved;
+}
+
+priv fn scrape_page(url: str, spec: api.ScrapeSpec, _cloud: CloudCfg) -> api.Scraped needs { Converter, Web, Uplink } { scrape_local(url, spec, true, false, true).got }

@@ -1,0 +1,38 @@
+/// Not a part of Firecrawl. The Utils app added this file, because it calls these functions from its window and
+/// has no command line. README.md lists every other change.
+namespace fcb
+
+/// Why a crawl can't go into a folder, as one sentence.
+pub fn Refused.text(r: Refused) -> str { r.why.clone() }
+
+/// The pages that an earlier run of a crawl left in its folder, in their order.
+pub fn Contents.pages_there(s: Contents) -> Vec<CrawlPage> {
+    let out: Vec<CrawlPage> = []
+    for i in 0..s.at.len() {
+        if s.at[i] == 0 { continue }
+        let p: view Kept = s.pages[s.at[i] - 1]
+        out.push(CrawlPage { url: p.url.clone(), title: p.title.clone(), order: i })
+    }
+    out
+}
+
+/// A member of an object, or an empty text. Firecrawl has it in its part for the cloud, which is not here.
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    let .Some(m) = v.get_view(key) else { return "" }
+    m.as_str() ?? ""
+}
+
+/// `InTurn` without its care for the memory of Linux. The app runs on Windows.
+pub layer InOrder(most: u64): Converter {
+    let turns: Turns = Turns.of(most)
+    defer Turns.end(move turns)
+
+    fn convert(kind: doc.Kind, body: [u8], mime: str, ext: str, limits: doc.Limits) -> Option<doc.Converted> {
+        if !is_convertible(kind) { return .None }
+        if !turns.take(std.num.min(ms_until(limits.deadline_ns), WAIT_MAX_MS)) { return .Some(.Refused { reason: .TooSlow, message: "The scrape timed out." }) }
+        defer turns.leave()
+        convert_document(kind, body, mime, ext, limits)
+    }
+    fn tidy() {}
+    fn close() {}
+}

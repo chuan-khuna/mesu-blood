@@ -1,0 +1,255 @@
+/// `map` and `crawl`: runs an `fcb.api.Crawl` with the network and threads.
+namespace fcb
+
+/// Nanoseconds do for the clock of a crawl too, which only measures delays.
+priv fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// A sitemap. One on another site, such as a CDN, is read only over https and never from a private
+/// address, so that a stranger's robots.txt cannot poke at this network. `pause` is how long the site
+/// asks to be left alone first.
+priv fn fetch_sitemap(url: str, domain: str, timeout_ms: u64, mut pause: u64) -> str needs { Web, http.HostLookup } {
+    let deadline = deadline_in(timeout_ms)
+    let at = url.clone()
+    for _ in 0..(HOPS_MAX + 1) {
+        let u = std.url.parse(at) catch { std.Malformed { .. } => return "" }
+        if u.scheme != "http" && u.scheme != "https" { return "" }
+        if api.site_domain(api.bare_host(u.host)) != domain && (u.scheme != "https" || is_private_url(at)) { return "" }
+        let r = Web.send(request(at, std.num.max(ms_until(deadline), 1)), false) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return "" }
+        if r.is_ok() { return sitemap_text(mut r) }
+        pause = pause_asked(r)
+        if r.status < 300 || r.status >= 400 { return "" }
+        at = (std.url.resolve(at, r.header("Location") ?? "") catch { std.Malformed { .. } => return "" }).href()
+    }
+    ""
+}
+
+/// Many sites keep theirs as a .gz file.
+priv fn sitemap_text(mut r: http.ClientResponse) -> str {
+    let ctype = r.header("Content-Type") ?? ""
+    let b = plain_body(mut r) ?? []
+    if b.len() > 2 && b[0] == 0x1f && b[1] == 0x8b { b = gunzip(b) ?? [] }
+    if b.len() == 0 { "" } else { charset.text(move b, ctype) }
+}
+
+/// Scrapes a page. When the site has none at an address that ends in a slash, the same without it
+/// may be one.
+priv fn scrape_stop(t: api.Task, spec: api.ScrapeSpec) -> Landing needs { Converter, Web } {
+    let l = scrape_local(t.url, spec, t.follow, t.want_links, t.named)
+    let status = match l.got { .Page(p) => p.status, _ => 0u16 }
+    let bare = api.canonical(t.url)
+    if status != 404 || bare == t.url || t.url.contains("#") { return l }
+    let other = scrape_local(bare, spec, t.follow, t.want_links, t.named)
+    let found = match other.got { .Page(p) => p.status < 400, _ => false }
+    if found || other.pause_ms > 0 { other } else { l }
+}
+
+/// Fetches what one task of a crawl, a batch or a map asks for. With `strict`, a page that is not
+/// there is an error; otherwise it is what the site answered. Last comes how long the site asks to be
+/// left alone, in ms, for `Crawl.put_off`.
+pub fn run_task(t: api.Task, spec: api.ScrapeSpec, strict: bool) -> (api.Landed, Option<Landing>, u64) needs { Converter, Web, http.HostLookup } {
+    match t.purpose {
+        .Robots => {
+            let r = fetch(t.url, t.timeout_ms) catch { http.ClientError.Request { .. } | http.ClientError.Response { .. } => return (.Robots(api.Robots {}), .None, 0) }
+            let pause = pause_asked(r)
+            (.Robots(if r.is_ok() { api.parse_robots(body_text(mut r) ?? "") } else { api.Robots {} }), .None, pause)
+        }
+        .Sitemap => {
+            let pause: u64 = 0
+            let text = fetch_sitemap(t.url, t.site, t.timeout_ms, mut pause)
+            (.Sitemap(api.read_sitemap(text)), .None, pause)
+        }
+        .Page => {
+            let l = scrape_stop(t, spec)
+            if l.moved.len() > 0 { return (.Moved { to: l.moved }, .None, 0) }
+            let pause = l.pause_ms
+            let fault = match l.got {
+                .Page(p) => if strict && p.status >= 400 { api.Fault { code: "HTTP_ERROR", error: "HTTP ${p.status}" } } else { api.Fault { code: "", error: "" } },
+                .Failed(f) => api.Fault { code: f.code.clone(), error: f.error.clone() },
+                .Document { .. } => api.Fault { code: "", error: "" },
+            }
+            if fault.code.len() > 0 { return (.Failed(fault), .None, pause) }
+            let url = match l.got { .Page(p) => p.url.clone(), _ => t.url.clone() }
+            let links = std.mem.take(mut l.links)
+            (.Page { url, links }, .Some(l), pause)
+        }
+    }
+}
+
+pub struct CrawlPage {
+    pub url: str
+    pub title: str = ""
+    /// The API's document, unless only the markdown was asked for.
+    pub json: str = ""
+    pub markdown: str = ""
+    order: u64 = 0
+}
+
+pub struct CrawlOutcome {
+    pub pages: Vec<CrawlPage> = []
+    pub errors: Vec<api.PageFault> = []
+    pub robots_blocked: Vec<str> = []
+    /// Why its pages could not be saved, which ended it.
+    pub unsaved: str = ""
+}
+
+/// What the workers of one crawl share.
+priv struct Run {
+    crawl: api.Crawl
+    pages: Vec<CrawlPage> = []
+    /// Whether the user knows that the site slows this crawl down.
+    told: bool = false
+    unsaved: str = ""
+}
+
+/// Hands out what the crawl wants done, and closes the channel once that is nothing any more.
+priv fn pump(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>) needs { std.sys.Clock, std.sys.Stdio } {
+    loop {
+        let (step, slow, told) = m.with { mut r =>
+            if std.tasks.scope_cancelled() { r.crawl.stop() }
+            let step = r.crawl.next(now_ms())
+            let slow = if r.told { 0 } else { r.crawl.site_delay_ms() }
+            if slow > 0 { r.told = true }
+            (step, slow, std.mem.take(mut r.crawl.told))
+        }
+        for line in told { std.sys.Stdio.eprintln(one_line(line)) }
+        if slow > 0 { std.sys.Stdio.eprintln("This site's robots.txt asks for ${if slow % 1000 == 0 { "${slow / 1000}" } else { "${slow.to_f64() / 1000.0}" }} s between pages, so they are fetched one at a time. A delay between pages in the settings sets another pace.") }
+        match step {
+            .Fetch(t) => { let _ = ch.try_send(t) }
+            .Wait { ms } => std.sys.Clock.sleep(std.time.millis(ms.to_i64())),
+            .Busy => break,
+            .Done => { ch.close(); break }
+        }
+    }
+}
+
+priv fn page_made(t: api.Task, spec: api.ScrapeSpec, move l: Landing, as_json: bool) -> CrawlPage {
+    let out = CrawlPage { url: t.url.clone(), title: l.title, order: t.index }
+    if as_json { out.json = document_json(t.url, spec, l.got) }
+    else if move l.got is .Page(p) { out.url = p.url; out.markdown = p.markdown ?? "" }
+    out
+}
+
+/// Puts away what a task brought, and tells the crawl.
+priv fn bring_in(m: std.sync.Mutex<Run>, t: api.Task, move landed: api.Landed, move made: Vec<CrawlPage>) needs { Shelf, std.sys.Clock } {
+    let put = try { for p in made { Shelf.put(p)? } }
+    m.with { mut r =>
+        let followed = try {
+            put?
+            let counts = r.crawl.landed(t, landed, now_ms())
+            let mine: Vec<CrawlPage> = if counts { std.mem.take(mut made) } else { [] }
+            Shelf.follow(mut r.crawl, mut mine)?
+            r.pages.append_move(mine)
+        }
+        // The crawl ends here: what it would fetch now has no place to go.
+        if followed is .Err(e) && r.unsaved.len() == 0 { r.unsaved = e.why.clone(); r.crawl.stop() }
+    }
+    for p in made { Shelf.drop_page(p) }
+}
+
+priv fn crawl_worker(m: std.sync.Mutex<Run>, ch: std.sync.Channel<api.Task>, spec: api.ScrapeSpec, strict: bool, as_json: bool) needs { Converter, Shelf, Web, http.HostLookup, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        let t = ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let (landed, page, pause) = run_task(t, spec, strict)
+        if pause > 0 && m.with({ mut r => r.crawl.put_off(t, pause, now_ms()) }) { pump(m, ch); continue }
+        let made: Vec<CrawlPage> = []
+        if move page is .Some(l) { made.push(page_made(t, spec, move l, as_json)) }
+        bring_in(m, t, move landed, move made)
+        pump(m, ch)
+    }
+}
+
+/// Runs a crawl or a batch to its end, each page fetched and converted by a thread of its own. Pages
+/// come back in the order they were queued.
+pub fn run_crawl(move crawl: api.Crawl, strict: bool, as_json: bool) -> CrawlOutcome needs { Converter, Web, http.HostLookup, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    provide { InMemory } { run_crawl_onto(move crawl, strict, as_json) }
+}
+
+/// The same, with the pages where the `Shelf` keeps them.
+pub fn run_crawl_onto(move crawl: api.Crawl, strict: bool, as_json: bool) -> CrawlOutcome needs { Converter, Shelf, Web, http.HostLookup, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let width = crawl.width()
+    let spec = crawl.page_spec()
+    let ch: std.sync.Channel<api.Task> = std.sync.Channel.unbounded()
+    let m = std.sync.Mutex.new(Run { crawl })
+    pump(m, ch)
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..width { workers.push(fork { crawl_worker(m, ch, spec, strict, as_json) }) }
+        for w in move workers { std.tasks.Task.join_ok(move w) }
+    }
+    ch.release()
+    close_crawl(move m)
+}
+
+/// What a crawl brought, once nothing works on it any more.
+priv fn close_crawl(move m: std.sync.Mutex<Run>) -> CrawlOutcome needs { Shelf } {
+    let done = std.sync.Mutex.into_inner(move m)
+    if done.unsaved.len() == 0 { done.pages.append_move(Shelf.finish(mut done.crawl) catch { Unsaved { why } => { done.unsaved = why; [] } }) }
+    done.pages.sort_unstable_by(|a, b| a.order.cmp(b.order))
+    CrawlOutcome { pages: done.pages, errors: done.crawl.errors, robots_blocked: done.crawl.blocked, unsaved: done.unsaved }
+}
+
+/// Runs a map: its steps come one after another. Adds to `warnings` why its page could not be read.
+pub fn run_map(move crawl: api.Crawl, search: str, mut warnings: Vec<str>) -> Vec<str> needs { Converter, Web, http.HostLookup, std.sys.Clock, std.sys.Stdio } {
+    let spec = api.ScrapeSpec {}
+    loop {
+        if std.tasks.scope_cancelled() { crawl.stop() }
+        match crawl.next(now_ms()) {
+            .Fetch(t) => {
+                let (landed, _, pause) = run_task(t, spec, true)
+                if pause == 0 || !crawl.put_off(t, pause, now_ms()) { let _ = crawl.landed(t, landed, now_ms()) }
+                for line in std.mem.take(mut crawl.told) { std.sys.Stdio.eprintln(one_line(line)) }
+            }
+            .Wait { ms } => std.sys.Clock.sleep(std.time.millis(ms.to_i64())),
+            .Busy | .Done => break,
+        }
+    }
+    for e in crawl.errors { warnings.push("${e.url} could not be read, so its links are missing: ${e.error}") }
+    let links = crawl.links(search)
+    warnings.append_move(std.mem.take(mut crawl.told))
+    links
+}
+
+/// Local's file name: a 4-digit index and the URL with unsafe characters as underscores.
+pub fn file_name_for(url: str, index: u64) -> str {
+    let n = index + 1
+    let pad = if n < 10 { "000" } else if n < 100 { "00" } else if n < 1000 { "0" } else { "" }
+    "$pad$n-${slug_of(url)}.md"
+}
+
+/// At most 120 letters, digits, hyphens, dots and underscores.
+priv fn slug_of(url: str) -> str {
+    let s = url.clone()
+    if s.starts_with("https://") { s = s[8..].clone() } else if s.starts_with("http://") { s = s[7..].clone() }
+    let slug = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.'
+        if ok && b < 128 { slug.push_byte(b) } else { slug.push("_") }
+    }
+    let a: u64 = 0
+    let z = slug.len()
+    while a < z && slug.byte(a) == '_' { a += 1 }
+    while z > a && slug.byte(z - 1) == '_' { z -= 1 }
+    slug[a..std.num.min(z, a + 120)].clone()
+}
+
+/// A value on one line: control characters, C1 included, become spaces, so that nothing a site
+/// wrote can drive the terminal it is printed on.
+pub fn one_line(v: str) -> str {
+    let out = ""
+    let run: u64 = 0
+    let n = v.len()
+    let i: u64 = 0
+    while i < n {
+        let b = v.byte(i)
+        let c1 = b == 0xc2 && i + 1 < n && v.byte(i + 1) >= 0x80 && v.byte(i + 1) < 0xa0
+        if b < 32 || b == 127 || c1 {
+            if i > run { out.push(v[run..i]) }
+            out.push(" ")
+            i += if c1 { 2 } else { 1 }
+            run = i
+        } else { i += 1 }
+    }
+    if n > run { out.push(v[run..n]) }
+    out.trim().clone()
+}
