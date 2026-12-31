@@ -1,5 +1,5 @@
 /// Makes many links from one example and a range of numbers.
-namespace imgdl
+namespace utils
 
 /// Links that differ only in a number.
 @derive(Eq)

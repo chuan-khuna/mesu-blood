@@ -1,9 +1,9 @@
 /// Tests of the window as a person meets it: they click and type on the real drawing, play the run's part, and
 /// look at what a screen reader finds on the screen.
-namespace imgdl
+namespace utils
 
 /// A window without a screen, and the work that it asked the tasks to do.
-priv struct Play {
+pub struct Play {
     s: State
     ses: ui.Session<Msg>
     shell: ui.FakeShell = ui.FakeShell {}
@@ -12,9 +12,13 @@ priv struct Play {
 
 priv const FOLDER: str = "D:\\app\\downloads\\2026-12-31-1619"
 
+/// The widths of a new window and of the smallest one. The list of the tools has `NAV_W` of them.
+priv const NEW_W: f32 = 1220.0
+priv const LEAST_W: f32 = 780.0
+
 /// A new window whose settings file was read.
-priv fn opened(w: f32 = 1080.0, h: f32 = 760.0) -> Play {
-    let p = Play { s: State.new("D:\\app\\downloads"), ses: ui.Session.open<Msg>(256, w, h) }
+priv fn opened(w: f32 = NEW_W, h: f32 = 760.0) -> Play {
+    let p = Play { s: State.new("D:\\app\\downloads", "D:\\app\\pages"), ses: ui.Session.open<Msg>(256, w, h) }
     p.tell(.Resized { window: ui.Size { w, h }, scale: 1.0 })
     p.tell(.SettingsRead(Choices {}))
     p.asked.clear()
@@ -33,7 +37,7 @@ priv fn running(n: u64) -> Play {
     p
 }
 
-priv fn Play.tell(mut p: Play, move msg: Msg) {
+pub fn Play.tell(mut p: Play, move msg: Msg) {
     let floor = p.ses.cmd_floor()
     let next: Option<Msg> = .Some(move msg)
     while move next is .Some(cur) {
@@ -46,22 +50,24 @@ priv fn Play.tell(mut p: Play, move msg: Msg) {
 }
 
 /// Draws until the list has its place, as the window's loop does.
-priv fn Play.draw(mut p: Play) {
+pub fn Play.draw(mut p: Play) {
     for _ in 0..4 {
         p.ses.scene.invalidate()
         let _ = p.ses.scene.step_with(p.s, mut p.shell, ui.OutlineText {}, { s, mut v => draw(s, mut v) })
         p.asked.append_move(std.mem.take(mut p.s.asks))
-        let .Some(at) = list_place(p.ses.scene) else { return }
-        if at.w == p.s.grid.w && at.h == p.s.grid.h { return }
-        let sink = p.ses.take_cmds()
-        update(mut p.s, .ListPlaced { w: at.w, h: at.h }, mut sink)
-        p.ses.queue_cmds(move sink)
+        let changes = Places.of(p.ses.scene).changes(p.s)
+        if changes.is_empty() { return }
+        for msg in move changes {
+            let sink = p.ses.take_cmds()
+            update(mut p.s, move msg, mut sink)
+            p.ses.queue_cmds(move sink)
+        }
     }
 }
 
-priv fn Play.run(mut p: Play, move event: Event) { p.tell(.Run { event }) }
+pub fn Play.run(mut p: Play, move event: Event) { p.tell(.Run { event }) }
 
-priv fn Play.input(mut p: Play, ev: ui.Input) {
+pub fn Play.input(mut p: Play, ev: ui.Input) {
     p.ses.scene.input_with(mut p.s, ev, { s, mut v => draw(s, mut v) }, { mut s, move msg, move cmds =>
         update(mut s, move msg, mut cmds)
         move cmds
@@ -69,7 +75,7 @@ priv fn Play.input(mut p: Play, ev: ui.Input) {
     p.draw()
 }
 
-priv fn Play.key(mut p: Play, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { p.input(.Key { key, mods }) }
+pub fn Play.key(mut p: Play, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { p.input(.Key { key, mods }) }
 
 /// What a screen reader finds: a role, a label and a value for each thing on the screen.
 priv struct Found {
@@ -77,6 +83,7 @@ priv struct Found {
     role: u8
     flags: u8
     label: str
+    value: str
 }
 
 priv fn found_in(scene: ui.Scene<Msg>) -> Vec<Found> {
@@ -85,14 +92,14 @@ priv fn found_in(scene: ui.Scene<Msg>) -> Vec<Found> {
     let _ = scene.a11y.pack_full(mut nodes, mut [], mut bytes)
     let out: Vec<Found> = []
     for n in nodes {
-        let l = n.label_at.to_u64()
-        out.push(Found { id: ui.Id { bits: n.id }, role: n.role, flags: n.flags, label: std.text.from_utf8_slice(bytes[l..l + n.label_len.to_u64()]) ?? "?" })
+        let (l, at) = (n.label_at.to_u64(), n.value_at.to_u64())
+        out.push(Found { id: ui.Id { bits: n.id }, role: n.role, flags: n.flags, label: std.text.from_utf8_slice(bytes[l..l + n.label_len.to_u64()]) ?? "?", value: std.text.from_utf8_slice(bytes[at..at + n.value_len.to_u64()]) ?? "?" })
     }
     out
 }
 
 /// Whether `text` is part of something on the screen.
-priv fn Play.shows(p: Play, text: str) -> bool { found_in(p.ses.scene).any { f => f.label.contains(text) } }
+pub fn Play.shows(p: Play, text: str) -> bool { found_in(p.ses.scene).any { f => f.label.contains(text) } }
 
 /// The control with this label, when it can be pressed now.
 priv fn button_in(scene: ui.Scene<Msg>, label: str) -> Option<ui.Id> {
@@ -104,26 +111,26 @@ priv fn button_in(scene: ui.Scene<Msg>, label: str) -> Option<ui.Id> {
 }
 
 /// Presses the left button in the middle of a control. Traps when there is no such control.
-priv fn Play.click(mut p: Play, label: str) {
+pub fn Play.click(mut p: Play, label: str) {
     let .Some(id) = button_in(p.ses.scene, label) else { assert "no button on the screen" == label; return }
     let .Some(at) = p.ses.scene.rect_of(id) else { return }
     p.press_at(at.x + at.w / 2.0, at.y + at.h / 2.0)
 }
 
-priv fn Play.press_at(mut p: Play, x: f32, y: f32) {
+pub fn Play.press_at(mut p: Play, x: f32, y: f32) {
     p.input(.Move { x, y })
     p.input(.Down { x, y })
     p.input(.Up { x, y })
 }
 
 /// Goes to the box for links and types.
-priv fn Play.type_in(mut p: Play, text: str) {
+pub fn Play.type_in(mut p: Play, text: str) {
     let .Some(at) = p.ses.scene.rect_of(sheet_id()) else { return }
     p.press_at(at.x + 30.0, at.y + 12.0)
     p.input(.Commit { text: text.clone() })
 }
 
-priv fn Play.jobs(p: Play) -> Vec<Job> {
+pub fn Play.jobs(p: Play) -> Vec<Job> {
     let out: Vec<Job> = []
     for a in p.asked { if a is .Start { job } { out.push(job.clone()) } }
     out
@@ -340,10 +347,10 @@ test "the settings are remembered at once and count for the next run" {
 }
 
 test "the settings fit in the smallest window" {
-    let p = opened(640.0, 520.0)
+    let p = opened(LEAST_W, 520.0)
     p.click("Settings")
     let .Some(at) = p.ses.scene.rect_of(panel_id()) else { assert false; return }
-    assert at.x >= 0.0 && at.y >= 0.0 && at.x + at.w <= 640.0 && at.y + at.h <= 520.0
+    assert at.x >= 0.0 && at.y >= 0.0 && at.x + at.w <= LEAST_W && at.y + at.h <= 520.0
     // The controls of every row end at the same place.
     let .Some(value) = p.ses.scene.rect_of(panel_id().child("retry_delay").child("value")) else { assert false; return }
     let .Some(numbers) = p.ses.scene.rect_of(panel_id().child("retries").child("choices")) else { assert false; return }
@@ -415,10 +422,10 @@ test "a double click selects the number, and Escape leaves the list as it was" {
 }
 
 test "the generator fits in the smallest window" {
-    let p = opened(640.0, 520.0)
+    let p = opened(LEAST_W, 520.0)
     p.click("Generate links")
     let .Some(at) = p.ses.scene.rect_of(panel_id()) else { assert false; return }
-    assert at.x >= 0.0 && at.y >= 0.0 && at.x + at.w <= 640.0 && at.y + at.h <= 520.0
+    assert at.x >= 0.0 && at.y >= 0.0 && at.x + at.w <= LEAST_W && at.y + at.h <= 520.0
     assert !ui.Scene.reads_viewport(p.ses.scene)
 }
 
@@ -453,7 +460,7 @@ test "a slider follows the pointer and the keys, and is remembered when the poin
 
 test "the settings button is where Windows leaves the pointer to it, and the list ends above the edge" {
     let p = opened()
-    let at = settings_button_place(1080.0)
+    let at = settings_button_place(NEW_W)
     let .Some(button) = p.ses.scene.rect_of(settings_button_id()) else { assert false; return }
     assert button.x == at.x && button.y == at.y && button.w == at.w && button.h == at.h
     let .Some(list) = p.ses.scene.rect_of(list_id()) else { assert false; return }

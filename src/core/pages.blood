@@ -1,0 +1,193 @@
+/// What a run of the Firecrawl tool is asked for, and the files that it makes. `scrape.blood` runs it.
+namespace utils
+
+/// What Firecrawl does with an address.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// Reads the pages that the person names.
+    Scrape
+    /// Follows the links of a site and saves each page.
+    Crawl
+    /// Lists the links of a site and saves nothing.
+    Map
+}
+
+/// What a scraped page is saved as. A crawl always saves Markdown.
+@derive(Copy, Eq, Show)
+pub enum PageFormat {
+    Markdown
+    /// The page without its scripts and styles.
+    Html
+    /// The page as it came.
+    RawHtml
+}
+
+/// Firecrawl's name for it.
+priv fn PageFormat.word(f: PageFormat) -> str {
+    match f {
+        .Markdown => "markdown"
+        .Html => "html"
+        .RawHtml => "rawHtml"
+    }
+}
+
+pub fn PageFormat.ending(f: PageFormat) -> str { if f is .Markdown { "md" } else { "html" } }
+
+/// What the settings say about every run of the Firecrawl tool, with the defaults.
+@derive(Copy, Eq, Show)
+pub struct PageChoices {
+    /// Pages that are read at the same time.
+    pub at_once: u64 = 8
+    /// The pause between two pages of a crawl.
+    pub delay_ms: u64 = 0
+    /// How long one page may take.
+    pub timeout_s: u64 = 30
+    /// Whether to read sites that know only TLS 1.2.
+    pub old_tls: bool = false
+}
+
+/// What a run of the Firecrawl tool needs to start.
+@derive(Eq)
+pub struct PageJob {
+    pub mode: Mode
+    /// From `read_addresses`. A crawl and a map have one.
+    pub links: Vec<str>
+    pub format: PageFormat = .Markdown
+    /// Keeps the menus, headers and footers.
+    pub whole_page: bool = false
+    /// The most pages of a crawl, or links of a map.
+    pub most: u64 = 100
+    /// How many links lead from the address to a page at most.
+    pub depth: Option<u64> = .None
+    /// Leaves the path of the address.
+    pub whole_site: bool = false
+    /// Regular expressions for paths, with spaces between them, or empty.
+    pub include: str = ""
+    pub exclude: str = ""
+    /// What each link of a map contains.
+    pub search: str = ""
+    /// The folder `pages`. Each run makes a folder of its own in it.
+    pub pages: str
+    /// The name of that folder, or empty for the date and time.
+    pub folder: str = ""
+    /// The folder of a crawl that was stopped, when this one goes on with it.
+    pub goes_on_in: Option<str> = .None
+    pub choices: PageChoices = PageChoices {}
+}
+
+pub fn PageJob.page_spec(j: PageJob) -> fcb.api.ScrapeSpec {
+    let format = if j.mode is .Scrape { j.format } else { PageFormat.Markdown }
+    fcb.api.ScrapeSpec { formats: [fcb.api.Format { name: format.word() }], only_main_content: !j.whole_page, timeout_ms: j.choices.timeout_s * 1000 }
+}
+
+pub fn PageJob.crawl_spec(j: PageJob) -> fcb.api.CrawlSpec {
+    fcb.api.CrawlSpec {
+        url: j.links[0].clone()
+        limit: j.most
+        max_depth: j.depth ?? std.u64.MAX
+        include_paths: words_of(j.include)
+        exclude_paths: words_of(j.exclude)
+        entire_domain: j.whole_site
+        concurrency: j.choices.at_once
+        delay_ms: j.choices.delay_ms
+        page: j.page_spec()
+    }
+}
+
+pub fn PageJob.map_spec(j: PageJob) -> fcb.api.MapSpec { fcb.api.MapSpec { url: j.links[0].clone(), limit: j.most, search: j.search.trim().clone() } }
+
+/// What decides which pages belong to a crawl. A crawl goes on only with the same ones.
+pub fn PageJob.terms(j: PageJob) -> Vec<str> {
+    let out: Vec<str> = []
+    if j.depth is .Some(n) { out.push("depth $n") }
+    if j.whole_site { out.push("whole site") }
+    for word in words_of(j.include) { out.push("only $word") }
+    for word in words_of(j.exclude) { out.push("not $word") }
+    out
+}
+
+/// The parts of a text that spaces or line breaks separate.
+priv fn words_of(text: str) -> Vec<str> {
+    let plain: str = text.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    [word.clone() for word in plain.split(" ") if !word.is_empty()]
+}
+
+/// A page that is saved.
+@derive(Eq)
+pub struct Page {
+    pub link: str
+    /// The link when the page has no title.
+    pub title: str
+    /// Its file. Empty for a page of a crawl, whose files can get other numbers until the crawl ends: `page_file`
+    /// finds it.
+    pub path: str = ""
+    pub bytes: u64
+    /// What Firecrawl could not do with it, or empty.
+    pub warning: str = ""
+}
+
+@derive(Eq)
+pub struct FailedPage {
+    pub link: str
+    /// One sentence for the person.
+    pub reason: str
+}
+
+/// What stands above the text of a Markdown file.
+@derive(Eq)
+pub struct PageHead {
+    pub link: str = ""
+    pub title: str = ""
+    /// The byte at which the text begins.
+    pub end: u64 = 0
+}
+
+/// Reads the lines above the text. A file without them has an empty `PageHead`.
+pub fn read_front(text: str) -> PageHead {
+    let none = PageHead {}
+    if !text.starts_with("---\n") { return none }
+    let end = text.find_from("\n---\n", 3) ?? return none
+    let out = PageHead { end: end + 5 }
+    let lines: str = text[4..std.num.max(end, 4)].clone()
+    for line in lines.split("\n") {
+        if line.starts_with("url: ") { out.link = std.json.decode<str>(line[5..]) ?? "" }
+        if line.starts_with("title: ") { out.title = std.json.decode<str>(line[7..]) ?? "" }
+    }
+    while out.end < text.len() && text.byte(out.end) == '\n' { out.end += 1 }
+    out
+}
+
+/// The file of a page that a run saved in `folder`. Gives nothing when it is gone.
+pub fn page_file(folder: str, page: Page) -> Option<str> needs { std.sys.Fs } {
+    if !page.path.is_empty() { return .Some(page.path.clone()) }
+    // The number in front changes, the rest of the name does not. Several links can lead to one name.
+    let whole = fcb.file_name_for(page.link, 0)
+    let rest: str = whole[4..].clone()
+    for e in (try std.sys.Fs.list(folder)).ok() ?? [] {
+        if !e.name.ends_with(rest) || whole_number(e.name[..e.name.len() - rest.len()]).is_none() { continue }
+        let path = in_folder(folder, e.name)
+        let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        if read_front(text).link == page.link { return .Some(path) }
+    }
+    .None
+}
+
+/// The name for the file of a scraped page, without its ending.
+pub fn page_stem(link: str) -> str {
+    let from = (link.find("://") ?? 0) + 3
+    let to = link.len()
+    while to > from && link.byte(to - 1) == '/' { to -= 1 }
+    let clean = clean_name(link[std.num.min(from, to)..to])
+    if clean.is_empty() { "page" } else { clean }
+}
+
+/// The links that the person typed, with spaces between them. Browsers let people leave out `https://`, so this does
+/// too. Answers what is no link in the second place.
+pub fn read_addresses(text: str) -> (Vec<str>, Option<str>) {
+    let out: Vec<str> = []
+    for word in words_of(text) {
+        let link = fcb.api.page_url(word) catch { fcb.api.Fault { .. } => return (out, .Some(word.clone())) }
+        if !out.contains(link) { out.push(link) }
+    }
+    (out, .None)
+}

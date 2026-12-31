@@ -1,7 +1,7 @@
 /// Tests of the whole program without a screen: the window's loop, its tasks, a real run, a disk in memory,
 /// scripted servers and a scripted Windows. The person's part presses the controls through the same queue that
 /// Windows fills.
-namespace imgdl
+namespace utils
 
 /// Plays Windows, and writes down what it was asked.
 priv layer Desk.Script(log: std.sync.Channel<str>): Desk {
@@ -10,8 +10,13 @@ priv layer Desk.Script(log: std.sync.Channel<str>): Desk {
         let _ = log.send("open ${image.path()[image.path().rfind("\\") ?? 0..]}")
         fail DeskFailed {}
     }
-    fn show_in_folder(image: SavedImage) fails { DeskFailed } {}
+    fn show_in_folder(path: str) fails { DeskFailed } { let _ = log.send("show $path") }
     fn free_title(window: u64, place: ui.Rect) {}
+}
+
+/// Firecrawl itself, with a scripted web.
+priv layer PageEngine.Script: PageEngine needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn run(job: PageJob, halt: std.sync.Channel<()>, events: std.sync.Channel<PageEvent>) { provide { fcb.InOrder(2), AnyName, Site } { scrape(job, halt, events) } }
 }
 
 priv fn event(kind: u32, mods: u32 = 0, a: i32 = 0, b: i32 = 0) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods, a, b, t_ns: 0 } }
@@ -26,7 +31,7 @@ priv fn press(mut r: ui.app.Runner<ui.app.Main, Msg>, label: str) -> Vec<ui.engi
     [event(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, (id.bits & 0xffff_ffff).to_u32().to_i32(), (id.bits >> 32).to_u32().to_i32())]
 }
 
-priv const PROGRAM: str = "D:\\app\\imgdl.exe"
+priv const PROGRAM: str = "D:\\app\\utils.exe"
 /// Seconds until a test gives up on a screen that does not come.
 priv const PATIENCE: i64 = 20
 
@@ -36,7 +41,7 @@ test "a person adds a text file, converts, runs, retries, opens a file and close
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         provide { std.sys.MemFs } {
             provide { Web, Pictures.Script, Desk.Script(log) } {
-                provide { Engine.Real } {
+                provide { Engine.Real, PageEngine.Script } {
                     std.sys.Fs.make_dir_all("D:\\app")?
                     std.sys.Fs.make_dir_all("D:\\asked")?
                     std.sys.Fs.write("D:\\list.txt", std.bytes.of_str("https://a.com/a.webp\r\nhttps://a.com/missing.jpg\r\n"))?
@@ -81,7 +86,7 @@ test "closing the window during a run stops the run first and leaves no part of 
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         provide { std.sys.MemFs } {
             provide { Web, Pictures.Script, Desk.Script(log) } {
-                provide { Engine.Real } {
+                provide { Engine.Real, PageEngine.Script } {
                     std.sys.Fs.make_dir_all("D:\\app")?
                     std.sys.Fs.make_dir_all("D:\\asked")?
                     std.sys.Fs.write("D:\\list.txt", std.bytes.of_str("https://a.com/endless.jpg"))?
@@ -103,6 +108,93 @@ test "closing the window during a run stops the run first and leaves no part of 
                     }
                     assert stage == 3
                     for d in std.sys.Fs.list("D:\\app\\downloads")? { assert std.sys.Fs.list("D:\\app\\downloads\\${d.name}")?.is_empty() }
+                }
+            }
+        }
+    }
+}
+
+/// Puts the focus on a control and types.
+priv fn type_at(id: ui.Id, text: str) -> Vec<ui.engine.HostEvent> {
+    let out = [event(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_FOCUS, (id.bits & 0xffff_ffff).to_u32().to_i32(), (id.bits >> 32).to_u32().to_i32())]
+    for i in 0..text.len() { out.push(event(ui.engine.EV_TEXT, 0, 0, text.byte(i).to_i32())) }
+    out
+}
+
+test "a person crawls a site, reads a page, shows it in its folder and closes" {
+    let log = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script, Desk.Script(log) } {
+                provide { Engine.Real, PageEngine.Script } {
+                    std.sys.Fs.make_dir_all("D:\\app")?
+                    let r = ui.app.Runner<ui.app.Main, Msg>.open_headless(.Scale1x)
+                    defer r.close()
+                    let deadline = std.sys.Clock.wall().ns + PATIENCE * 1_000_000_000
+                    let stage: u64 = 0
+                    let read = ""
+                    let failed: u64 = 0
+                    serve(mut r, PROGRAM) { mut r, s =>
+                        if std.sys.Clock.wall().ns > deadline { r.request_quit() }
+                        let is_over = s.scraper.phase is .Idle && s.scraper.outcome is .Some(.Finished)
+                        let input = match stage {
+                            0 => press(mut r, "Firecrawl")
+                            1 => press(mut r, "CRAWL")
+                            2 => type_at(address_id(), "a.com")
+                            3 => if s.scraper.address == "a.com" { press(mut r, "Start") } else { [] }
+                            4 => if is_over { failed = s.scraper.failed.len(); press(mut r, "Read Deep") } else { [] }
+                            5 => if s.scraper.open_text is .Some(text) { read = text.clone(); press(mut r, "Open folder") } else { [] }
+                            6 => if log.len() > 0 { [event(ui.engine.EV_QUIT)] } else { [] }
+                            _ => []
+                        }
+                        if !input.is_empty() { stage += 1 }
+                        input
+                    }
+                    assert stage == 7
+                    assert read.contains("Text of Deep.") && !read.contains("title:")
+                    assert failed == 1
+                }
+            }
+        }
+    }
+    let said: Vec<str> = []
+    let _ = log.drain(mut said)
+    assert said.len() == 1 && said[0].starts_with("show D:\\app\\pages\\") && said[0].ends_with("a.com_a_deep.md")
+}
+
+test "closing the window during a crawl stops it first" {
+    let log = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script, Desk.Script(log) } {
+                provide { Engine.Real, PageEngine.Script } {
+                    std.sys.Fs.make_dir_all("D:\\app")?
+                    let r = ui.app.Runner<ui.app.Main, Msg>.open_headless(.Scale1x)
+                    defer r.close()
+                    let began = std.sys.Clock.wall().ns
+                    let stage: u64 = 0
+                    let was_closing = false
+                    serve(mut r, PROGRAM) { mut r, s =>
+                        if std.sys.Clock.wall().ns > began + PATIENCE * 1_000_000_000 { r.request_quit() }
+                        was_closing = was_closing || s.is_closing && s.scraper.phase is .Stopping
+                        let input = match stage {
+                            0 => press(mut r, "Firecrawl")
+                            1 => press(mut r, "CRAWL")
+                            2 => press(mut r, "WHOLE SITE")
+                            3 => type_at(address_id(), "a.com/slow")
+                            4 => if s.scraper.address == "a.com/slow" { press(mut r, "Start") } else { [] }
+                            // The page `endless` holds the run now.
+                            5 => if s.scraper.saved.len() == 3 { [event(ui.engine.EV_QUIT)] } else { [] }
+                            _ => []
+                        }
+                        if !input.is_empty() { stage += 1 }
+                        input
+                    }
+                    assert stage == 6 && was_closing
+                    // `endless` alone takes 20 seconds.
+                    assert std.sys.Clock.wall().ns - began < 15 * 1_000_000_000
                 }
             }
         }

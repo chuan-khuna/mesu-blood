@@ -1,6 +1,15 @@
 /// Everything on screen, as one value. A message from the person or from the run changes it through `update`,
 /// drawing only reads it, and work for other threads leaves it as an `Ask`.
-namespace imgdl
+namespace utils
+
+/// What the window can do. Each tool has its own controls, and both can work at the same time.
+@derive(Copy, Eq, Show)
+pub enum Tool {
+    /// Downloads images.
+    Images
+    /// Reads web pages with Firecrawl.
+    Pages
+}
 
 @derive(Copy, Eq, Show)
 pub enum Phase {
@@ -68,6 +77,12 @@ pub enum Ask {
     Tell { command: Command }
     Open { image: SavedImage }
     ShowInFolder { image: SavedImage }
+    Scrape { job: PageJob }
+    /// Stops the run of the Firecrawl tool.
+    StopScrape
+    /// Reads the file of a page that a run saved in `folder`.
+    ReadPage { folder: str, page: Page }
+    ShowPage { folder: str, page: Page }
     LoadThumb { file: u64, image: SavedImage, size: PixelSize }
     /// Frees a picture that is no longer on screen.
     Release { image: ui.ImageId }
@@ -82,7 +97,31 @@ pub enum Dialog {
     Generator
 }
 
+/// What the wheel, a scroll bar or a key moves.
+@derive(Copy, Eq, Show)
+pub enum Scroll {
+    /// The open tab's list of the image tool.
+    Files
+    /// The open tab's list of the Firecrawl tool.
+    Pages
+    /// The text of a page.
+    Reader
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScrollMove {
+    /// The wheel turned.
+    By { dy: f32 }
+    /// The scroll bar was pressed or dragged to this offset.
+    To { offset: f32 }
+    Step { step: Step }
+    /// The pointer let the scroll bar go.
+    End
+}
+
 pub struct State {
+    pub tool: Tool = .Images
+    pub scraper: Scraper
     pub sheet: Sheet = Sheet {}
     /// What the lines of `sheet` hold.
     pub links: Links = Links {}
@@ -178,6 +217,9 @@ pub enum Step {
 
 pub enum Msg {
     // From the person.
+    ToolChosen { tool: Tool }
+    /// For the Firecrawl tool.
+    Scraper { msg: ScraperMsg }
     Edited { edit: Edit }
     /// The pointer went down in the box for links. The caret goes there, or a double click selects the line.
     SheetPressed { edit: Edit }
@@ -259,8 +301,10 @@ pub const HOLD_S: u64 = 3
 pub const PAGE_FILES: u64 = 100
 
 /// The state of a new window, which reads the settings file first.
-pub fn State.new(downloads: str) -> State {
-    let s = State { downloads: downloads.clone() }
+///
+/// Images go to the folder `downloads`, and pages to `pages`.
+pub fn State.new(downloads: str, pages: str) -> State {
+    let s = State { downloads: downloads.clone(), scraper: Scraper { pages: pages.clone() } }
     s.asks.push(.ReadSettings)
     s
 }
@@ -335,6 +379,8 @@ priv fn State.open_page(mut s: State, page: u64) {
 
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
+        .ToolChosen { tool } => s.tool = tool
+        .Scraper { msg: inner } => s.update_scraper(move inner, mut cmds)
         .Edited { edit } => s.edit(edit)
         .SheetPressed { edit } => {
             let is_whole = edit is .SelectRun { .. }
@@ -374,7 +420,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .SettingsAsked => {
             s.dialog = .Settings
-            cmds.focus(at_once_id(s.choices().at_once))
+            cmds.focus(if s.tool is .Pages { pages_at_once_id(s.choices().pages.at_once) } else { at_once_id(s.choices().at_once) })
         }
         .GeneratorAsked => {
             s.dialog = .Generator
@@ -403,12 +449,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .StopAsked => s.stop()
         .RetryAsked => s.retry()
         .CloseAsked => {
-            if s.phase.is_active() {
-                s.is_closing = true
-                s.stop()
-            } else {
-                cmds.quit()
-            }
+            s.is_closing = true
+            s.stop()
+            s.stop_scrape()
+            s.quit_when_over(mut cmds)
         }
         .NoticeRead => { s.notice = .None }
         .TabChosen { tab } => { s.tab = tab }
@@ -453,7 +497,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .RunReturned => {
             s.phase = .Idle
-            if s.is_closing { cmds.quit() } else if std.mem.take(mut s.next_job) is .Some(job) { s.begin(job) }
+            if s.is_closing { s.quit_when_over(mut cmds) } else if std.mem.take(mut s.next_job) is .Some(job) { s.begin(job) }
         }
         .Trouble { problem } => { s.notice = .Some(problem) }
         .ThumbReady { file, image } => {
@@ -577,6 +621,11 @@ priv fn State.choose(mut s: State, choice: Choice) {
     s.chosen = .Some(choices)
 }
 
+/// Closes the window when the person asked for it and no run can change files any more.
+pub fn State.quit_when_over(s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.is_closing && !s.phase.is_active() && !s.scraper.phase.is_active() { cmds.quit() }
+}
+
 priv fn State.stop(mut s: State) {
     if s.phase is .Idle | .Ended | .Stopping { return }
     s.phase = .Stopping
@@ -623,7 +672,7 @@ priv fn State.hear(mut s: State, event: Event, mut cmds: ui.Cmds<Msg>) {
             s.outcome = .Some(outcome.clone())
             s.transfers.clear()
             s.phase = .Ended
-            if s.is_closing { cmds.quit() }
+            s.quit_when_over(mut cmds)
         }
     }
 }

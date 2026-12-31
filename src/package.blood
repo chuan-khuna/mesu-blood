@@ -1,10 +1,10 @@
-/// The image downloader, a Windows desktop window. All of it is Blood: `ffi` names functions that Windows itself
+/// Tools in one Windows desktop window. All of it is Blood: `ffi` names functions that Windows itself
 /// brings, see `core/windows.blood`.
 Package {
-    name: "imgdl"
+    name: "utils"
     version: "0.1.0"
-    entry: "imgdl.main"
-    windows: Windows { icon: "assets/imgdl.ico", product: "Image downloader", description: "Image downloader" }
+    entry: "utils.main"
+    windows: Windows { icon: "assets/utils.ico", product: "Utils", description: "Utils" }
     ffi: Ffi {
         symbols: [
             "CoInitializeEx", "CoUninitialize", "CommDlgExtendedError", "GetOpenFileNameW", "GlobalAlloc", "GlobalFree", "ILFree",
@@ -17,6 +17,8 @@ Package {
         }
     }
     deps: [
+        Dep { name: "fcb", source: .Path { path: "../vendor/firecrawl-blood" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "fcb.api", source: .Path { path: "../vendor/firecrawl-blood/pkg/api" }, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "image", source: .Blood }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

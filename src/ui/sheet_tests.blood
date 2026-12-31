@@ -1,4 +1,4 @@
-namespace imgdl
+namespace utils
 
 priv fn typed(text: str) -> Sheet {
     let s = Sheet {}

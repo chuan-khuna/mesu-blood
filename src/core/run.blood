@@ -1,6 +1,6 @@
 /// Downloads the images of a list. It knows nothing about the window: commands come in on one channel, and
 /// messages go out on another.
-namespace imgdl
+namespace utils
 
 /// What a run needs to start.
 @derive(Eq)

@@ -1,0 +1,34 @@
+namespace utils
+
+test "the lines above the text of a page can be read again" {
+    let text = fcb.page_text(fcb.CrawlPage { url: "https://a.com/", title: "A \"title\"\\", markdown: "# Hello" })
+    let front = read_front(text)
+    assert front.link == "https://a.com/" && front.title == "A \"title\"\\" && text[front.end..] == "# Hello\n"
+    for plain in ["", "---", "---\n", "---\n---\n", "# Hello", "---\nurl: \"x\"\n"] { assert read_front(plain).link.is_empty() }
+    assert read_front("---\nurl: \"x").end == 0
+}
+
+test "a scraped page gets a name that Windows accepts" {
+    assert page_stem("https://a.com/docs/x?y=1&z=2") == "a.com_docs_x_y=1&z=2"
+    assert page_stem("https://a.com/") == "a.com"
+}
+
+test "addresses need no https, and stand beside each other" {
+    assert read_addresses("a.com  http://b.com/x\nhttps://a.com/") == (["https://a.com/", "http://b.com/x"], Option<str>.None)
+    assert read_addresses("a.com ftp://b.com") == (["https://a.com/"], .Some("ftp://b.com"))
+    assert read_addresses("https://me:secret@a.com").1.is_some()
+    assert read_addresses("  ") == ([], Option<str>.None)
+}
+
+test "a job asks Firecrawl for what the person chose" {
+    let choices = PageChoices { at_once: 4, delay_ms: 1_500, timeout_s: 10 }
+    let j = PageJob { mode: .Crawl, links: ["https://a.com/docs"], pages: "D:\\pages", choices, format: .Html, whole_page: true, most: 20, depth: .Some(2), whole_site: true, include: " ^/docs/  ^/api/ ", search: " api " }
+    let c = j.crawl_spec()
+    assert c.url == "https://a.com/docs" && c.limit == 20 && c.max_depth == 2 && c.entire_domain && c.concurrency == 4 && c.delay_ms == 1_500
+    assert c.include_paths == ["^/docs/", "^/api/"] && c.exclude_paths.is_empty()
+    // A crawl always saves Markdown.
+    assert c.page.wants("markdown") && !c.page.wants("html") && !c.page.only_main_content && c.page.timeout_ms == 10_000
+    assert PageJob { mode: .Scrape, ..j.clone() }.page_spec().wants("html")
+    assert j.map_spec().search == "api" && j.map_spec().limit == 20
+    assert PageJob { depth: .None, ..j.clone() }.terms() != j.terms()
+}

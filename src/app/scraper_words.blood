@@ -1,0 +1,73 @@
+/// The sentences of the Firecrawl tool.
+namespace utils
+
+/// What a mode does with an address.
+pub fn mode_words(mode: Mode) -> str {
+    match mode {
+        .Scrape => "Reads the pages that you name."
+        .Crawl => "Follows the links of a site."
+        .Map => "Lists the links of a site."
+    }
+}
+
+pub fn format_words(format: PageFormat) -> str {
+    match format {
+        .Markdown => "Plain text with headings and links."
+        .Html => "Without scripts and styles."
+        .RawHtml => "As the site sent it."
+    }
+}
+
+/// `1 page` or `12 pages`.
+pub fn pages_words(n: u64) -> str { if n == 1 { "1 page" } else { "$n pages" } }
+
+/// The pages that a run is done with, and all that it knows.
+pub fn Scraper.progress(r: Scraper) -> (u64, u64) {
+    let done = r.saved.len() + r.failed.len()
+    let all = if r.job is .Some(job) && job.mode is .Scrape { job.links.len() } else { r.known + r.failed.len() }
+    (done, std.num.max(done, all))
+}
+
+/// What the run does, in a few words.
+pub fn scrape_title(s: State) -> str {
+    if s.is_closing { return "Stopping. The window closes after that." }
+    let r: view Scraper = s.scraper
+    if r.phase is .Stopping { return "Stopping" }
+    if r.phase.is_active() && r.job is .Some(job) {
+        return match job.mode {
+            .Scrape => "Reading ${pages_words(job.links.len())}"
+            .Crawl => "Crawling"
+            .Map => "Looking for links"
+        }
+    }
+    match r.outcome {
+        .None => "Ready"
+        .Some(.Finished) => if r.failed.is_empty() { "Finished" } else if r.saved.is_empty() { "No page was saved" } else { "Finished, but not every page was saved" }
+        .Some(.Stopped) => "Stopped"
+        .Some(.Broken { .. }) => if r.saved.is_empty() { "The run could not begin" } else { "The run ended early" }
+    }
+}
+
+/// One line that explains the title.
+pub fn scrape_detail(r: Scraper) -> str {
+    if r.phase is .Stopping { return "What is saved stays." }
+    if r.phase.is_active() {
+        if !r.has_pages() { return "The links appear when all of them are known." }
+        let (done, all) = r.progress()
+        return "$done of ${pages_words(all)} done${if r.job is .Some(job) && job.mode is .Crawl { ", and more links may follow" } else { "" }}."
+    }
+    match r.outcome {
+        .None => "Type a web address, then click Start."
+        .Some(.Finished) => if !r.has_pages() { "${if r.links.len() == 1 { "1 link was" } else { "${r.links.len()} links were" }} found." } else if r.failed.is_empty() { "${if r.saved.len() == 1 { "1 page is" } else { "${r.saved.len()} pages are" }} saved." } else { "Open the Failed tab to see why." }
+        .Some(.Stopped) => if r.can_go_on() { "Continue goes on from here. Start begins a new run." } else { "Start begins again." }
+        .Some(.Broken { detail }) => detail.clone()
+    }
+}
+
+/// What stands in an empty list.
+pub fn nothing_words(r: Scraper) -> str {
+    if r.tab is .Failed { return "No page failed." }
+    if r.has_pages() {
+        if r.phase.is_active() { "Pages appear here as soon as they are saved." } else { "Pages that a run saves appear here." }
+    } else if r.phase.is_active() { "The links appear here." } else { "Links that a map finds appear here." }
+}

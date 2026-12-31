@@ -1,4 +1,4 @@
-namespace imgdl
+namespace utils
 
 test "a list keeps each link once and counts the other lines" {
     let l = Links.read(["https://a.com/1.jpg", "", "  hello ", " HTTP://b.com/2.png\t", "https://a.com/1.jpg", "https://a.com/1.jpg#top"])

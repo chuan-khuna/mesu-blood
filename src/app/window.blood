@@ -1,17 +1,37 @@
 /// Opens the window, and joins it to the run and to the tasks that may wait.
 ///
-/// The window's thread owns the state. It sends work to three kinds of tasks and never waits for them: one runs
-/// the downloads, one asks Windows and the disk, and two make small pictures.
-namespace imgdl
+/// The window's thread owns the state. It sends work to four kinds of tasks and never waits for them: one runs
+/// the downloads, one runs Firecrawl, one asks Windows and the disk, and two make small pictures.
+namespace utils
 
 /// What performs a run. A test may put a scripted run in its place.
 pub service Engine {
-    /// Like `imgdl.run`.
+    /// Like `utils.run`.
     fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>)
 }
 
 pub layer Engine.Real: Engine needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>) { imgdl.run(job, commands, events) }
+    fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>) { utils.run(job, commands, events) }
+}
+
+/// What performs a run of the Firecrawl tool. A test may put a scripted web in its place.
+pub service PageEngine {
+    /// Like `utils.scrape`.
+    fn run(job: PageJob, halt: std.sync.Channel<()>, events: std.sync.Channel<PageEvent>)
+}
+
+/// Firecrawl's own way to the web. It is new for each run, so that a run starts with the settings of that moment.
+pub layer PageEngine.Real: PageEngine needs { tls.Tls, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    fn run(job: PageJob, halt: std.sync.Channel<()>, events: std.sync.Channel<PageEvent>) {
+        // The person names the sites, so plain http and servers at home are fine. Firecrawl follows redirects itself.
+        let network = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true).with_max_idle_per_host(MOST_PAGES_AT_ONCE)
+        try {
+            provide {
+                fcb.InOrder(std.tasks.Tasks.width()), http.DnsLookup, fcb.Guarded, http.Client.Reactor(network), fcb.Direct,
+                fcb.Tls12Sites(true), fcb.OrOlder(job.choices.old_tls), fcb.Patient,
+            } { scrape(job, halt, events) }
+        } catch { std.sys.IoError { .. } => { let _ = events.send(.ScrapeEnded(.Broken { detail: "Windows did not give the random numbers that Firecrawl needs to begin." })) } }
+    }
 }
 
 /// What a task tells the window's thread. Each `Ask` that goes to a task has one `Note` as its answer.
@@ -35,8 +55,8 @@ priv const MOST_LIST_BYTES: u64 = 16 * 1024 * 1024
 
 /// Shows the window until the person closes it. A run that still goes on is stopped cleanly first. The settings
 /// file and the downloads are beside `program`.
-pub fn show(program: str) needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ui.WindowHost, Desk } {
-    provide { Engine.Real } {
+pub fn show(program: str) needs { http.Client, Pictures, tls.Tls, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, Desk } {
+    provide { Engine.Real, PageEngine.Real } {
         let r = ui.app.Runner<ui.app.Main, Msg>.open()
         defer r.close()
         r.font(SYMBOLS, "Segoe Fluent Icons")
@@ -47,28 +67,36 @@ pub fn show(program: str) needs { http.Client, Pictures, std.sys.Fs, std.sys.Clo
 
 /// Runs an opened window together with its tasks. Asks `more_input` after each frame for events to put in the
 /// window's queue. A test plays the person there, and the program has none.
-pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |mut ui.app.Runner<ui.app.Main, Msg>, State| -> Vec<ui.engine.HostEvent>) needs { Engine, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, Desk } {
+pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |mut ui.app.Runner<ui.app.Main, Msg>, State| -> Vec<ui.engine.HostEvent>) needs { Engine, PageEngine, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, Desk } {
     let settings_path = settings_beside(program)
     let jobs = std.sync.Channel.new<Job>(0)
     let commands = std.sync.Channel.new<Command>(0)
     let events = std.sync.Channel.new<Event>(EVENT_ROOM)
+    let page_jobs = std.sync.Channel.new<PageJob>(0)
+    let halt = std.sync.Channel.new<()>(0)
+    let page_events = std.sync.Channel.new<PageEvent>(EVENT_ROOM)
     let chores = std.sync.Channel.new<Ask>(0)
     let pictures = std.sync.Channel.new<Ask>(0)
     let notes = std.sync.Channel.new<Note>(0)
     scope {
         let runner = fork { run_jobs(jobs, commands, events, notes) }
+        let scraper = fork { run_page_jobs(page_jobs, halt, page_events) }
         let helper = fork { do_chores(chores, notes, settings_path) }
         let painter_1 = fork { make_pictures(pictures, notes) }
         let painter_2 = fork { make_pictures(pictures, notes) }
-        drive(mut r, State.new(downloads_beside(program)), jobs, commands, events, chores, pictures, notes, more_input)
+        drive(mut r, State.new(downloads_beside(program), pages_beside(program)), jobs, commands, events, page_jobs, halt, page_events, chores, pictures, notes, more_input)
         // The run may still wait for a retry, or for room for its last messages.
         let _ = commands.send(.Stop)
         std.sync.Channel.close(commands)
         std.sync.Channel.close(jobs)
+        std.sync.Channel.close(halt)
+        std.sync.Channel.close(page_jobs)
         std.sync.Channel.close(chores)
         std.sync.Channel.close(pictures)
         loop { let _ = events.recv() catch { std.sync.ChannelClosed {} => break } }
+        loop { let _ = page_events.recv() catch { std.sync.ChannelClosed {} => break } }
         std.tasks.Task.join_ok(move runner)
+        std.tasks.Task.join_ok(move scraper)
         std.tasks.Task.join_ok(move helper)
         std.tasks.Task.join_ok(move painter_1)
         std.tasks.Task.join_ok(move painter_2)
@@ -76,6 +104,9 @@ pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move events)
+    std.sync.Channel.release(move page_jobs)
+    std.sync.Channel.release(move halt)
+    std.sync.Channel.release(move page_events)
     std.sync.Channel.release(move chores)
     std.sync.Channel.release(move pictures)
     std.sync.Channel.release(move notes)
@@ -88,6 +119,9 @@ priv fn drive(
     jobs: std.sync.Channel<Job>,
     commands: std.sync.Channel<Command>,
     events: std.sync.Channel<Event>,
+    page_jobs: std.sync.Channel<PageJob>,
+    halt: std.sync.Channel<()>,
+    page_events: std.sync.Channel<PageEvent>,
     chores: std.sync.Channel<Ask>,
     pictures: std.sync.Channel<Ask>,
     notes: std.sync.Channel<Note>,
@@ -121,6 +155,10 @@ priv fn drive(
             let .Ok(event) = events.try_recv() else { break }
             tell(mut r, mut s, .Run { event })
         }
+        for _ in 0..EVENTS_A_FRAME {
+            let .Ok(event) = page_events.try_recv() else { break }
+            tell(mut r, mut s, .Scraper(.Run { event }))
+        }
         if run_returned && events.len() == 0 {
             run_returned = false
             tell(mut r, mut s, .RunReturned)
@@ -131,7 +169,7 @@ priv fn drive(
         }
         let now = std.sys.Clock.wall().ns / 1_000_000_000
         if s.needs_time() && s.now != now { tell(mut r, mut s, .Ticked { now }) }
-        if list_size(mut r) is .Some(at) && (at.w != s.grid.w || at.h != s.grid.h) { tell(mut r, mut s, .ListPlaced { w: at.w, h: at.h }) }
+        for msg in move places_in(mut r).changes(s) { tell(mut r, mut s, msg) }
         for ask in std.mem.take(mut s.asks) {
             match ask {
                 .Start { job } => {
@@ -140,6 +178,12 @@ priv fn drive(
                     let _ = jobs.send(job.clone())
                 }
                 .Tell { command } => { let _ = commands.send(command) }
+                .Scrape { job } => {
+                    // A stop that came when the last run was over.
+                    let _ = halt.drain(mut [])
+                    let _ = page_jobs.send(job.clone())
+                }
+                .StopScrape => { let _ = halt.send(()) }
                 .Copy { text } => { let _ = ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), text) }
                 .Paste => { if ui.engine.host_clipboard_read(r.window_handle(ui.app.MAIN)) is .Some(text) { tell(mut r, mut s, .Pasted(text)) } }
                 .Release { image } => { let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(image) } }
@@ -147,7 +191,7 @@ priv fn drive(
                 _ => { if chores.send(ask.clone()).is_ok() { open_asks += 1 } }
             }
         }
-        r.set_idle_wait_ms(if s.phase.is_active() || open_asks > 0 || s.needs_time() { BUSY_WAIT_MS } else { IDLE_WAIT_MS })
+        r.set_idle_wait_ms(if s.phase.is_active() || s.scraper.phase.is_active() || open_asks > 0 || s.needs_time() { BUSY_WAIT_MS } else { IDLE_WAIT_MS })
         for ev in more_input(mut r, s) {
             let _ = ui.WindowHost.post_event(r.window_handle(ui.app.MAIN), ev.kind.to_u64(), ev.mods.to_u64(), ev.a.to_i64(), ev.b.to_i64())
         }
@@ -155,9 +199,9 @@ priv fn drive(
 }
 
 priv fn shell(mut sh: ui.app.Shell<ui.app.Main, Msg>) {
-    let size = ui.Size.new(1080.0, 800.0)
-    sh.window_with(ui.app.MAIN, "Image downloader", ui.app.WindowSpec {
-        kind: .Standard { initial_size: size, min: .Some(ui.Size.new(640.0, 520.0)), toolbar: .Unified {} }
+    let size = ui.Size.new(1080.0 + NAV_W, 800.0)
+    sh.window_with(ui.app.MAIN, "Utils", ui.app.WindowSpec {
+        kind: .Standard { initial_size: size, min: .Some(ui.Size.new(640.0 + NAV_W, 520.0)), toolbar: .Unified {} }
         theme: .Dark
     })
     sh.on_close(.CloseAsked)
@@ -169,18 +213,41 @@ priv fn tell(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, move msg: Msg
     r.wake_now()
 }
 
-priv fn list_size(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<ui.Size> {
-    let slot = r.find_slot(ui.app.MAIN)?
-    let w = r.take_slot(slot)?
-    let size = list_place(w.session.scene)
-    r.restore_slot(slot, move w)
-    size
+/// Where the last frame put what the state must know the size of. What is not on the screen has no size.
+pub struct Places {
+    /// The open tab's list of the image tool, without its margins.
+    files: Option<ui.Size> = .None
+    /// The open tab's list of the Firecrawl tool.
+    pages: Option<ui.Size> = .None
+    /// The text of a page.
+    reader: Option<ui.Size> = .None
 }
 
-/// The size that the last frame gave to the open tab's list, without its margins.
-priv fn list_place(scene: ui.Scene<Msg>) -> Option<ui.Size> {
-    let at = scene.rect_of(list_id())?
-    .Some(ui.Size { w: at.w - 2.0 * MARGIN + TRACK_W, h: at.h })
+priv fn places_in(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Places {
+    let .Some(slot) = r.find_slot(ui.app.MAIN) else { return Places {} }
+    let .Some(w) = r.take_slot(slot) else { return Places {} }
+    let places = Places.of(w.session.scene)
+    r.restore_slot(slot, move w)
+    places
+}
+
+pub fn Places.of(scene: ui.Scene<Msg>) -> Places {
+    let out = Places {}
+    if scene.rect_of(list_id()) is .Some(at) { out.files = .Some(ui.Size { w: at.w - 2.0 * MARGIN + TRACK_W, h: at.h }) }
+    if scene.rect_of(results_id()) is .Some(at) { out.pages = .Some(ui.Size { w: at.w, h: at.h }) }
+    if scene.rect_of(reader_id()) is .Some(at) { out.reader = .Some(ui.Size { w: at.w, h: at.h }) }
+    out
+}
+
+/// What to tell the state about places that it does not know yet.
+pub fn Places.changes(p: Places, s: State) -> Vec<Msg> {
+    let out: Vec<Msg> = []
+    if p.files is .Some(at) && (at.w != s.grid.w || at.h != s.grid.h) { out.push(.ListPlaced { w: at.w, h: at.h }) }
+    let list = s.scraper.list
+    if p.pages is .Some(at) && (at.w != list.w || at.h != list.h) { out.push(.Scraper(.Placed { place: .Pages, w: at.w, h: at.h })) }
+    let text = s.scraper.reader.pane
+    if p.reader is .Some(at) && (at.w != text.w || at.h != text.h) { out.push(.Scraper(.Placed { place: .Reader, w: at.w, h: at.h })) }
+    out
 }
 
 priv fn run_jobs(jobs: std.sync.Channel<Job>, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>, notes: std.sync.Channel<Note>) needs { Engine } {
@@ -189,6 +256,14 @@ priv fn run_jobs(jobs: std.sync.Channel<Job>, commands: std.sync.Channel<Command
         let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
         Engine.run(job, commands, events)
         let _ = notes.send(.RunReturned)
+    }
+}
+
+priv fn run_page_jobs(jobs: std.sync.Channel<PageJob>, halt: std.sync.Channel<()>, events: std.sync.Channel<PageEvent>) needs { PageEngine } {
+    defer std.sync.Channel.close(events)
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        PageEngine.run(job, halt, events)
     }
 }
 
@@ -209,11 +284,19 @@ priv fn chore(ask: Ask, settings_path: str) -> Option<Msg> needs { Desk, std.sys
         .PickLists => .Some(try { .ListsPicked(Desk.pick()?) } catch { DeskFailed {} => .Trouble("Windows could not show the dialog.") })
         .ReadLists { paths } => .Some(read_lists(paths))
         .Open { image } => try { Desk.open(image)?; .None } catch { DeskFailed {} => .Some(.Trouble("Windows could not open ${image.path()}.")) }
-        .ShowInFolder { image } => try { Desk.show_in_folder(image)?; .None } catch {
-            DeskFailed {} => .Some(.Trouble("Windows could not show ${image.path()} in its folder."))
+        .ShowInFolder { image } => show_file(image.path())
+        .ShowPage { folder, page } => if page_file(folder, page) is .Some(path) { show_file(path) } else { .Some(.Scraper(.PageLost { link: page.link.clone() })) }
+        .ReadPage { folder, page } => {
+            let .Some(path) = page_file(folder, page) else { return .Some(.Scraper(.PageLost { link: page.link.clone() })) }
+            let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .Some(.Scraper(.PageLost { link: page.link.clone() })) }
+            .Some(.Scraper(.PageRead { link: page.link.clone(), text }))
         }
         _ => .None
     }
+}
+
+priv fn show_file(path: str) -> Option<Msg> needs { Desk } {
+    try { Desk.show_in_folder(path)?; .None } catch { DeskFailed {} => .Some(.Trouble("Windows could not show $path in its folder.")) }
 }
 
 /// Reads text files into one text.

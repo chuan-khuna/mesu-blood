@@ -1,11 +1,19 @@
-# Image downloader
+# Utils
 
-Saves the images behind a list of links. It is a window for Windows, written in
-[Blood](https://github.com/anomalyco/blood).
+Tools in one window for Windows, written in [Blood](https://github.com/anomalyco/blood):
 
-## Use it
+- **Images** saves the images behind a list of links.
+- **Firecrawl** reads web pages and saves them as text. It is
+  [firecrawl-blood](https://github.com/firecrawl/firecrawl-blood), built into the program. This computer does all the
+  work: there is no account, no key and no command line.
 
-1. Start `imgdl.exe`.
+Choose a tool in the list at the left. Both can work at the same time, and a small square marks a tool that is
+working. The settings button shows the settings of
+the open tool.
+
+## Save images
+
+1. Start `utils.exe`, and click **Images** at the left.
 2. Paste the links into the box, one on each line. To take them from files, click **Add text files**. To make them
    from one example, click **Generate links**.
 3. To convert WebP and AVIF files, choose **To JPEG** or **To PNG**. **Keep** leaves them as they are.
@@ -27,6 +35,32 @@ The images go into `downloads\yyyy-mm-dd-hhmm\` beside the program. To give that
 - To convert AVIF, Windows needs its AV1 extension, which Windows 11 normally has.
 - The program remembers your choices in `settings.toml` beside it.
 
+## Read web pages
+
+1. Start `utils.exe`, and click **Firecrawl** at the left.
+2. Choose what to do:
+   - **Scrape** reads the pages that you name.
+   - **Crawl** starts at one address and follows the links of the site.
+   - **Map** lists the links of a site and saves nothing.
+3. Type the web address. For **Scrape**, you can type more than one, with spaces between them.
+4. Change the options if you need to.
+5. Click **Start**, or press Enter.
+
+The pages go into `pages\yyyy-mm-dd-hhmm\` beside the program. To give that folder another name, type it beside
+**save to**. Click a page in the list to read it.
+
+- **Scrape** saves Markdown, HTML, or the HTML as the site sent it. **Crawl** always saves Markdown.
+- **Main part** leaves out menus, headers and footers. **Whole page** keeps them.
+- A crawl stays below its address. **Whole site** lets it leave that path.
+- **only paths** and **but not** take regular expressions, with spaces between them.
+- After **Stop**, **Continue** goes on with the same crawl. **Start** begins a new one.
+- PDF and Office files become text too.
+- The settings change how many pages load at the same time, the delay in a crawl, and the time for each page.
+- A site with only TLS 1.2 fails. To read such a site, turn on **Sites with TLS 1.2** in the settings.
+- No browser runs the scripts of a page. A page that is empty without its scripts gives little or no text.
+
+Functions that need Firecrawl's Cloud are not in the program: search, sign-in, and reading a page with a browser.
+
 > **Warning:** Links with https go through the TLS code of Blood. Nobody has audited that code yet, and it knows
 > only TLS 1.3. An older server fails, and the **Failed** tab says so.
 
@@ -34,18 +68,25 @@ The images go into `downloads\yyyy-mm-dd-hhmm\` beside the program. To give that
 
 1. Install [mise](https://mise.jdx.dev) and [LLVM](https://llvm.org) (for `clang`).
 2. Run `mise install`.
-3. Run `mise run build`. It writes `build/imgdl.exe`.
+3. Run `mise run build`. It writes `build/utils.exe`.
 
-`mise run test` runs the tests.
+`mise run test` runs the tests of the app. `mise run test-firecrawl` runs the tests of the Firecrawl copy.
 
 ## The code
 
 | Folder | What is in it |
 | --- | --- |
-| `src/core/` | Links, file names, requests, conversion, settings, and the run that joins them. No window. |
+| `src/core/` | Links, file names, requests, conversion, settings, and the runs of both tools. No window. |
 | `src/app/` | The state of the window, its loop and tasks, its sentences, and what it asks of Windows |
 | `src/ui/` | Drawing: the screen, colours and dithered bars, the box for links, scrolling, the icon |
+| `vendor/firecrawl-blood/` | Firecrawl, with [the list of changes](vendor/firecrawl-blood/README.md) |
 | `src/assets/` | The icon of the program, made by `src/tools/icon.py` from `src/ui/icon.blood` |
 
 Tests are beside the file that they test, in `*_tests.blood`. See also
 [the notes](docs/wiki/notes/index.md).
+
+## Licence of Firecrawl
+
+`vendor/firecrawl-blood/` has the licence [AGPL-3.0](vendor/firecrawl-blood/LICENSE), and `utils.exe` contains it. If
+you give the program to other people, the terms of AGPL-3.0 apply to the whole program. You must then offer them its
+source code too.

@@ -18,9 +18,13 @@ run = [
 ]
 
 [tasks.build]
-description = "Build the app, build/imgdl.exe"
-run = "blood build imgdl.main -o build/imgdl.exe"
+description = "Build the app, build/utils.exe"
+run = "blood build utils.main -o build/utils.exe"
 
 [tasks.test]
-description = "Run the tests"
-run = "blood test"
+description = "Run the tests of the app"
+run = "blood test src"
+
+[tasks.test-firecrawl]
+description = "Run the tests of the Firecrawl copy in vendor/"
+run = "blood test vendor/firecrawl-blood"

@@ -1,20 +1,21 @@
 # Architecture
 
-How the image downloader fits together, and why. The look and the window code come from the sibling project,
-the X likes downloader.
+How the app fits together, and why. It is one window with two tools: Images, and Firecrawl, which has
+[a note of its own](firecrawl.md). The look and the window code come from the sibling project, the X likes downloader.
 
 ## Parts
 
-One Blood package, `imgdl`, with one namespace. The folders only sort the files, so a move between them needs no
-change in the code.
+One Blood package, `utils`, with one namespace. The folders only sort the files, so a move between them needs no
+change in the code. Firecrawl is a second package, in `vendor/`.
 
-- `core/run.blood` does a whole run. Commands come in on one channel and events go out on another, so it knows
+- `core/run.blood` does a whole run of the image tool. Commands come in on one channel and events go out on another, so it knows
   nothing about the window.
 - `core/pictures.blood` makes thumbnails and converts. `avif.blood` and `profile.blood` read the few parts of image
   files that no package reads, and `windows.blood` names the functions of Windows.
 - `app/state.blood` holds all that is on screen. `update` changes it, `ui/view.blood` only reads it. Work for other
-  threads leaves the state as an `Ask`.
-- `app/window.blood` owns the loop. One task runs downloads, one does chores (dialogs, disk), two make thumbnails.
+  threads leaves the state as an `Ask`. `State.tool` says which tool is on the screen. The other one goes on working.
+- `app/window.blood` owns the loop. One task runs downloads, one runs Firecrawl, one does chores
+  (dialogs, disk), two make thumbnails.
 
 ## Decisions
 
@@ -64,6 +65,12 @@ its end, so they begin above it. A test asserts `!Scene.reads_viewport(..)`.
 
 Windows moves the window by the top 36 points, so a control there gets no clicks. `Desk.free_title` tells `ui` which
 place belongs to the settings button, again after each change of the width.
+
+## The list of the tools
+
+The person chooses a tool in a list at the left (`draw_nav` in `ui/view.blood`), as they asked on 2026-12-31. A new tool
+is one more line in `TOOLS`. The list is `NAV_W` wide, and the rest of the window belongs to the open tool, so its widths
+come from `State.tool_w` and not from the width of the window. A dialog lies over both.
 
 ## Dithered bars
 

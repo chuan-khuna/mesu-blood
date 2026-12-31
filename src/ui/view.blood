@@ -1,5 +1,5 @@
 /// Draws the state. Nothing here changes it, reads a file or waits.
-namespace imgdl
+namespace utils
 
 /// The keys that move through a list.
 priv const SCROLL_KEYS: [(ui.KeyIn, Step); 8] = [
@@ -8,14 +8,14 @@ priv const SCROLL_KEYS: [(ui.KeyIn, Step); 8] = [
 ]
 
 /// The ids of the controls that the keyboard focus is sent to.
-pub fn sheet_id() -> ui.Id { window_id().child("setup").child("sheet") }
-pub fn folder_id() -> ui.Id { window_id().child("setup").child("folder").child("name") }
-pub fn list_id() -> ui.Id { window_id().child("files").child("list") }
+pub fn sheet_id() -> ui.Id { tool_id().child("setup").child("sheet") }
+pub fn folder_id() -> ui.Id { tool_id().child("setup").child("folder").child("name") }
+pub fn list_id() -> ui.Id { tool_id().child("files").child("list") }
 pub fn tile_id(s: State, file: u64) -> ui.Id {
     list_id().child("part").child("rows").child("row").index(s.place_of_file(file) / COLUMNS).child("tile").index(file).child("picture").child("open")
 }
 
-pub fn generator_button_id() -> ui.Id { window_id().child("setup").child("buttons").child("generate") }
+pub fn generator_button_id() -> ui.Id { tool_id().child("setup").child("buttons").child("generate") }
 pub fn example_id() -> ui.Id { panel_id().child("example").child("link") }
 pub fn settings_button_id() -> ui.Id { window_id().child("title").child("settings").child("press") }
 /// The choice for `n` images at the same time, or the first one when the settings do not offer `n`.
@@ -27,6 +27,8 @@ pub fn at_once_id(n: u64) -> ui.Id {
 
 /// Everything except the dialogs.
 priv fn window_id() -> ui.Id { ui.key("root").child("window") }
+/// The open tool, beside the list of the tools.
+priv fn tool_id() -> ui.Id { window_id().child("body").child("tool") }
 priv fn panel_id() -> ui.Id { ui.key("root").child("dialog").child("middle").child("panel") }
 
 /// The width of a dialog, in a window that has room for it.
@@ -44,20 +46,32 @@ priv fn slider_w(window_w: f32) -> f32 { dialog_w(window_w) - 2.0 * DIALOG_PAD -
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let p = Palette.sea()
-    let page = v.style(ui.Style { bg: .Some(p.page), pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: MARGIN } })
+    let page = v.style(ui.Style { bg: .Some(p.page) })
+    let inside = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: MARGIN } })
     v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("window", ui.Box { style: page, w: .Fill, h: .Fill }) { mut v =>
-            v.key(.PageUp, ui.Mods {}, .Paged { step: .PageUp })
-            v.key(.PageDown, ui.Mods {}, .Paged { step: .PageDown })
+            for (key, step) in [(ui.KeyIn.PageUp, Step.PageUp), (.PageDown, .PageDown)] {
+                v.key(key, ui.Mods {}, scrolled(if s.tool is .Pages { .Reader } else { .Files }, .Step { step }))
+            }
             draw_title(p, mut v)
-            draw_setup(s, p, mut v)
-            draw_run(s, p, mut v)
-            draw_tabs(s, p, mut v)
-            draw_list(s, p, mut v)
+            v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_nav(s, p, mut v)
+                v.col("tool", ui.Box { style: inside, w: .Fill, h: .Fill }) { mut v =>
+                    match s.tool {
+                        .Images => {
+                            draw_setup(s, p, mut v)
+                            draw_run(s, p, mut v)
+                            draw_tabs(s, p, mut v)
+                            draw_list(s, p, mut v)
+                        }
+                        .Pages => draw_scraper(s, p, mut v)
+                    }
+                }
+            }
         }
         match s.dialog {
             .None => {}
-            .Settings => draw_settings(s, p, mut v)
+            .Settings => if s.tool is .Pages { draw_scraper_settings(s, p, mut v) } else { draw_settings(s, p, mut v) }
             .Generator => draw_generator(s, p, mut v)
         }
     }
@@ -86,7 +100,7 @@ priv fn dialog(s: State, p: Palette, mut v: ui.View<Msg>, title: str, body: |mut
 /// The settings. Each choice counts at once.
 priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
     let c = s.choices()
-    dialog(s, p, mut v, "SETTINGS") { mut v =>
+    dialog(s, p, mut v, "IMAGE SETTINGS") { mut v =>
         numbers(p, mut v, "at_once", "Images at the same time", "Default: 5", AT_ONCE, c.at_once) { n => .AtOnce { n } }
         let delay = ValueSlider { least: 0, most: MOST_DELAY_MS, step: 100, at: c.delay_ms, w: slider_w(s.window.w) }
         time(p, mut v, "delay", "Delay between images", "Default: 0.0 s", delay, s.scale) { ms => .Delay { ms } }
@@ -223,6 +237,7 @@ priv fn time(p: Palette, mut v: ui.View<Msg>, key: str, title: str, usual: str, 
         }
     }
 }
+
 /// The name of the program and the settings button, where the title bar would be. Screen readers get it from the window itself.
 priv fn draw_title(p: Palette, mut v: ui.View<Msg>) {
     let area = v.style(ui.Style { pad: ui.Insets { left: MARGIN, top: 0.0, right: TITLE_END_W, bottom: 0.0 } })
@@ -230,10 +245,49 @@ priv fn draw_title(p: Palette, mut v: ui.View<Msg>) {
         v.row("words", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
             v.decorative()
             icon(mut v, "mark", 16.0)
-            line(mut v, "name", "IMAGE DOWNLOADER", 12.0, STRONG, p.blue)
+            line(mut v, "name", "UTILS", 12.0, STRONG, p.blue)
         }
         symbol_button(mut v, p, "settings", "Settings", "\u{e713}", .SettingsAsked)
     }
+}
+
+/// The tools of the app, in the order of the list at the left.
+priv const TOOLS: [(str, str, Tool); 2] = [("images", "Images", .Images), ("pages", "Firecrawl", .Pages)]
+priv const NAV_ROW_H: f32 = 40.0
+
+/// The width that the open tool has.
+pub fn State.tool_w(s: State) -> f32 { std.num.max(s.window.w - NAV_W, 1.0) }
+
+/// The list of the tools. The open one lies on a block with a line in front, like an open page. A small square marks a
+/// tool that is working, so that the person sees it from the other one too.
+priv fn draw_nav(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let area = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 0.0 } })
+    v.col("nav", ui.Box { style: area, w: .Fixed { pt: NAV_W - 1.0 }, h: .Fill, gap: 2.0 }) { mut v =>
+        for (key, label, tool) in TOOLS {
+            let is_open = s.tool == tool
+            let is_working = match tool { .Images => s.phase.is_active(), .Pages => s.scraper.phase.is_active() }
+            v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: NAV_ROW_H } }) { mut v =>
+                let bg = if is_open { p.panel } else { p.page }
+                let ground = v.style(ui.Style { font: HIDDEN, bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(bg, p.text, 0.08)) })
+                v.button_box("open", label, .Fill, .Fill, ground, .ToolChosen { tool })
+                v.describe(ui.SELECTABLE | (if is_open { ui.SELECTED } else { 0u8 }), if is_working { "Working" } else { "" })
+                let face = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 14.0, bottom: 0.0 } })
+                v.row("face", ui.Box { style: face, w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                    v.decorative()
+                    let mark = v.style(ui.Style { bg: .Some(if is_open { p.blue } else { p.page }) })
+                    v.rect("mark", ui.Box { style: mark, w: .Fixed { pt: 3.0 }, h: .Fill })
+                    v.spacer("gap", .Fixed { pt: MARGIN - 3.0 }, .Fixed { pt: 1.0 })
+                    line(mut v, "name", label, 13.0, if is_open { STRONG } else { TEXT }, if is_open { p.text } else { p.muted })
+                    if is_working {
+                        let square = v.style(ui.Style { bg: .Some(p.cyan) })
+                        v.rect("working", ui.Box { style: square, w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 } })
+                    }
+                }
+            }
+        }
+    }
+    let edge = v.style(ui.Style { bg: .Some(p.line) })
+    v.rect("edge", ui.Box { style: edge, w: .Fixed { pt: 1.0 }, h: .Fill })
 }
 
 /// The links, the choices and the buttons for the run. A run hides the box and the choices, because it no longer
@@ -256,12 +310,16 @@ priv fn draw_setup(s: State, p: Palette, mut v: ui.View<Msg>) {
         }
         if s.link_problem is .Some(problem) { draw_problem(p, mut v, "link_problem", problem) }
         if !is_active { draw_choices(s, p, mut v) }
-        if s.notice is .Some(notice) {
-            v.row("notice", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                draw_problem(p, mut v, "text", notice)
-                button(mut v, p, "read", "Dismiss", .Quiet, true, .NoticeRead)
-            }
-        }
+        draw_notice(s, p, mut v)
+    }
+}
+
+/// Something that went wrong beside a run.
+priv fn draw_notice(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(notice) = s.notice else { return }
+    v.row("notice", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        draw_problem(p, mut v, "text", notice)
+        button(mut v, p, "read", "Dismiss", .Quiet, true, .NoticeRead)
     }
 }
 
@@ -288,10 +346,11 @@ priv fn draw_choices(s: State, p: Palette, mut v: ui.View<Msg>) {
         line(mut v, "path", "in ${s.downloads}", 13.0, TEXT, p.muted)
     }
     if !s.is_folder_ok() {
-        draw_problem(p, mut v, "folder_problem", "Windows does not accept this folder name. Leave out \\ / : * ? \" < > | and a full stop at the start or the end.")
+        draw_problem(p, mut v, "folder_problem", FOLDER_PROBLEM)
     }
 }
 
+priv const FOLDER_PROBLEM: str = "Windows does not accept this folder name. Leave out \\ / : * ? \" < > | and a full stop at the start or the end."
 priv const FOLDER_W: f32 = 240.0
 
 /// What a row of the setup is for.
@@ -313,7 +372,7 @@ priv fn sheet_h(window_h: f32) -> f32 {
 
 /// The place for text in the box for links.
 pub fn sheet_text_size(window: ui.Size) -> ui.Size {
-    ui.Size { w: std.num.max(window.w - 2.0 * MARGIN - 2.0 * SHEET_PAD_X - TRACK_W, 1.0), h: sheet_h(window.h) - 2.0 * SHEET_PAD_Y }
+    ui.Size { w: std.num.max(window.w - NAV_W - 2.0 * MARGIN - 2.0 * SHEET_PAD_X - TRACK_W, 1.0), h: sheet_h(window.h) - 2.0 * SHEET_PAD_Y }
 }
 
 /// The place for text in the example of the generator.
@@ -465,7 +524,7 @@ priv fn draw_run(s: State, p: Palette, mut v: ui.View<Msg>) {
             draw_total(p, mut v, "failed", "failed", s.failed.len(), if s.failed.is_empty() { p.text } else { p.danger })
         }
         if s.phase.is_active() {
-            let size = ui.Size { w: std.num.max(s.window.w - 2.0 * MARGIN, 1.0), h: 14.0 }
+            let size = ui.Size { w: std.num.max(s.tool_w() - 2.0 * MARGIN, 1.0), h: 14.0 }
             bar(mut v, p, "bar", if s.total == 0 { 0.0 } else { s.done().to_f32() / s.total.to_f32() }, size, s.scale)
             v.describe_range(s.done().to_f32(), 0.0, std.num.max(s.total, 1).to_f32())
         }
@@ -497,7 +556,7 @@ priv fn draw_total(p: Palette, mut v: ui.View<Msg>, key: str, label: str, n: u64
 /// The images that download now, in rows like those of the saved files.
 priv fn draw_transfers(s: State, p: Palette, mut v: ui.View<Msg>) {
     if s.transfers.is_empty() { return }
-    let w = tile_w(s.window.w - 2.0 * MARGIN)
+    let w = tile_w(s.tool_w() - 2.0 * MARGIN)
     for row in 0..(s.transfers.len() + COLUMNS - 1) / COLUMNS {
         v.row_at("transfers", row, ui.Box { gap: TILE_GAP }) { mut v =>
             for i in row * COLUMNS..(row + 1) * COLUMNS {
@@ -552,28 +611,37 @@ priv fn draw_list(s: State, p: Palette, mut v: ui.View<Msg>) {
     v.row("files", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         if pane.built().end == 0 { draw_empty(s, p, mut v) } else {
             draw_rows(pane, mut v, "list", ui.Insets { left: MARGIN, top: 0.0, right: MARGIN - TRACK_W, bottom: 0.0 }) { mut v, row =>
-                if s.tab is .Saved { draw_tiles(s, p, mut v, row) } else { draw_failure(p, mut v, row, s.failed[row]) }
+                if s.tab is .Saved { draw_tiles(s, p, mut v, row) } else { draw_failure(p, mut v, row, s.failed[row].item.link, s.failed[row].reason) }
             }
         }
         draw_track(pane, p, mut v)
     }
-    if pane.slider().is_some() { draw_scrolling(s, pane, mut v) }
+    if pane.slider().is_some() { draw_scrolling(mut v, .Files, pane, s.drag is .ListBar, if s.tab is .Saved { "List of saved files" } else { "List of failed images" }) }
 }
 
-/// Lets the wheel, the scroll bar and the keys move the list. This makes the list one more stop of the Tab key,
-/// so it has a name too.
-priv fn draw_scrolling(s: State, pane: Pane, mut v: ui.View<Msg>) {
-    v.describe(0, if s.tab is .Saved { "List of saved files" } else { "List of failed images" })
-    for (key, step) in SCROLL_KEYS { v.on_key(key, ui.Mods {}, .Paged { step }) }
-    let is_dragging = s.drag is .ListBar
+/// Lets the wheel, the scroll bar and the keys move what `place` names. This makes it one more stop of the Tab key, so
+/// it has a name too.
+priv fn draw_scrolling(mut v: ui.View<Msg>, place: Scroll, pane: Pane, is_dragging: bool, label: str) {
+    v.describe(0, label)
+    for (key, step) in SCROLL_KEYS { v.on_key(key, ui.Mods {}, scrolled(place, .Step { step })) }
     v.on_input { move e =>
         match e.kind {
-            .Wheel { dy, .. } => .Send(.Scrolled { dy })
-            .Down { button: .Left, .. } => if e.x >= e.rect.w - TRACK_W { .Send(.Dragged { to: pane.offset_at(e.y) }) } else { .Pass }
-            .Move => if is_dragging { .Send(.Dragged { to: pane.offset_at(e.y) }) } else { .Pass }
-            .Up { .. } | .Cancel => if is_dragging { .Send(.DragEnded) } else { .Pass }
+            .Wheel { dy, .. } => .Send(scrolled(place, .By { dy }))
+            .Down { button: .Left, .. } => if e.x >= e.rect.w - TRACK_W { .Send(scrolled(place, .To { offset: pane.offset_at(e.y) })) } else { .Pass }
+            .Move => if is_dragging { .Send(scrolled(place, .To { offset: pane.offset_at(e.y) })) } else { .Pass }
+            .Up { .. } | .Cancel => if is_dragging { .Send(scrolled(place, .End)) } else { .Pass }
             _ => .Pass
         }
+    }
+}
+
+priv fn scrolled(place: Scroll, by: ScrollMove) -> Msg {
+    if !(place is .Files) { return .Scraper(.Scrolled { place, by }) }
+    match by {
+        .By { dy } => .Scrolled { dy }
+        .To { offset } => .Dragged { to: offset }
+        .Step { step } => .Paged { step }
+        .End => .DragEnded
     }
 }
 
@@ -680,11 +748,11 @@ priv fn draw_face(p: Palette, mut v: ui.View<Msg>, size: ui.Size, f: SavedFile) 
     }
 }
 
-priv fn draw_failure(p: Palette, mut v: ui.View<Msg>, row: u64, f: FailedFile) {
+priv fn draw_failure(p: Palette, mut v: ui.View<Msg>, row: u64, link: str, reason: str) {
     v.row_at("failure", row, ui.Box { h: .Fixed { pt: FAILURE_ROW_H }, gap: 12.0, align: .Center }) { mut v =>
         v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-            line(mut v, "link", f.item.link, 13.0, TEXT, p.text)
-            line(mut v, "reason", f.reason, 13.0, TEXT, p.danger)
+            line(mut v, "link", link, 13.0, TEXT, p.text)
+            line(mut v, "reason", reason, 13.0, TEXT, p.danger)
         }
     }
 }

@@ -1,9 +1,9 @@
-namespace imgdl
+namespace utils
 
 test "a choice is remembered, and the rest of the file stays" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("D:\\app")?
-        let path = settings_beside("D:\\app\\imgdl.exe")
+        let path = settings_beside("D:\\app\\utils.exe")
         assert path == "D:\\app\\settings.toml"
         assert load_choices(path)? == Choices {}
         remember(path, .Convert(.Jpeg))?
@@ -31,5 +31,22 @@ test "a broken file is explained and not overwritten" {
         }
         assert (try remember("D:\\app\\settings.toml", .Convert(.Png))) is .Err
         assert std.sys.Fs.read_text("D:\\app\\settings.toml")? == "convert = "
+    }
+}
+
+test "the choices of the Firecrawl tool have a table of their own" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("D:\\app")?
+            let path = settings_beside("D:\\app\\utils.exe")
+            std.sys.Fs.write(path, std.bytes.of_str("# mine\nretries = 5\n"))?
+            for choice in [Choice.PagesAtOnce(16), .PageDelay(1_500), .PageTimeout(60), .OldTls(true), .Retries(1)] { remember(path, choice)? }
+            assert load_choices(path)? == Choices { retries: 1, pages: PageChoices { at_once: 16, delay_ms: 1_500, timeout_s: 60, old_tls: true } }
+            assert std.sys.Fs.read_text(path)?.starts_with("# mine\n")
+            for bad in ["firecrawl = 1", "[firecrawl]\ntls_1_2 = 1", "[firecrawl]\npages_at_once = 0"] {
+                std.sys.Fs.write(path, std.bytes.of_str(bad))?
+                assert (try load_choices(path)).is_err()
+            }
+        }
     }
 }

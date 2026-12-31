@@ -1,4 +1,4 @@
-namespace imgdl
+namespace utils
 
 /// The program: the window, joined to the real network, disk, clock and desktop.
 pub fn main() -> u8 {

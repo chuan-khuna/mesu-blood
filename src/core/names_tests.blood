@@ -1,4 +1,4 @@
-namespace imgdl
+namespace utils
 
 test "a file gets the name in its link" {
     assert stem_of("https://a.com/x/photo.JPG?w=100") == "photo"

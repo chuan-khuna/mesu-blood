@@ -1,0 +1,291 @@
+/// Draws the Firecrawl tool: an address and its options at the top, how the run goes, and below it the saved pages with
+/// the text of the open one beside them.
+namespace utils
+
+/// The parts of the tool, and the controls that the keyboard focus is sent to.
+priv fn scraper_id() -> ui.Id { tool_id().child("scraper") }
+pub fn address_id() -> ui.Id { scraper_id().child("setup").child("go").child("address") }
+pub fn start_id() -> ui.Id { scraper_id().child("setup").child("go").child("start") }
+pub fn most_id() -> ui.Id { scraper_id().child("setup").child("limits").child("most") }
+pub fn depth_id() -> ui.Id { scraper_id().child("setup").child("limits").child("depth") }
+pub fn pages_folder_id() -> ui.Id { scraper_id().child("setup").child("folder").child("name") }
+pub fn results_id() -> ui.Id { scraper_id().child("content").child("side").child("list") }
+pub fn page_id(i: u64) -> ui.Id { results_id().child("part").child("rows").child("page").index(i).child("open") }
+pub fn reader_id() -> ui.Id { scraper_id().child("content").child("read").child("text").child("lines") }
+
+/// Two lines about a page.
+pub const PAGE_ROW_H: f32 = 48.0
+/// The part of the width that the list takes when the text of a page is beside it.
+priv const LIST_PART: f32 = 0.36
+priv const READER_PAD: f32 = 12.0
+priv const SMALL_FIELD_W: f32 = 90.0
+
+pub fn draw_scraper(s: State, p: Palette, mut v: ui.View<Msg>) {
+    v.col("scraper", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_scraper_setup(s, p, mut v)
+        draw_scraper_run(s, p, mut v)
+        draw_scraper_tabs(s, p, mut v)
+        draw_scraper_content(s, p, mut v)
+    }
+}
+
+/// A text field of the setup. `hint` shows while it is empty.
+priv fn setup_field(mut v: ui.View<Msg>, p: Palette, key: str, label: str, hint: str, text: str, w: ui.Sizing, is_bad: bool, send: |move str| -> ScraperMsg) {
+    let spec = field_spec(mut v, p, key, 0.0, text, is_bad)
+    spec.w = w
+    v.field(key, hint, text, spec) { move text => .Scraper(send(move text)) }
+    v.describe_label(label)
+    v.on_key(.Enter, ui.Mods {}, .Scraper(.StartAsked))
+}
+
+priv fn draw_scraper_setup(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let r: view Scraper = s.scraper
+    let is_active = r.phase.is_active()
+    let area = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 10.0) })
+    v.col("setup", ui.Box { style: area, gap: 10.0 }) { mut v =>
+        if !is_active {
+            v.row("mode", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+                for (key, label, mode) in MODES { choice(mut v, p, key, label, .Setting, r.mode == mode, .Scraper(.ModeChosen { mode })) }
+                line(mut v, "meaning", mode_words(r.mode), 13.0, TEXT, p.muted)
+                button(mut v, p, "options", if r.has_options { "Hide options" } else { "Options" }, .Quiet, true, .Scraper(.OptionsAsked))
+            }
+        }
+        v.row("go", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            if is_active {
+                line(mut v, "asked", if r.job is .Some(job) { std.text.join(job.links, " ") } else { "" }, 13.0, TEXT, p.text)
+                button(mut v, p, "stop", "Stop", .Plain, !(r.phase is .Stopping), .Scraper(.StopAsked))
+            } else {
+                setup_field(mut v, p, "address", if r.mode is .Scrape { "Web addresses, with spaces between them" } else { "Web address" }, if r.mode is .Scrape { "https://site.com/page  https://site.com/other" } else { "https://site.com" }, r.address, .Fill, r.problem.is_some()) { move text => .AddressEdited { text } }
+                if r.can_go_on() { button(mut v, p, "continue", "Continue", .Plain, !s.is_closing, .Scraper(.ContinueAsked)) }
+                button(mut v, p, "start", "Start", .Primary, !s.is_closing, .Scraper(.StartAsked))
+            }
+        }
+        if r.problem is .Some(problem) { draw_problem(p, mut v, "problem", problem) }
+        if !is_active && r.has_options { draw_options(r, p, mut v) }
+        draw_notice(s, p, mut v)
+    }
+}
+
+priv const MODES: [(str, str, Mode); 3] = [("scrape", "Scrape", .Scrape), ("crawl", "Crawl", .Crawl), ("map", "Map", .Map)]
+
+/// What the open mode lets the person choose.
+priv fn draw_options(r: Scraper, p: Palette, mut v: ui.View<Msg>) {
+    match r.mode {
+        .Scrape => v.row("format", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+            side_word(mut v, p, "save as")
+            choice(mut v, p, "markdown", "Markdown", .Setting, r.format is .Markdown, .Scraper(.FormatChosen(.Markdown)))
+            choice(mut v, p, "html", "HTML", .Setting, r.format is .Html, .Scraper(.FormatChosen(.Html)))
+            choice(mut v, p, "raw", "Raw HTML", .Setting, r.format is .RawHtml, .Scraper(.FormatChosen(.RawHtml)))
+            line(mut v, "meaning", format_words(r.format), 13.0, TEXT, p.muted)
+        }
+        .Crawl => {
+            v.row("limits", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+                side_word(mut v, p, "at most")
+                setup_field(mut v, p, "most", "The most pages", "100", r.most(), .Fixed { pt: SMALL_FIELD_W }, !r.is_most_ok()) { move text => .MostEdited { text } }
+                word(mut v, p, "pages_word", "pages, depth")
+                setup_field(mut v, p, "depth", "How many links deep. Leave it empty for any depth.", "any", r.depth, .Fixed { pt: SMALL_FIELD_W }, !r.is_depth_ok()) { move text => .DepthEdited { text } }
+                line(mut v, "meaning", "Links away from the address.", 13.0, TEXT, p.muted)
+            }
+            v.row("site", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+                side_word(mut v, p, "where")
+                choice(mut v, p, "below", "Below the address", .Setting, !r.whole_site, .Scraper(.SiteChosen { whole_site: false }))
+                choice(mut v, p, "whole", "Whole site", .Setting, r.whole_site, .Scraper(.SiteChosen { whole_site: true }))
+            }
+            v.row("paths", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+                side_word(mut v, p, "only paths")
+                setup_field(mut v, p, "include", "Only paths that match these regular expressions", "^/docs/", r.include, .Fill, false) { move text => .IncludeEdited { text } }
+                word(mut v, p, "not", "but not")
+                setup_field(mut v, p, "exclude", "No paths that match these regular expressions", "^/blog/ [.]pdf$", r.exclude, .Fill, false) { move text => .ExcludeEdited { text } }
+            }
+        }
+        .Map => v.row("limits", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+            side_word(mut v, p, "at most")
+            setup_field(mut v, p, "most", "The most links", "5000", r.most(), .Fixed { pt: SMALL_FIELD_W }, !r.is_most_ok()) { move text => .MostEdited { text } }
+            word(mut v, p, "links_word", "links that contain")
+            setup_field(mut v, p, "search", "What each link contains. Leave it empty for all links.", "anything", r.search, .Fill, false) { move text => .SearchEdited { text } }
+        }
+    }
+    if r.mode is .Map { return }
+    v.row("content", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        side_word(mut v, p, "content")
+        choice(mut v, p, "main", "Main part", .Setting, !r.whole_page, .Scraper(.ContentChosen { whole_page: false }))
+        choice(mut v, p, "whole", "Whole page", .Setting, r.whole_page, .Scraper(.ContentChosen { whole_page: true }))
+        line(mut v, "meaning", if r.whole_page { "Menus, headers and footers stay." } else { "Without menus, headers and footers." }, 13.0, TEXT, p.muted)
+    }
+    v.row("folder", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        side_word(mut v, p, "save to")
+        setup_field(mut v, p, "name", "Folder name. Leave it empty for the date and time.", "yyyy-mm-dd-hhmm", r.folder_name, .Fixed { pt: FOLDER_W }, !r.is_folder_ok()) { move text => .FolderNamed { text } }
+        line(mut v, "path", "in ${r.pages}", 13.0, TEXT, p.muted)
+    }
+}
+
+/// A few words between the controls of one row.
+priv fn word(mut v: ui.View<Msg>, p: Palette, key: str, text: str) {
+    let style = ink(mut v, 13.0, TEXT, p.muted)
+    v.text_box(key, text, .Hug, .Fixed { pt: 18.9 }, style)
+}
+
+/// How the run goes: a title, totals and a bar.
+priv fn draw_scraper_run(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let r: view Scraper = s.scraper
+    let area = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 10.0) })
+    v.col("run", ui.Box { style: area, gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { gap: 20.0, align: .Start }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                stamp(mut v, p, "title", scrape_title(s), scrape_color(r, p))
+                let detail = ink(mut v, 13.0, TEXT, p.muted)
+                v.text_box("detail", scrape_detail(r), .Fill, .Hug, detail)
+                if !r.note.is_empty() { v.text_box("note", r.note, .Fill, .Hug, detail) }
+                if !r.folder.is_empty() && (r.phase.is_active() || !r.saved.is_empty()) { line(mut v, "folder", "${if r.phase.is_active() { "Saving to" } else { "Saved to" }} ${r.folder}", 13.0, TEXT, p.muted) }
+            }
+            if r.has_pages() { draw_total(p, mut v, "saved", "saved", r.saved.len(), p.blue) } else { draw_total(p, mut v, "links", "links", r.links.len(), p.blue) }
+            draw_total(p, mut v, "failed", "failed", r.failed.len(), if r.failed.is_empty() { p.text } else { p.danger })
+        }
+        if r.phase.is_active() && r.has_pages() {
+            let (done, all) = r.progress()
+            let size = ui.Size { w: std.num.max(s.tool_w() - 2.0 * MARGIN, 1.0), h: 14.0 }
+            bar(mut v, p, "bar", if all == 0 { 0.0 } else { done.to_f32() / all.to_f32() }, size, s.scale)
+            v.describe_range(done.to_f32(), 0.0, std.num.max(all, 1).to_f32())
+        }
+    }
+}
+
+priv fn scrape_color(r: Scraper, p: Palette) -> ui.Color {
+    match r.outcome {
+        .None => p.blue
+        .Some(.Finished) => if r.failed.is_empty() { p.blue } else { p.warning }
+        .Some(.Stopped) => p.cyan
+        .Some(.Broken { .. }) => p.danger
+    }
+}
+
+priv fn draw_scraper_tabs(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let r: view Scraper = s.scraper
+    let area = v.style(ui.Style { pad: ui.Insets { left: MARGIN, top: 4.0, right: MARGIN, bottom: 0.0 } })
+    v.row("tabs", ui.Box { style: area, gap: 20.0, align: .Center, h: .Fixed { pt: 42.0 } }) { mut v =>
+        choice(mut v, p, "results", if r.has_pages() { "Pages" } else { "Links" }, .Tab, r.tab is .Results, .Scraper(.TabChosen { tab: .Results }))
+        choice(mut v, p, "failed", if r.failed.is_empty() { "Failed" } else { "Failed (${r.failed.len()})" }, .Tab, r.tab is .Failed, .Scraper(.TabChosen { tab: .Failed }))
+        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+        if r.tab is .Results {
+            if !r.saved.is_empty() || !r.links.is_empty() { button(mut v, p, "copy", "Copy links", .Plain, true, .Scraper(.LinksCopied)) }
+            if !r.saved.is_empty() { button(mut v, p, "show", "Open folder", .Plain, true, .Scraper(.ShowAsked)) }
+        }
+    }
+}
+
+/// The open tab's list, and the text of the open page beside the saved pages.
+priv fn draw_scraper_content(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let r: view Scraper = s.scraper
+    let is_failed = r.tab is .Failed
+    let has_reader = !is_failed && r.has_pages() && !r.saved.is_empty()
+    let pane = if is_failed { r.failures } else { r.list }
+    v.row("content", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let w: ui.Sizing = if has_reader { .Fixed { pt: s.tool_w() * LIST_PART } } else { .Fill }
+        v.row("side", ui.Box { w, h: .Fill }) { mut v =>
+            let pad = ui.Insets { left: MARGIN, top: 0.0, right: if has_reader { 0.0 } else { MARGIN - TRACK_W }, bottom: 0.0 }
+            if pane.built().end == 0 { draw_nothing(r, p, mut v) } else {
+                draw_rows(pane, mut v, "list", pad) { mut v, i =>
+                    if is_failed { draw_failure(p, mut v, i, r.failed[i].link, r.failed[i].reason) } else if r.has_pages() { draw_page(r, p, mut v, i, r.saved[i]) } else { draw_found(p, mut v, i, r.links[i]) }
+                }
+            }
+            draw_track(pane, p, mut v)
+        }
+        if pane.slider().is_some() { draw_scrolling(mut v, .Pages, pane, r.drag == .Some(Scroll.Pages), if is_failed { "List of failed pages" } else if r.has_pages() { "List of saved pages" } else { "List of links" }) }
+        if has_reader { draw_reader(r, p, mut v) }
+    }
+}
+
+/// Takes the list's place and id, so that the window knows the size before the first page arrives.
+priv fn draw_nothing(r: Scraper, p: Palette, mut v: ui.View<Msg>) {
+    v.col("list", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let style = v.style(ui.Style { font: ui.Font.aligned(13.0, TEXT, .Center), color: .Some(p.muted) })
+        if r.list.h >= 40.0 { v.text_box("empty", nothing_words(r), .Hug, .Hug, style) }
+    }
+}
+
+/// A saved page. The open one lies on a block with a line in front.
+priv fn draw_page(r: Scraper, p: Palette, mut v: ui.View<Msg>, i: u64, page: Page) {
+    let is_open = r.open == .Some(i)
+    v.stack_at("page", i, ui.Box { w: .Fill, h: .Fixed { pt: PAGE_ROW_H } }) { mut v =>
+        let bg = if is_open { p.panel } else { p.page }
+        let ground = v.style(ui.Style { font: HIDDEN, bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(bg, p.text, 0.08)) })
+        v.button_box("open", "Read ${page.title}", .Fill, .Fill, ground, .Scraper(.PageAsked { page: i }))
+        v.describe(ui.SELECTABLE | (if is_open { ui.SELECTED } else { 0u8 }), page.link)
+        for (key, step) in SCROLL_KEYS { v.on_key(key, ui.Mods {}, .Scraper(.PageMoved { step })) }
+        v.row("face", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.decorative()
+            let mark = v.style(ui.Style { bg: .Some(if is_open { p.blue } else { p.page }) })
+            v.rect("mark", ui.Box { style: mark, w: .Fixed { pt: 3.0 }, h: .Fill })
+            let inside = v.style(ui.Style { pad: ui.Insets.xy(9.0, 4.0) })
+            v.col("words", ui.Box { style: inside, w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
+                line(mut v, "title", page.title, 13.0, TEXT, p.text)
+                line(mut v, "link", page.link, 12.0, TEXT, if page.warning.is_empty() { p.muted } else { p.warning })
+            }
+        }
+    }
+}
+
+/// A link of a map. A click makes it the address to scrape.
+priv fn draw_found(p: Palette, mut v: ui.View<Msg>, i: u64, link: str) {
+    v.row_at("found", i, ui.Box { h: .Fixed { pt: PAGE_ROW_H }, gap: 12.0, align: .Center }) { mut v =>
+        line(mut v, "link", link, 13.0, TEXT, p.text)
+        button(mut v, p, "scrape", "Scrape this", .Quiet, true, .Scraper(.LinkAsked { link: i }))
+    }
+}
+
+/// The text of the open page.
+priv fn draw_reader(r: Scraper, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(at) = r.open else { return }
+    let page: view Page = r.saved[at]
+    let area = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: MARGIN, bottom: 0.0 } })
+    v.col("read", ui.Box { style: area, w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center }) { mut v =>
+            line(mut v, "title", page.title, 13.0, STRONG, p.blue)
+            v.describe_heading()
+            button(mut v, p, "copy", "Copy text", .Quiet, r.open_text.is_some(), .Scraper(.TextCopied))
+        }
+        if !page.warning.is_empty() {
+            let style = ink(mut v, 12.0, TEXT, p.warning)
+            v.text_box("warning", page.warning, .Fill, .Hug, style)
+        }
+        let frame = v.style(ui.Style { bg: .Some(p.panel), pad: ui.Insets { left: READER_PAD, top: READER_PAD - 4.0, right: 0.0, bottom: READER_PAD - 4.0 } })
+        v.row("text", ui.Box { style: frame, w: .Fill, h: .Fill }) { mut v =>
+            draw_rows(r.reader.pane, mut v, "lines", ui.Insets {}) { mut v, i =>
+                let is_heading = r.reader.rows[i].is_heading
+                let style = v.style(ui.Style { font: ui.Font.sized(13.0, if is_heading { STRONG } else { TEXT }), color: .Some(if is_heading { p.cyan } else { p.text }) })
+                v.row_at("line", i, ui.Box { h: .Fixed { pt: READER_ROW_H } }) { mut v => v.text("words", r.reader.row_text(i), style) }
+            }
+            draw_track(r.reader.pane, p, mut v)
+        }
+        if r.reader.pane.slider().is_some() { draw_scrolling(mut v, .Reader, r.reader.pane, r.drag == .Some(Scroll.Reader), "Text of ${page.title}") }
+    }
+}
+
+/// How numbers and times of the Firecrawl tool are offered. The settings file takes other numbers too.
+priv const PAGES_AT_ONCE: [u64; 5] = [1, 4, 8, 16, 32]
+priv const PAGE_TIMEOUTS: [u64; 4] = [10, 30, 60, 120]
+
+/// The choice for `n` pages at the same time, or the first one when the settings do not offer `n`.
+pub fn pages_at_once_id(n: u64) -> ui.Id {
+    let at: u64 = 0
+    for i in 0..PAGES_AT_ONCE.len() { if PAGES_AT_ONCE[i] == n { at = i } }
+    panel_id().child("at_once").child("choices").child("choice").index(at).child("press")
+}
+
+/// The settings of this tool. Each choice counts at once.
+pub fn draw_scraper_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let c = s.choices().pages
+    dialog(s, p, mut v, "FIRECRAWL SETTINGS") { mut v =>
+        numbers(p, mut v, "at_once", "Pages at the same time", "Default: 8", PAGES_AT_ONCE, c.at_once) { n => .PagesAtOnce { n } }
+        let delay = ValueSlider { least: 0, most: MOST_DELAY_MS, step: 100, at: c.delay_ms, w: slider_w(s.window.w) }
+        time(p, mut v, "delay", "Delay between pages", "Default: 0.0 s, in a crawl", delay, s.scale) { ms => .PageDelay { ms } }
+        numbers(p, mut v, "timeout", "Seconds for each page", "Default: 30", PAGE_TIMEOUTS, c.timeout_s) { n => .PageTimeout { seconds: n } }
+        setting(p, mut v, "old_tls", "Sites with TLS 1.2", "Default: off") { mut v =>
+            segments(mut v, p, "choices") { mut v =>
+                segment(mut v, p, 0, "Off", !c.old_tls, .Chosen(.OldTls { is_on: false }))
+                segment(mut v, p, 1, "On", c.old_tls, .Chosen(.OldTls { is_on: true }))
+            }
+        }
+        line(mut v, "when", "Changes are saved at once and count from the next run.", 12.0, TEXT, p.muted)
+    }
+}

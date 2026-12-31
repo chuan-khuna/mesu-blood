@@ -1,7 +1,7 @@
 /// Sizes, colours and small pieces that the whole window shares. The look is that of the X likes downloader:
 /// one typewriter face, square corners and words on blocks of colour, here in blue and cyan and with dithered
 /// bars.
-namespace imgdl
+namespace utils
 
 /// The strip that takes the place of the title bar. Windows moves the window by it and draws its three
 /// buttons there. `Desk.free_title` keeps a place for the settings button.
@@ -18,6 +18,9 @@ pub const TITLE_END_W: f32 = WINDOW_BUTTONS_W + TITLE_GAP
 
 /// Where the settings button is in a window of width `w`.
 pub fn settings_button_place(w: f32) -> ui.Rect { ui.Rect.new(w - TITLE_END_W - SYMBOL_BUTTON, (TITLE_H - SYMBOL_BUTTON) / 2.0, SYMBOL_BUTTON, SYMBOL_BUTTON) }
+
+/// The list of the tools at the left, with the line beside it. The open tool has the rest of the width.
+pub const NAV_W: f32 = 140.0
 /// Between the content and the sides of the window.
 pub const MARGIN: f32 = 20.0
 /// The scroll bar's part of the right margin.

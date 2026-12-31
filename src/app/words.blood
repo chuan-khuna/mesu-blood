@@ -1,5 +1,5 @@
 /// The sentences that the window shows.
-namespace imgdl
+namespace utils
 
 /// What the run does, in a few words.
 pub fn run_title(s: State) -> str {

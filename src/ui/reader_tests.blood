@@ -1,0 +1,41 @@
+namespace utils
+
+priv fn reader(text: str, columns: u64) -> Reader {
+    let r = Reader {}
+    r.resize(columns.to_f32() * LETTER_W + SPARE_W + 1.0, 60.0)
+    r.show(text)
+    r
+}
+
+priv fn rows_of(r: Reader) -> Vec<str> { [r.row_text(i) for i in 0..r.rows.len()] }
+
+test "long lines break between words, and every line of the text is there" {
+    let r = reader("# Big title here\n\none two three\r\nabcdefghijklmno\tx", 10)
+    assert rows_of(r) == ["# Big", "title here", "", "one two", "three", "abcdefghij", "klmno    x"]
+    assert [row.is_heading for row in r.rows] == [true, true, false, false, false, false, false]
+    assert r.pane.rows == 7
+}
+
+test "letters of any script stay whole" {
+    let text = "\u{0e2a}\u{0e27}\u{0e31}\u{0e2a}\u{0e14}\u{0e35}\u{0e0a}\u{0e32}\u{0e27}\u{0e42}\u{0e25}\u{0e01} \u{4e16}\u{754c}\u{4e16}\u{754c}\u{4e16}\u{754c}"
+    for columns in 1..14 {
+        let all = std.text.join(rows_of(reader(text, columns)), "")
+        assert all.replace(" ", "") == text.replace(" ", "")
+    }
+}
+
+test "another width keeps the place, and an empty text has no rows" {
+    let r = reader(std.text.join(["line $i of the text" for i in 0..200], "\n"), 40)
+    assert r.rows.len() == 200
+    r.pane.scroll_to(r.pane.last_offset() / 2.0)
+    r.resize(10.0 * LETTER_W + SPARE_W + 1.0, 60.0)
+    // From line 100 on, the text needs three rows.
+    assert r.rows.len() == 500 && std.f32.abs(r.pane.offset / r.pane.last_offset() - 0.5) < 0.05
+    r.show("")
+    assert r.rows.is_empty() && r.pane.offset == 0.0
+}
+
+test "only a heading looks like one" {
+    for text in ["#tag", "####### seven", "a # b", "#"] { assert !reader(text, 20).rows[0].is_heading }
+    assert reader("###### six", 20).rows[0].is_heading
+}

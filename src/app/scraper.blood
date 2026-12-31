@@ -1,0 +1,341 @@
+/// The Firecrawl tool, as one value inside `State`: what the person asks for, the run, and what came of it.
+namespace utils
+
+/// What lies in the list of the Firecrawl tool.
+@derive(Copy, Eq, Show)
+pub enum ScraperTab {
+    /// The saved pages, or the links of a map.
+    Results
+    Failed
+}
+
+pub struct Scraper {
+    pub mode: Mode = .Scrape
+    /// The addresses as they were typed.
+    pub address: str = ""
+    pub format: PageFormat = .Markdown
+    pub whole_page: bool = false
+    /// The most pages of a crawl and the most links of a map, as they were typed.
+    pub most_pages: str = "100"
+    pub most_links: str = "5000"
+    /// Empty for any depth.
+    pub depth: str = ""
+    pub whole_site: bool = false
+    pub include: str = ""
+    pub exclude: str = ""
+    pub search: str = ""
+    /// The folder `pages` beside the program.
+    pub pages: str
+    /// The name for the folder of the next run. Without one it gets the date and time.
+    pub folder_name: str = ""
+    /// The options take room from the results, so a run closes them.
+    pub has_options: bool = true
+    /// A sentence about what Start cannot use.
+    pub problem: Option<str> = .None
+
+    /// `Idle`, `Running` or `Stopping`.
+    pub phase: Phase = .Idle
+    /// The last run.
+    pub job: Option<PageJob> = .None
+    pub outcome: Option<Outcome> = .None
+    /// The folder of the run, when it exists.
+    pub folder: str = ""
+    /// Pages that a crawl knows, those that are saved included.
+    pub known: u64 = 0
+    pub saved: Vec<Page> = []
+    pub failed: Vec<FailedPage> = []
+    /// What a map found.
+    pub links: Vec<str> = []
+    /// The last sentence of Firecrawl about this run.
+    pub note: str = ""
+
+    pub tab: ScraperTab = .Results
+    pub list: Pane = Pane { row_h: PAGE_ROW_H }
+    pub failures: Pane = Pane { row_h: FAILURE_ROW_H }
+    /// The page on the right, by its place in `saved`.
+    pub open: Option<u64> = .None
+    /// Its text as it is in the file, without the lines above it. Absent until it is read.
+    pub open_text: Option<str> = .None
+    pub reader: Reader = Reader {}
+    /// The scroll bar that the pointer holds.
+    pub drag: Option<Scroll> = .None
+}
+
+pub enum ScraperMsg {
+    // From the person.
+    ModeChosen { mode: Mode }
+    AddressEdited { text: str }
+    FormatChosen { format: PageFormat }
+    ContentChosen { whole_page: bool }
+    MostEdited { text: str }
+    DepthEdited { text: str }
+    SiteChosen { whole_site: bool }
+    IncludeEdited { text: str }
+    ExcludeEdited { text: str }
+    SearchEdited { text: str }
+    FolderNamed { text: str }
+    /// Shows the options or hides them.
+    OptionsAsked
+    StartAsked
+    StopAsked
+    /// Goes on with a crawl that was stopped.
+    ContinueAsked
+    TabChosen { tab: ScraperTab }
+    PageAsked { page: u64 }
+    /// A key moved from the open page to another one.
+    PageMoved { step: Step }
+    /// A link of a map becomes the address to scrape.
+    LinkAsked { link: u64 }
+    /// Puts the text of the open page on the clipboard.
+    TextCopied
+    /// Puts all links of the run on the clipboard.
+    LinksCopied
+    /// Shows the open page in its folder.
+    ShowAsked
+    Scrolled { place: Scroll, by: ScrollMove }
+
+    /// From the run.
+    Run { event: PageEvent }
+
+    // From the background tasks and the window.
+    PageRead { link: str, text: str }
+    PageLost { link: str }
+    /// Where drawing placed a list or the text.
+    Placed { place: Scroll, w: f32, h: f32 }
+}
+
+/// The most that a person can ask for.
+pub const MOST_PAGES: u64 = 100_000
+
+/// Whether the results are saved pages, which can be read, and not links.
+pub fn Scraper.has_pages(r: Scraper) -> bool { if r.job is .Some(job) { !(job.mode is .Map) } else { !(r.mode is .Map) } }
+
+/// A crawl that did not come to its end can go on.
+pub fn Scraper.can_go_on(r: Scraper) -> bool {
+    !r.phase.is_active() && !r.folder.is_empty() && r.outcome is .Some(.Stopped | .Broken { .. }) && r.job is .Some(job) && job.mode is .Crawl
+}
+
+/// The number field of the mode.
+pub fn Scraper.most(r: Scraper) -> str { if r.mode is .Map { r.most_links.clone() } else { r.most_pages.clone() } }
+
+pub fn Scraper.is_most_ok(r: Scraper) -> bool { r.mode is .Scrape || whole_number(r.most()) is .Some(n) && n >= 1 && n <= MOST_PAGES }
+pub fn Scraper.is_depth_ok(r: Scraper) -> bool { !(r.mode is .Crawl) || r.depth.trim().is_empty() || whole_number(r.depth).is_some() }
+pub fn Scraper.is_folder_ok(r: Scraper) -> bool { r.mode is .Map || r.folder_name.trim().is_empty() || is_folder_name(r.folder_name.trim()) }
+
+/// Why Start cannot begin, and the control that the person must change.
+priv struct NoJob { problem: str, at: ui.Id }
+
+priv fn Scraper.new_job(r: Scraper, choices: PageChoices) -> PageJob fails { NoJob } {
+    let (links, bad) = read_addresses(r.address)
+    if bad is .Some(word) { fail NoJob { problem: "\"$word\" is not a web address.", at: address_id() } }
+    if links.is_empty() { fail NoJob { problem: "Type a web address first.", at: address_id() } }
+    if links.len() > 1 && !(r.mode is .Scrape) { fail NoJob { problem: "${if r.mode is .Crawl { "A crawl" } else { "A map" }} starts from one address.", at: address_id() } }
+    if !r.is_most_ok() { fail NoJob { problem: "The most must be a number from 1 to $MOST_PAGES.", at: most_id() } }
+    if !r.is_depth_ok() { fail NoJob { problem: "The depth must be a number, or empty for any depth.", at: depth_id() } }
+    if !r.is_folder_ok() { fail NoJob { problem: FOLDER_PROBLEM.clone(), at: pages_folder_id() } }
+    PageJob {
+        mode: r.mode
+        links
+        format: r.format
+        whole_page: r.whole_page
+        most: whole_number(r.most()) ?? 1
+        depth: whole_number(r.depth)
+        whole_site: r.whole_site
+        include: r.include.trim().clone()
+        exclude: r.exclude.trim().clone()
+        search: r.search.trim().clone()
+        pages: r.pages.clone()
+        folder: r.folder_name.trim().clone()
+        choices
+    }
+}
+
+pub fn State.update_scraper(mut s: State, move msg: ScraperMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .ModeChosen { mode } => {
+            s.scraper.mode = mode
+            s.scraper.has_options = true
+            s.scraper.problem = .None
+        }
+        .AddressEdited { text } => {
+            s.scraper.address = text
+            s.scraper.problem = .None
+        }
+        .FormatChosen { format } => s.scraper.format = format
+        .ContentChosen { whole_page } => s.scraper.whole_page = whole_page
+        .MostEdited { text } => {
+            if s.scraper.mode is .Map { s.scraper.most_links = text } else { s.scraper.most_pages = text }
+            s.scraper.problem = .None
+        }
+        .DepthEdited { text } => {
+            s.scraper.depth = text
+            s.scraper.problem = .None
+        }
+        .SiteChosen { whole_site } => s.scraper.whole_site = whole_site
+        .IncludeEdited { text } => { s.scraper.include = text }
+        .ExcludeEdited { text } => { s.scraper.exclude = text }
+        .SearchEdited { text } => { s.scraper.search = text }
+        .FolderNamed { text } => {
+            s.scraper.folder_name = text
+            s.scraper.problem = .None
+        }
+        .OptionsAsked => s.scraper.has_options = !s.scraper.has_options
+        .StartAsked => {
+            if s.scraper.phase.is_active() || s.is_closing { return }
+            match try s.scraper.new_job(s.choices().pages) {
+                .Ok(job) => s.begin_scrape(job)
+                .Err(e) => {
+                    s.scraper.problem = .Some(e.problem.clone())
+                    // The control may be among the options.
+                    s.scraper.has_options = true
+                    cmds.focus(e.at)
+                }
+            }
+        }
+        .ContinueAsked => {
+            if !s.scraper.can_go_on() || s.is_closing { return }
+            let .Some(job) = s.scraper.job.clone() else { return }
+            job.goes_on_in = .Some(s.scraper.folder.clone())
+            job.choices = s.choices().pages
+            s.begin_scrape(job)
+        }
+        .StopAsked => s.stop_scrape()
+        .TabChosen { tab } => s.scraper.tab = tab
+        .PageAsked { page } => {
+            s.open_saved(page)
+            cmds.focus(page_id(page))
+        }
+        .PageMoved { step } => {
+            let .Some(at) = s.scraper.open else { return }
+            let last = s.scraper.saved.len() - 1
+            let page = std.num.max((s.scraper.list.h / PAGE_ROW_H).to_u64(), 1)
+            let to = match step {
+                .Up | .Left => at.saturating_sub(1)
+                .Down | .Right => at + 1
+                .PageUp => at.saturating_sub(page)
+                .PageDown => at + page
+                .First => 0
+                .Last => last
+            }
+            let to = std.num.min(to, last)
+            s.open_saved(to)
+            s.scraper.list.reveal(to)
+            cmds.focus(page_id(to))
+        }
+        .LinkAsked { link } => {
+            if s.scraper.phase.is_active() || link >= s.scraper.links.len() { return }
+            s.scraper.mode = .Scrape
+            s.scraper.address = s.scraper.links[link].clone()
+            s.scraper.problem = .None
+            cmds.focus(start_id())
+        }
+        .TextCopied => { if s.scraper.open_text is .Some(text) { s.asks.push(.Copy { text: text.clone() }) } }
+        .LinksCopied => {
+            let links: Vec<str> = if s.scraper.has_pages() { [p.link.clone() for p in s.scraper.saved] } else { s.scraper.links.clone() }
+            if !links.is_empty() { s.asks.push(.Copy { text: std.text.join(links, "\n") }) }
+        }
+        .ShowAsked => {
+            let at = s.scraper.open ?? 0
+            if at < s.scraper.saved.len() { s.asks.push(.ShowPage { folder: s.scraper.folder.clone(), page: s.scraper.saved[at].clone() }) }
+        }
+        .Scrolled { place, by } => {
+            match by {
+                .By { dy } => s.scraper.pane(place, { mut p => p.scroll_by(dy * WHEEL_GAIN) })
+                .Step { step } => s.scraper.pane(place, { mut p => p.scroll_step(step) })
+                .To { offset } => {
+                    s.scraper.drag = .Some(place)
+                    s.scraper.pane(place, { mut p => p.scroll_to(offset) })
+                }
+                .End => s.scraper.drag = .None
+            }
+        }
+        .Run { event } => s.hear_scrape(event, mut cmds)
+        .PageRead { link, text } => {
+            // The person may have opened another page by now.
+            if s.scraper.open is .Some(at) && s.scraper.saved[at].link == link {
+                let body: str = text[read_front(text).end..].clone()
+                s.scraper.reader.show(body)
+                s.scraper.open_text = .Some(body)
+            }
+        }
+        .PageLost { link } => s.notice = .Some("The file of $link is not in the folder any more, or it cannot be read.")
+        .Placed { place, w, h } => match place {
+            .Reader => s.scraper.reader.resize(w, h)
+            _ => {
+                s.scraper.list.resize(w, h, PAGE_ROW_H)
+                s.scraper.failures.resize(w, h, FAILURE_ROW_H)
+            }
+        }
+    }
+}
+
+/// Changes what `place` scrolls. The two lists share a place, and the open tab tells which one is there.
+priv fn Scraper.pane(mut r: Scraper, place: Scroll, change: |mut Pane| -> ()) {
+    if place is .Reader { change(mut r.reader.pane) } else if r.tab is .Failed { change(mut r.failures) } else { change(mut r.list) }
+}
+
+priv fn State.begin_scrape(mut s: State, move job: PageJob) {
+    s.notice = .None
+    s.scraper.problem = .None
+    s.scraper.has_options = false
+    s.scraper.phase = .Running
+    s.scraper.outcome = .None
+    s.scraper.folder = ""
+    s.scraper.known = 0
+    s.scraper.saved.clear()
+    s.scraper.failed.clear()
+    s.scraper.links.clear()
+    s.scraper.note = ""
+    s.scraper.tab = .Results
+    s.scraper.open = .None
+    s.scraper.open_text = .None
+    s.scraper.reader.show("")
+    s.scraper.list.set_rows(0)
+    s.scraper.failures.set_rows(0)
+    s.scraper.job = .Some(job.clone())
+    s.asks.push(.Scrape { job })
+}
+
+pub fn State.stop_scrape(mut s: State) {
+    if !(s.scraper.phase is .Running) { return }
+    s.scraper.phase = .Stopping
+    s.asks.push(.StopScrape)
+}
+
+/// Shows a saved page on the right.
+priv fn State.open_saved(mut s: State, at: u64) {
+    if at >= s.scraper.saved.len() || s.scraper.open == .Some(at) { return }
+    s.scraper.open = .Some(at)
+    s.scraper.open_text = .None
+    s.scraper.reader.show("")
+    s.asks.push(.ReadPage { folder: s.scraper.folder.clone(), page: s.scraper.saved[at].clone() })
+}
+
+/// Takes in what the run reports.
+priv fn State.hear_scrape(mut s: State, event: PageEvent, mut cmds: ui.Cmds<Msg>) {
+    match event {
+        .PageFolderMade { folder } => { s.scraper.folder = folder.clone() }
+        .PagesKnown { n } => s.scraper.known = n
+        .PageSaved { page } => {
+            s.scraper.saved.push(page.clone())
+            s.scraper.list.set_rows(s.scraper.saved.len())
+            // The first page shows what comes of the choices, before the run is over.
+            if s.scraper.open.is_none() { s.open_saved(0) }
+        }
+        .PageFailed { page } => {
+            s.scraper.failed.push(page.clone())
+            s.scraper.failures.set_rows(s.scraper.failed.len())
+        }
+        .LinksFound { links } => {
+            s.scraper.links = links.clone()
+            s.scraper.list.set_rows(links.len())
+        }
+        .Told { text } => { s.scraper.note = text.clone() }
+        .ScrapeEnded { outcome } => {
+            s.scraper.outcome = .Some(outcome.clone())
+            s.scraper.phase = .Idle
+            if s.scraper.saved.is_empty() && !s.scraper.failed.is_empty() { s.scraper.tab = .Failed }
+            s.quit_when_over(mut cmds)
+        }
+    }
+}

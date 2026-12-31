@@ -1,0 +1,243 @@
+/// Tests of the Firecrawl tool as a person meets it. `window_tests.blood` has the window without a screen.
+namespace utils
+
+priv const PAGES: str = "D:\\app\\pages\\trip"
+
+/// A new window with the Firecrawl tool open.
+priv fn scraping(w: f32 = NEW_W, h: f32 = 760.0) -> Play {
+    let p = opened(w, h)
+    p.click("Firecrawl")
+    p
+}
+
+/// A window in which a run of this mode has just begun.
+priv fn reading(mode: str) -> Play {
+    let p = scraping()
+    p.click(mode)
+    fill(mut p, address_id(), "a.com")
+    p.click("Start")
+    if mode != "MAP" { hear(mut p, .PageFolderMade { folder: PAGES }) }
+    p.asked.clear()
+    p
+}
+
+priv fn fill(mut p: Play, id: ui.Id, text: str) {
+    p.input(.Focus { id })
+    p.input(.Commit { text: text.clone() })
+}
+
+priv fn hear(mut p: Play, move event: PageEvent) { p.tell(.Scraper(.Run { event })) }
+
+priv fn scrapes(p: Play) -> Vec<PageJob> {
+    let out: Vec<PageJob> = []
+    for a in p.asked { if a is .Scrape { job } { out.push(job.clone()) } }
+    out
+}
+
+priv fn page(n: u64) -> Page { Page { link: "https://a.com/$n", title: "Page $n", bytes: 10 } }
+
+test "each tool keeps its own work while the other one is open" {
+    let p = opened()
+    p.type_in("https://a.com/1.jpg")
+    p.click("Firecrawl")
+    assert !p.shows("Add text files") && p.shows("Reads the pages that you name.")
+    fill(mut p, address_id(), "a.com")
+    p.click("Images")
+    assert p.shows("Add text files") && p.s.links.links.len() == 1
+    p.click("Start")
+    p.click("Firecrawl")
+    assert p.s.scraper.address == "a.com" && p.shows("Ready")
+    p.click("Start")
+    assert p.jobs().len() == 1 && scrapes(p).len() == 1
+    // Both work now, and the list of the tools says so.
+    for name in ["Images", "Firecrawl"] { assert found_in(p.ses.scene).any { f => f.label == name && f.value == "Working" } }
+    hear(mut p, .ScrapeEnded(.Finished))
+    assert found_in(p.ses.scene).any { f => f.label == "Firecrawl" && f.value.is_empty() }
+}
+
+test "Start asks for the pages with the choices on the screen" {
+    let p = scraping()
+    fill(mut p, address_id(), "a.com https://b.com/x")
+    p.click("HTML")
+    p.click("WHOLE PAGE")
+    fill(mut p, pages_folder_id(), " trip ")
+    p.click("Start")
+    assert scrapes(p) == [PageJob { mode: .Scrape, links: ["https://a.com/", "https://b.com/x"], format: .Html, whole_page: true, pages: "D:\\app\\pages", folder: "trip" }]
+    assert p.shows("Reading 2 pages") && button_in(p.ses.scene, "Start").is_none() && !p.shows("save as")
+}
+
+test "a crawl takes its limits, and what it cannot use is explained" {
+    let p = scraping()
+    p.click("CRAWL")
+    p.click("Start")
+    assert p.shows("Type a web address first.") && p.ses.scene.focused() == address_id()
+    fill(mut p, address_id(), "a.com b.com")
+    assert !p.shows("Type a web address first.")
+    p.click("Start")
+    assert p.shows("A crawl starts from one address.")
+    p.tell(.Scraper(.AddressEdited { text: "a.com" }))
+    p.tell(.Scraper(.MostEdited { text: "0" }))
+    p.click("Start")
+    assert p.shows("The most must be a number from 1") && p.ses.scene.focused() == most_id()
+    p.tell(.Scraper(.MostEdited { text: "20" }))
+    p.tell(.Scraper(.DepthEdited { text: "two" }))
+    p.click("Start")
+    assert p.shows("The depth must be a number") && p.ses.scene.focused() == depth_id()
+    p.tell(.Scraper(.DepthEdited { text: "2" }))
+    p.tell(.Scraper(.FolderNamed { text: "a/b" }))
+    p.click("Start")
+    assert p.shows("does not accept this folder name") && p.ses.scene.focused() == pages_folder_id() && scrapes(p).is_empty()
+    p.tell(.Scraper(.FolderNamed { text: "" }))
+    p.click("WHOLE SITE")
+    p.tell(.Scraper(.IncludeEdited { text: " ^/docs/ " }))
+    p.tell(.Scraper(.ExcludeEdited { text: "[.]pdf$" }))
+    // Enter in a field starts the run too.
+    p.input(.Focus { id: address_id() })
+    p.key(.Enter)
+    assert scrapes(p) == [PageJob { mode: .Crawl, links: ["https://a.com/"], most: 20, depth: .Some(2), whole_site: true, include: "^/docs/", exclude: "[.]pdf$", pages: "D:\\app\\pages" }]
+    assert p.shows("Crawling")
+}
+
+test "saved pages can be read while the run goes on" {
+    let p = reading("CRAWL")
+    hear(mut p, .PagesKnown { n: 3 })
+    hear(mut p, .PageSaved { page: page(0) })
+    assert p.shows("1 of 3 pages done") && p.shows(PAGES)
+    assert p.asked == [Ask.ReadPage { folder: PAGES.clone(), page: page(0) }]
+    p.tell(.Scraper(.PageRead { link: "https://a.com/0", text: "---\nurl: \"https://a.com/0\"\ntitle: \"Page 0\"\n---\n\n# Hello\n\nworld\n" }))
+    assert p.shows("# Hello") && p.shows("world") && !p.shows("url:")
+    hear(mut p, .PageSaved { page: page(1) })
+    p.click("Read Page 1")
+    assert !p.shows("# Hello")
+    p.key(.Up)
+    assert p.s.scraper.open == .Some(0) && p.ses.scene.focused() == page_id(0)
+    p.key(.Down)
+    p.key(.Down)
+    assert p.s.scraper.open == .Some(1) && p.ses.scene.focused() == page_id(1)
+    // The text of the page before this one comes late.
+    p.tell(.Scraper(.PageRead { link: "https://a.com/0", text: "late" }))
+    assert !p.shows("late") && button_in(p.ses.scene, "Copy text").is_none()
+    p.tell(.Scraper(.PageRead { link: "https://a.com/1", text: "Second text" }))
+    p.asked.clear()
+    p.click("Copy text")
+    p.click("Copy links")
+    p.click("Open folder")
+    assert p.asked == [Ask.Copy { text: "Second text" }, Ask.Copy { text: "https://a.com/0\nhttps://a.com/1" }, Ask.ShowPage { folder: PAGES.clone(), page: page(1) }]
+    hear(mut p, .ScrapeEnded(.Finished))
+    assert p.shows("2 pages are saved.") && button_in(p.ses.scene, "Continue").is_none()
+    p.tell(.Scraper(.PageLost { link: "https://a.com/1" }))
+    assert p.shows("is not in the folder any more")
+}
+
+test "a crawl that was stopped goes on in its folder" {
+    let p = reading("CRAWL")
+    hear(mut p, .PageSaved { page: page(0) })
+    p.asked.clear()
+    p.click("Stop")
+    assert p.asked == [Ask.StopScrape] && p.shows("Stopping") && button_in(p.ses.scene, "Stop").is_none()
+    hear(mut p, .ScrapeEnded(.Stopped))
+    // Another address in the field does not change what goes on.
+    p.tell(.Scraper(.AddressEdited { text: "b.com" }))
+    p.tell(.Chosen(.PageDelay { ms: 500 }))
+    p.asked.clear()
+    p.click("Continue")
+    let jobs = scrapes(p)
+    assert jobs.len() == 1 && jobs[0].goes_on_in == .Some(PAGES.clone()) && jobs[0].links == ["https://a.com/"] && jobs[0].choices.delay_ms == 500
+    assert p.s.scraper.saved.is_empty() && p.shows("Crawling")
+}
+
+test "a scrape that was stopped has nothing to go on with" {
+    let p = reading("SCRAPE")
+    p.click("Stop")
+    hear(mut p, .ScrapeEnded(.Stopped))
+    assert button_in(p.ses.scene, "Continue").is_none() && p.shows("Start begins again.")
+    p.click("Start")
+    assert scrapes(p).len() == 1
+}
+
+test "a map lists links, and one of them becomes the address to scrape" {
+    let p = reading("MAP")
+    assert p.shows("Looking for links")
+    hear(mut p, .LinksFound { links: ["https://a.com/", "https://a.com/x"] })
+    hear(mut p, .ScrapeEnded(.Finished))
+    assert p.shows("2 links were found.") && p.shows("https://a.com/x") && button_in(p.ses.scene, "Open folder").is_none()
+    p.click("Copy links")
+    assert p.asked == [Ask.Copy { text: "https://a.com/\nhttps://a.com/x" }]
+    p.tell(.Scraper(.LinkAsked { link: 1 }))
+    assert p.s.scraper.mode is .Scrape && p.s.scraper.address == "https://a.com/x" && p.ses.scene.focused() == start_id()
+}
+
+test "pages that failed tell why" {
+    let p = reading("SCRAPE")
+    hear(mut p, .PageFailed { page: FailedPage { link: "https://a.com/", reason: "The site answered 404." } })
+    hear(mut p, .ScrapeEnded(.Finished))
+    // Nothing was saved, so the reasons are what the person needs.
+    assert !p.shows("Saved to") && p.shows("No page was saved") && p.shows("The site answered 404.")
+    p.click("PAGES")
+    assert !p.shows("The site answered 404.")
+    p.click("FAILED (1)")
+    assert p.shows("The site answered 404.")
+}
+
+test "a run that cannot begin says why" {
+    let p = reading("CRAWL")
+    hear(mut p, .ScrapeEnded(.Broken { detail: "The pattern has no end." }))
+    assert p.shows("The run could not begin") && p.shows("The pattern has no end.")
+}
+
+test "Firecrawl has settings of its own, and they are remembered at once" {
+    let p = scraping()
+    p.click("Settings")
+    assert p.shows("Pages at the same time") && !p.shows("Images at the same time") && p.ses.scene.focused() == pages_at_once_id(8)
+    p.click("16")
+    p.click("60")
+    p.click("On")
+    assert p.asked == [Ask.Remember { choice: .PagesAtOnce(16) }, Ask.Remember { choice: .PageTimeout(60) }, Ask.Remember { choice: .OldTls(true) }]
+    p.key(.Escape)
+    assert p.ses.scene.focused() == settings_button_id()
+    fill(mut p, address_id(), "a.com")
+    p.click("Start")
+    assert scrapes(p)[0].choices == PageChoices { at_once: 16, timeout_s: 60, old_tls: true }
+}
+
+test "every mode and the settings fit in the smallest window" {
+    for mode in ["SCRAPE", "CRAWL", "MAP"] {
+        let p = scraping(LEAST_W, 520.0)
+        p.click(mode)
+        let .Some(start) = p.ses.scene.rect_of(start_id()) else { assert false; return }
+        let .Some(list) = p.ses.scene.rect_of(results_id()) else { assert false; return }
+        assert start.x + start.w <= LEAST_W - MARGIN + 0.5
+        assert list.h >= 40.0 && list.y + list.h <= 520.0
+        // See the test of the image tool: the window could not be redrawn while its edge is dragged.
+        assert !ui.Scene.reads_viewport(p.ses.scene)
+    }
+    let p = scraping(LEAST_W, 520.0)
+    p.click("Settings")
+    let .Some(at) = p.ses.scene.rect_of(panel_id()) else { assert false; return }
+    assert at.x >= 0.0 && at.y >= 0.0 && at.x + at.w <= LEAST_W && at.y + at.h <= 520.0
+}
+
+test "the wheel and the scroll bar move the list and the text apart from each other" {
+    let p = reading("CRAWL")
+    for n in 0..60 { hear(mut p, .PageSaved { page: page(n) }) }
+    let text = ""
+    for n in 0..200 { text.push("Line $n\n") }
+    p.tell(.Scraper(.PageRead { link: "https://a.com/0", text }))
+    let .Some(list) = p.ses.scene.rect_of(results_id()) else { assert false; return }
+    let .Some(lines) = p.ses.scene.rect_of(reader_id()) else { assert false; return }
+    p.input(.Move { x: list.x + 60.0, y: list.y + 60.0 })
+    p.input(.Wheel { x: list.x + 60.0, y: list.y + 60.0, dx: 0.0, dy: 40.0 })
+    assert p.s.scraper.list.offset > 0.0 && p.s.scraper.reader.pane.offset == 0.0
+    let before = p.s.scraper.list.offset
+    p.input(.Move { x: lines.x + 60.0, y: lines.y + 60.0 })
+    p.input(.Wheel { x: lines.x + 60.0, y: lines.y + 60.0, dx: 0.0, dy: 40.0 })
+    assert p.s.scraper.reader.pane.offset > 0.0 && p.s.scraper.list.offset == before
+    // The scroll bar of the text, from the top to below its end.
+    let x = lines.x + lines.w + TRACK_W / 2.0
+    p.input(.Move { x, y: lines.y + 2.0 })
+    p.input(.Down { x, y: lines.y + 2.0 })
+    p.input(.Move { x, y: lines.y + lines.h + 50.0 })
+    assert p.s.scraper.drag == .Some(Scroll.Reader) && p.shows("Line 199") && !p.shows("Line 0")
+    p.input(.Up { x, y: lines.y + lines.h + 50.0 })
+    assert p.s.scraper.drag.is_none() && !ui.Scene.reads_viewport(p.ses.scene)
+}

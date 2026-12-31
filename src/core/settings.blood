@@ -1,5 +1,5 @@
 /// The settings file `settings.toml` beside the program.
-namespace imgdl
+namespace utils
 
 /// What the person can choose, with the defaults.
 @derive(Copy, Eq, Show)
@@ -15,6 +15,8 @@ pub struct Choices {
     pub retry_ms: u64 = 1_000
     /// From 1 to 100. More is a better picture and a larger file.
     pub jpeg_quality: u32 = 92
+    /// For the Firecrawl tool. Everything above is for images.
+    pub pages: PageChoices = PageChoices {}
 }
 
 /// One choice that the person made.
@@ -26,6 +28,10 @@ pub enum Choice {
     Retries { n: u64 }
     RetryDelay { ms: u64 }
     JpegQuality { quality: u32 }
+    PagesAtOnce { n: u64 }
+    PageDelay { ms: u64 }
+    PageTimeout { seconds: u64 }
+    OldTls { is_on: bool }
 }
 
 pub fn Choices.take(mut c: Choices, choice: Choice) {
@@ -36,6 +42,10 @@ pub fn Choices.take(mut c: Choices, choice: Choice) {
         .Retries { n } => c.retries = n
         .RetryDelay { ms } => c.retry_ms = ms
         .JpegQuality { quality } => c.jpeg_quality = quality
+        .PagesAtOnce { n } => c.pages.at_once = n
+        .PageDelay { ms } => c.pages.delay_ms = ms
+        .PageTimeout { seconds } => c.pages.timeout_s = seconds
+        .OldTls { is_on } => c.pages.old_tls = is_on
     }
 }
 
@@ -44,6 +54,11 @@ pub const MOST_RETRIES: u64 = 10
 pub const MOST_DELAY_MS: u64 = 5_000
 pub const LEAST_RETRY_MS: u64 = 500
 pub const MOST_RETRY_MS: u64 = 10_000
+/// Firecrawl takes no more.
+pub const MOST_PAGES_AT_ONCE: u64 = 64
+pub const MOST_PAGE_TIMEOUT_S: u64 = 600
+/// The table of the settings file for the Firecrawl tool.
+priv const PAGES_TABLE: str = "firecrawl"
 
 /// A sentence about a settings file that cannot be used.
 @derive(Eq)
@@ -66,10 +81,30 @@ pub fn load_choices(path: str) -> Choices needs { std.sys.Fs } fails { BadSettin
             "seconds_between_images" => out.delay_ms = seconds(path, e, 0, MOST_DELAY_MS)?
             "seconds_before_retry" => out.retry_ms = seconds(path, e, LEAST_RETRY_MS, MOST_RETRY_MS)?
             "jpeg_quality" => out.jpeg_quality = number(path, e, 1, 100)?.to_u32()
+            "firecrawl" => out.pages = page_choices(path, e)?
             _ => {}
         }
     }
     out
+}
+
+priv fn page_choices(path: str, table: toml.Entry) -> PageChoices fails { BadSettings } {
+    let out = PageChoices {}
+    let .Table(entries) = table.value else { fail unusable(path, PAGES_TABLE, "a table, [$PAGES_TABLE]") }
+    for e in entries {
+        match e.key {
+            "pages_at_once" => out.at_once = number(path, e, 1, MOST_PAGES_AT_ONCE)?
+            "seconds_between_pages" => out.delay_ms = seconds(path, e, 0, MOST_DELAY_MS)?
+            "seconds_for_a_page" => out.timeout_s = number(path, e, 1, MOST_PAGE_TIMEOUT_S)?
+            "tls_1_2" => out.old_tls = is_on(path, e)?
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn is_on(path: str, e: toml.Entry) -> bool fails { BadSettings } {
+    if e.value is .Bool(v) { v } else { fail unusable(path, e.key, "true or false") }
 }
 
 priv fn number(path: str, e: toml.Entry, least: u64, most: u64) -> u64 fails { BadSettings } {
@@ -104,6 +139,10 @@ pub fn remember(path: str, choice: Choice) needs { std.sys.Fs } fails { BadSetti
         .RetryDelay { ms } => .Set { path: "seconds_before_retry", raw_value: seconds_text(ms), as_string: false }
         .Retries { n } => .Set { path: "retries", raw_value: "$n", as_string: false }
         .JpegQuality { quality } => .Set { path: "jpeg_quality", raw_value: "$quality", as_string: false }
+        .PagesAtOnce { n } => .Set { path: "$PAGES_TABLE.pages_at_once", raw_value: "$n", as_string: false }
+        .PageDelay { ms } => .Set { path: "$PAGES_TABLE.seconds_between_pages", raw_value: seconds_text(ms), as_string: false }
+        .PageTimeout { seconds } => .Set { path: "$PAGES_TABLE.seconds_for_a_page", raw_value: "$seconds", as_string: false }
+        .OldTls { is_on } => .Set { path: "$PAGES_TABLE.tls_1_2", raw_value: "$is_on", as_string: false }
     }
     let new = try { toml.edit(old, [op])? } catch { _ => fail BadSettings { problem: "The settings file $path could not be changed." } }
     if new == old { return }

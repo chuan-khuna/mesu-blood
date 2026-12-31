@@ -1,6 +1,6 @@
 /// What the window asks of Windows, apart from drawing. Tests use `Desk.Script`, so they never open a dialog, a
 /// program or a folder.
-namespace imgdl
+namespace utils
 
 /// Why a pick or an opened file came to nothing, although the person did not cancel.
 @derive(Copy, Eq, Show)
@@ -32,7 +32,8 @@ pub service Desk {
     fn pick() -> Vec<str> fails { DeskFailed }
     /// Opens a plain image with its default program.
     fn open(image: SavedImage) fails { DeskFailed }
-    fn show_in_folder(image: SavedImage) fails { DeskFailed }
+    /// Opens the folder of a file and selects the file. This does not open the file.
+    fn show_in_folder(path: str) fails { DeskFailed }
     /// Lets the pointer press what is at `place` in the strip at the top. Everywhere else there it moves the
     /// window. Works only on the thread of the window, which has the number `window` in Blood's `ui` package.
     fn free_title(window: u64, place: ui.Rect)
@@ -62,11 +63,11 @@ pub layer Desk.Live: Desk needs { WindowsC, TitleC } {
         let answer = WindowsC.shell_execute(0, std.sys.utf8_to_utf16_nul("open"), std.sys.utf8_to_utf16_nul(image.path), 0, 0, SHOW_NORMAL)
         if answer <= 32 { fail DeskFailed {} }
     }
-    fn show_in_folder(image: SavedImage) fails { DeskFailed } {
+    fn show_in_folder(path: str) fails { DeskFailed } {
         if WindowsC.start_com(0, SINGLE_THREAD) < 0 { fail DeskFailed {} }
         defer WindowsC.end_com()
         let item: u64 = 0
-        if WindowsC.find_item(std.sys.utf8_to_utf16_nul(image.path), 0, mut item, 0, 0) < 0 { fail DeskFailed {} }
+        if WindowsC.find_item(std.sys.utf8_to_utf16_nul(path), 0, mut item, 0, 0) < 0 { fail DeskFailed {} }
         defer WindowsC.free_item(item)
         if WindowsC.show_item(item, 0, 0, 0) < 0 { fail DeskFailed {} }
     }

@@ -1,0 +1,211 @@
+/// Runs Firecrawl and saves what it finds. Firecrawl is a part of this program: the package `fcb` in `vendor/`. Like
+/// `run.blood` this knows nothing about the window: a stop comes in on one channel, and messages go out on another.
+namespace utils
+
+/// What a run of the Firecrawl tool reports.
+@derive(Eq)
+pub enum PageEvent {
+    /// The folder of this run exists now. A map has none.
+    PageFolderMade { folder: str }
+    /// A crawl knows `n` pages up to now, those that are saved included.
+    PagesKnown { n: u64 }
+    PageSaved { page: Page }
+    PageFailed { page: FailedPage }
+    /// All links of a map.
+    LinksFound { links: Vec<str> }
+    /// Firecrawl has a sentence for the person.
+    Told { text: str }
+    ScrapeEnded { outcome: Outcome }
+}
+
+/// Where `program` saves pages: `pages` in its own folder.
+pub fn pages_beside(program: str) -> str { in_folder(folder_of(program), "pages") }
+
+/// Does what `job` asks. Anything on `halt`, or its end, stops it, and what is saved by then stays.
+pub fn scrape(job: PageJob, halt: std.sync.Channel<()>, events: std.sync.Channel<PageEvent>) needs { fcb.Converter, fcb.Web, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    // The one that ends first ends the other, and then all requests that are open.
+    let outcome = provide { Remarks(events), Waking } { race { work(job, events), halted(halt) } }
+    let _ = events.send(.ScrapeEnded { outcome })
+}
+
+priv fn halted(halt: std.sync.Channel<()>) -> Outcome {
+    let _ = try halt.recv()
+    .Stopped
+}
+
+/// What Firecrawl writes for a person at a terminal goes to the window.
+priv layer Remarks(events: std.sync.Channel<PageEvent>): std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(s: str) {
+        let text: str = if s.starts_with("warning: ") { s[9..].clone() } else { s.clone() }
+        if !text.is_empty() { let _ = events.send(.Told { text }) }
+    }
+    fn is_tty(fd: i32) -> bool { false }
+}
+
+/// Up to this, Firecrawl waits for a file that another program holds. That must not end early.
+priv const FILE_WAIT_MS: i64 = 100
+
+/// A clock whose long waits end when the run stops.
+priv layer Waking: std.sys.Clock needs { std.sys.Clock, std.tasks.Tasks } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { if d <= std.time.millis(FILE_WAIT_MS) { std.sys.Clock.sleep(d) } else { let _ = try std.tasks.sleep(d) } }
+}
+
+priv fn work(job: PageJob, events: std.sync.Channel<PageEvent>) -> Outcome needs { fcb.Converter, fcb.Web, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        match job.mode {
+            .Scrape => scrape_pages(job, events)?
+            .Crawl => crawl_site(job, events)?
+            .Map => map_site(job, events)?
+        }
+    } catch {
+        fcb.api.Fault { error, .. } => .Broken { detail: error.clone() }
+        std.sys.IoError { kind, .. } => .Broken { detail: "The folder for the pages could not be used: ${kind.message()}." }
+        e => .Broken { detail: e.text() }
+    }
+}
+
+/// Reads the named pages, several at the same time. One that fails does not stop the others.
+priv fn scrape_pages(job: PageJob, events: std.sync.Channel<PageEvent>) -> Outcome needs { fcb.Converter, fcb.Web, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let folder = in_folder(job.pages, run_folder(job))
+    std.sys.Fs.make_dir_all(folder)?
+    let taken: Set<str> = Set.new()
+    for e in std.sys.Fs.list(folder)? { taken.insert(std.text.lower(e.name)) }
+    let _ = events.send(.PageFolderMade(folder.clone()))
+    let names = std.sync.Mutex.new(taken)
+    defer { let _ = std.sync.Mutex.into_inner(move names) }
+    let spec = job.page_spec()
+    let _ = std.tasks.for_n_bounded(job.links.len(), job.choices.at_once) { i =>
+        if std.tasks.scope_cancelled() { return }
+        let link: str = job.links[i].clone()
+        let landing = fcb.scrape_local(link, spec, true, false, true)
+        // A request that the stop ended did not fail.
+        if std.tasks.scope_cancelled() { return }
+        let event: PageEvent = match text_of(landing, job.format) {
+            .Err(reason) => .PageFailed(FailedPage { link, reason: reason.clone() })
+            .Ok(got) => save_page(folder, names, link, landing, got, job.format)
+        }
+        let _ = events.send(move event)
+    }
+    .Finished
+}
+
+priv struct PageText { text: str, warning: str }
+
+/// The text of a page in the format that the person wants, or why there is none, as a sentence.
+priv fn text_of(landing: fcb.Landing, format: PageFormat) -> Result<PageText, str> {
+    match landing.got {
+        .Failed(f) => .Err(f.error.clone())
+        .Document { .. } => .Err("The page came in a form that this program does not know.")
+        .Page(p) => {
+            let warning = std.text.join(p.warnings, " ")
+            if p.blocked { return .Err(warning) }
+            if p.status >= 400 { return .Err("The site answered HTTP ${p.status}.") }
+            let text = match format {
+                .Markdown => p.markdown
+                .Html => p.html
+                .RawHtml => p.raw_html
+            }
+            if text is .Some(text) { .Ok(PageText { text: text.clone(), warning }) } else { .Err("This is not a web page, so there is no HTML of it. Save it as Markdown.") }
+        }
+    }
+}
+
+priv fn save_page(folder: str, names: std.sync.Mutex<Set<str>>, link: str, landing: fcb.Landing, got: PageText, format: PageFormat) -> PageEvent needs { std.sys.Fs } {
+    let title: str = if landing.title.trim().is_empty() { link.clone() } else { landing.title.trim().clone() }
+    let whole = if format is .Markdown { fcb.page_text(fcb.CrawlPage { url: link.clone(), title: title.clone(), markdown: got.text.clone() }) } else { got.text.clone() }
+    let path = in_folder(folder, names.with { mut taken => claim_name(mut taken, page_stem(link), format.ending()) })
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(whole))? } catch {
+        std.sys.IoError { kind, .. } => return .PageFailed(FailedPage { link: link.clone(), reason: "The page could not be saved: ${kind.message()}." })
+    }
+    .PageSaved(Page { link: link.clone(), title, path, bytes: got.text.len(), warning: got.warning.clone() })
+}
+
+/// Follows the links of a site. Firecrawl saves each page when it comes, and beside the pages what it needs to go on
+/// after a stop.
+priv fn crawl_site(job: PageJob, events: std.sync.Channel<PageEvent>) -> Outcome needs { fcb.Converter, fcb.Web, http.HostLookup, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { fcb.api.Fault, fcb.Refused, std.sys.IoError } {
+    // Before there is a folder, because an expression may be wrong.
+    let crawl = fcb.api.Crawl.new(job.crawl_spec(), new_key())?
+    let folder: str = if job.goes_on_in is .Some(old) { old.clone() } else { free_folder(job.pages, run_folder(job))? }
+    std.sys.Fs.make_dir_all(folder)?
+    let _ = events.send(.PageFolderMade(folder.clone()))
+    let at = fcb.Folder.named(folder, crawl.start())
+    let opened = fcb.open_folder(at, job.goes_on_in.is_some(), job.terms(), mut crawl)?
+    // `Remarks` told why.
+    let .Some((fd, there)) = move opened else { return .Broken { detail: "The crawl cannot save its pages in $folder." } }
+    for p in there.pages_there() { let _ = events.send(.PageSaved(page_of(p))) }
+    let told: std.sync.Shared<std.sync.Mutex<ToldOf>> = std.sync.Shared.new_mutex<ToldOf>(ToldOf {})
+    defer std.sync.Shared.release_mutex(move told)
+    let end = provide { fcb.InFolder(at, move fd, move there), Reported(events, told) } { fcb.run_crawl_onto(move crawl, true, false) }
+    let before = std.sync.Shared.with_mutex(told) { mut t => t }
+    if !std.tasks.scope_cancelled() { for i in before.errors..end.errors.len() { let _ = events.send(.PageFailed(failed_page(end.errors[i]))) } }
+    let n = end.robots_blocked.len()
+    if n > 0 { let _ = events.send(.Told("The robots.txt of the site keeps $n ${if n == 1 { "page" } else { "pages" }} from programs, so they are not here.")) }
+    if end.unsaved.is_empty() { .Finished } else { .Broken { detail: "${end.unsaved}." } }
+}
+
+/// What `Reported` has told already.
+@derive(Copy)
+priv struct ToldOf {
+    errors: u64 = 0
+    known: u64 = 0
+}
+
+/// Tells about each page as soon as the shelf below has it.
+priv layer Reported(events: std.sync.Channel<PageEvent>, told: std.sync.Shared<std.sync.Mutex<ToldOf>>): fcb.Shelf needs { fcb.Shelf } {
+    fn put(p: fcb.CrawlPage) fails { fcb.Unsaved } { fcb.Shelf.put(p)? }
+    fn follow(mut c: fcb.api.Crawl, mut made: Vec<fcb.CrawlPage>) fails { fcb.Unsaved } {
+        let pages: Vec<Page> = [page_of(p) for p in made]
+        fcb.Shelf.follow(mut c, mut made)?
+        for page in pages { let _ = events.send(.PageSaved { page: page.clone() }) }
+        // The requests that a stop ended are no failures.
+        if std.tasks.scope_cancelled() { return }
+        let (known, _) = c.counts()
+        let before = std.sync.Shared.with_mutex(told) { mut t => std.mem.replace(mut t, ToldOf { errors: c.errors.len(), known }) }
+        for i in before.errors..c.errors.len() { let _ = events.send(.PageFailed(failed_page(c.errors[i]))) }
+        if known != before.known { let _ = events.send(.PagesKnown { n: known }) }
+    }
+    fn drop_page(p: fcb.CrawlPage) { fcb.Shelf.drop_page(p) }
+    fn finish(mut c: fcb.api.Crawl) -> Vec<fcb.CrawlPage> fails { fcb.Unsaved } { fcb.Shelf.finish(mut c)? }
+}
+
+priv fn page_of(p: fcb.CrawlPage) -> Page { Page { link: p.url.clone(), title: if p.title.trim().is_empty() { p.url.clone() } else { p.title.trim().clone() }, bytes: p.markdown.len() } }
+
+priv fn failed_page(e: fcb.api.PageFault) -> FailedPage { FailedPage { link: e.url.clone(), reason: e.error.clone() } }
+
+priv fn map_site(job: PageJob, events: std.sync.Channel<PageEvent>) -> Outcome needs { fcb.Converter, fcb.Web, http.HostLookup, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { fcb.api.Fault } {
+    let crawl = fcb.api.Crawl.map(job.map_spec(), new_key())?
+    let warnings: Vec<str> = []
+    let links = fcb.run_map(move crawl, job.search.trim(), mut warnings)
+    if links.is_empty() && !warnings.is_empty() { return .Broken { detail: std.text.join(warnings, " ") } }
+    for text in warnings { let _ = events.send(.Told { text: text.clone() }) }
+    let _ = events.send(.LinksFound { links })
+    .Finished
+}
+
+/// Keeps a site from choosing links that make the search among them slow.
+priv fn new_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    let key: [u8; 16] = [0u8; 16]
+    let random = (try std.sys.Random.bytes(16)).ok() ?? []
+    for i in 0..random.len() { key[i] = random[i] }
+    std.crypto.SipKey.from_bytes(key)
+}
+
+/// The name for the folder of a run that starts now.
+priv fn run_folder(job: PageJob) -> str needs { std.sys.Clock } { if is_folder_name(job.folder) { job.folder.clone() } else { folder_name(std.sys.Clock.wall()) } }
+
+/// The path of a folder that is not there yet. Each crawl numbers its pages from 1 on, so two crawls must not share one.
+priv fn free_folder(parent: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = in_folder(parent, name)
+    let n: u64 = 2
+    while std.sys.Fs.exists(path)? {
+        path = in_folder(parent, "$name-$n")
+        n += 1
+    }
+    path
+}

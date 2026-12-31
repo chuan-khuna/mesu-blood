@@ -1,0 +1,194 @@
+/// Tests of whole runs of the Firecrawl tool. Firecrawl itself is real. The web is scripted, and the disk is in memory.
+namespace utils
+
+/// Plays the web. The path of an address says what comes back.
+pub layer Site: fcb.Web needs { std.tasks.Tasks } {
+    fn send(req: http.ClientRequest, _strict: bool) -> http.ClientResponse fails { http.ClientError } {
+        let url: str = req.url.clone()
+        // Like a real request, this ends when the run is stopped.
+        if url.contains("endless") {
+            let _ = try std.tasks.sleep(std.time.millis(20_000))
+            fail http.ClientError.Request { method: req.method, url, kind: .Cancelled }
+        }
+        if url.contains("nowhere") { fail http.ClientError.Request { method: req.method, url, kind: .Dns { host: "nowhere", detail: "no address found" } } }
+        let path: str = url[url.find_from("/", 8) ?? url.len()..].clone()
+        let (status, body): (u16, str) = match path {
+            "/" => (200, "<title>Home</title><nav>Menu</nav><main><h1>Home</h1><p>Welcome.</p><a href='/a'>a</a> <a href='/b'>b</a> <a href='/gone'>gone</a></main>")
+            "/a" => (200, "<title>Page A</title><main><p>Text of A.</p><a href='/a/deep'>deep</a></main>")
+            "/a/deep" => (200, "<title>Deep</title><main><p>Text of Deep.</p></main>")
+            "/b" => (200, "<main><p>Text of B.</p></main>")
+            "/slow" => (200, "<title>Slow</title><main><p>First.</p><a href='/a'>a</a> <a href='/endless'>e</a></main>")
+            _ => (404, "<p>Not here.</p>")
+        }
+        http.ClientResponse { status, url, body: std.bytes.of_str(body) }
+    }
+}
+
+/// Every name leads to a public address.
+pub layer AnyName: http.HostLookup { fn resolve(host: str) -> Vec<str> fails { http.FetchError } { ["93.184.215.14"] } }
+
+priv fn asked(mode: Mode, move links: Vec<str>) -> PageJob { PageJob { mode, links, pages: "D:\\pages", folder: "run", choices: PageChoices { at_once: 2 } } }
+
+/// The events of a whole run. With `stop_after`, the run is stopped once so many pages are saved.
+priv fn events_of(job: PageJob, stop_after: Option<u64> = .None) -> Vec<PageEvent> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let halt = std.sync.Channel.new<()>(0)
+    let events = std.sync.Channel.new<PageEvent>(0)
+    if stop_after == .Some(0) { let _ = halt.send(()) }
+    let out: Vec<PageEvent> = []
+    scope {
+        let runner = fork { provide { fcb.InOrder(2), AnyName, Site } { scrape(job, halt, events) } }
+        let saved: u64 = 0
+        loop {
+            let event = events.recv() catch { std.sync.ChannelClosed {} => break }
+            if event is .PageSaved { .. } {
+                saved += 1
+                if stop_after == .Some(saved) { let _ = halt.send(()) }
+            }
+            let is_last = event is .ScrapeEnded { .. }
+            out.push(event)
+            if is_last { break }
+        }
+        std.tasks.Task.join_ok(move runner)
+    }
+    std.sync.Channel.release(move halt)
+    std.sync.Channel.release(move events)
+    out
+}
+
+priv fn pages_of(events: Vec<PageEvent>) -> Vec<Page> { let out: Vec<Page> = []; for e in events { if e is .PageSaved { page } { out.push(page.clone()) } }; out }
+priv fn failures_of(events: Vec<PageEvent>) -> Vec<FailedPage> { let out: Vec<FailedPage> = []; for e in events { if e is .PageFailed { page } { out.push(page.clone()) } }; out }
+priv fn end_of(events: Vec<PageEvent>) -> Outcome { if events[events.len() - 1] is .ScrapeEnded { outcome } { outcome.clone() } else { .Broken { detail: "no end" } } }
+
+/// The pages in a folder with their texts, in the order of their names, and without the journal of the crawl.
+priv fn files_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(folder)? if !e.name.starts_with(".")]
+    names.sort_by { a, b => a.cmp(b) }
+    let out: Vec<str> = []
+    for name in names { out.push("$name: ${std.sys.Fs.read_text(in_folder(folder, name))?}") }
+    out
+}
+
+test "scraped pages are saved, and one that fails does not stop the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let events = events_of(asked(.Scrape, ["https://a.com/a", "https://a.com/gone", "https://nowhere.com/", "https://b.com/a"]))
+            assert events[0] == PageEvent.PageFolderMade { folder: "D:\\pages\\run" }
+            assert end_of(events) == Outcome.Finished
+            let failed = failures_of(events)
+            assert failed.len() == 2 && failed.any { f => f.link == "https://a.com/gone" && f.reason == "The site answered HTTP 404." }
+            assert files_in("D:\\pages\\run")? == [
+                "a.com_a.md: ---\nurl: \"https://a.com/a\"\ntitle: \"Page A\"\n---\n\nText of A.\n\n[deep](https://a.com/a/deep)\n",
+                "b.com_a.md: ---\nurl: \"https://b.com/a\"\ntitle: \"Page A\"\n---\n\nText of A.\n\n[deep](https://b.com/a/deep)\n",
+            ]
+            for page in pages_of(events) { assert page.title == "Page A" && page_file("D:\\pages\\run", page) == .Some(page.path.clone()) }
+            // The same folder again: nothing is replaced.
+            let _ = events_of(asked(.Scrape, ["https://a.com/a"]))
+            assert std.sys.Fs.exists("D:\\pages\\run\\a.com_a-2.md")?
+        }
+    }
+}
+
+test "a page can be saved whole, and as HTML" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let j = asked(.Scrape, ["https://a.com/"])
+            let _ = events_of(j)
+            assert !std.sys.Fs.read_text("D:\\pages\\run\\a.com.md")?.contains("Menu")
+            let _ = events_of(PageJob { whole_page: true, format: .Html, ..j.clone() })
+            assert std.sys.Fs.read_text("D:\\pages\\run\\a.com.html")?.contains("Menu")
+            let _ = events_of(PageJob { format: .RawHtml, ..j.clone() })
+            assert std.sys.Fs.read_text("D:\\pages\\run\\a.com-2.html")?.starts_with("<title>Home</title><nav>")
+        }
+    }
+}
+
+test "a crawl saves each page of a site in a folder of its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let events = events_of(asked(.Crawl, ["https://a.com/"]))
+            assert end_of(events) == Outcome.Finished
+            let pages = pages_of(events)
+            assert pages.len() == 4 && pages[0].link == "https://a.com/" && pages[0].title == "Home"
+            assert failures_of(events) == [FailedPage { link: "https://a.com/gone", reason: "HTTP 404" }]
+            assert events.any { e => e is .PagesKnown { n } && n >= 4 }
+            let files = files_in("D:\\pages\\run")?
+            assert files.len() == 4 && files[0].starts_with("0001-a.com.md: ") && files[3].contains("Text of Deep.")
+            for page in pages {
+                let path = page_file("D:\\pages\\run", page) ?? ""
+                assert read_front(std.sys.Fs.read_text(path)?).link == page.link
+            }
+            assert events_of(asked(.Crawl, ["https://a.com/"]))[0] == PageEvent.PageFolderMade { folder: "D:\\pages\\run-2" }
+        }
+    }
+}
+
+test "a crawl keeps to its limits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let j = asked(.Crawl, ["https://a.com/"])
+            assert pages_of(events_of(PageJob { most: 2, ..j.clone() })).len() == 2
+            assert pages_of(events_of(PageJob { depth: .Some(1), ..j.clone() })).len() == 3
+            assert pages_of(events_of(PageJob { exclude: "^/a", ..j.clone() })).len() == 2
+            let events = events_of(PageJob { include: "(", folder: "bad", ..j.clone() })
+            assert end_of(events) is .Broken { .. } && !std.sys.Fs.exists("D:\\pages\\bad")?
+        }
+    }
+}
+
+test "a stop ends a run at once, and a crawl goes on from there" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let began = std.sys.Clock.now()
+            for mode in [Mode.Scrape, .Crawl, .Map] {
+                let events = events_of(asked(mode, ["https://a.com/endless"]), .Some(0))
+                assert end_of(events) == Outcome.Stopped && failures_of(events).is_empty()
+            }
+            // The page behind `/slow` never comes.
+            let j = PageJob { folder: "slow", ..asked(.Crawl, ["https://a.com/slow"]) }
+            let j = PageJob { whole_site: true, ..j }
+            let events = events_of(j, .Some(2))
+            assert end_of(events) == Outcome.Stopped && failures_of(events).is_empty()
+            assert std.sys.Clock.now() - began < 10_000 * MS
+            let had = files_in("D:\\pages\\slow")?
+            assert had.len() >= 2
+            let on = PageJob { goes_on_in: .Some("D:\\pages\\slow"), ..j.clone() }
+            let again = events_of(on, .Some(had.len()))
+            assert again[0] == PageEvent.PageFolderMade { folder: "D:\\pages\\slow" }
+            assert again.any { e => e is .Told { text } && text.starts_with("Going on with the crawl") }
+            assert pages_of(again).len() >= had.len() && end_of(again) == Outcome.Stopped
+            assert files_in("D:\\pages\\slow")?.len() >= had.len()
+            // Other choices would give other pages.
+            assert end_of(events_of(PageJob { depth: .Some(1), ..on.clone() })) is .Broken { .. }
+        }
+    }
+}
+
+test "a crawl that was stopped ends with the same files as one that was not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let j = PageJob { choices: PageChoices { at_once: 1 }, ..asked(.Crawl, ["https://a.com/"]) }
+            let _ = events_of(j)
+            let whole = files_in("D:\\pages\\run")?
+            for n in 1..4u64 {
+                let part = PageJob { folder: "part$n", ..j.clone() }
+                let _ = events_of(part, .Some(n))
+                let on = events_of(PageJob { goes_on_in: .Some("D:\\pages\\part$n"), ..part.clone() })
+                assert end_of(on) == Outcome.Finished && pages_of(on).len() == 4
+                assert files_in("D:\\pages\\part$n")? == whole
+            }
+        }
+    }
+}
+
+test "a map gives links and makes no folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let j = asked(.Map, ["https://a.com/"])
+            let events = events_of(j)
+            assert events == [PageEvent.LinksFound { links: ["https://a.com/", "https://a.com/a", "https://a.com/b", "https://a.com/gone"] }, PageEvent.ScrapeEnded { outcome: .Finished }]
+            assert events_of(PageJob { search: "gone", ..j.clone() })[0] == PageEvent.LinksFound { links: ["https://a.com/gone"] }
+            assert end_of(events_of(asked(.Map, ["https://nowhere.com/"]))) is .Broken { .. }
+            assert !std.sys.Fs.exists("D:\\pages")?
+        }
+    }
+}

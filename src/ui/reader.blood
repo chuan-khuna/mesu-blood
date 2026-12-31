@@ -1,0 +1,89 @@
+/// The text of a page on the right of the Firecrawl tool: lines that fit its width, of which only those near the
+/// visible area are drawn. It can be read and copied, not changed.
+namespace utils
+
+/// One line on the screen, as bytes of the text.
+@derive(Copy, Eq, Show)
+pub struct Row {
+    pub from: u64
+    pub end: u64
+    /// Part of a Markdown heading.
+    pub is_heading: bool
+}
+
+pub const READER_ROW_H: f32 = 19.0
+/// Between the letters and the end of the row, for letters that are wider than the others.
+priv const SPARE_W: f32 = 6.0
+
+pub struct Reader {
+    /// Without control characters, which the window could not draw.
+    pub text: str = ""
+    pub rows: Vec<Row> = []
+    pub pane: Pane = Pane { row_h: READER_ROW_H }
+    /// Letters that fit in a row. 0 while the width is not known.
+    priv columns: u64 = 0
+}
+
+/// Shows another text from its start.
+pub fn Reader.show(mut r: Reader, text: str) {
+    r.text = clean_text(text)
+    r.wrap()
+    r.pane.scroll_to(0.0)
+}
+
+/// Fits the text to a place of `w` by `h`. The part in view stays about where it is.
+pub fn Reader.resize(mut r: Reader, w: f32, h: f32) {
+    let columns = std.num.max((std.num.max(w - SPARE_W, 0.0) / LETTER_W).to_u64(), 1)
+    let part = if r.pane.last_offset() > 0.0 { r.pane.offset / r.pane.last_offset() } else { 0.0 }
+    r.pane.resize(w, h, READER_ROW_H)
+    if columns == r.columns { return }
+    r.columns = columns
+    r.wrap()
+    r.pane.scroll_to(part * r.pane.last_offset())
+}
+
+pub fn Reader.row_text(r: Reader, i: u64) -> str { r.text[r.rows[i].from..r.rows[i].end].clone() }
+
+priv fn Reader.wrap(mut r: Reader) {
+    r.rows.clear()
+    if r.columns > 0 && !r.text.is_empty() {
+        let at: u64 = 0
+        loop {
+            let end = r.text.find_from("\n", at) ?? r.text.len()
+            let is_heading = is_heading_at(r.text, at)
+            loop {
+                let cut = ui.tokens.wrap_break(r.text, at, end, r.columns)
+                r.rows.push(Row { from: at, end: cut.end, is_heading })
+                // A row always takes something, so that this ends.
+                if cut.next >= end || cut.next <= at { break }
+                at = cut.next
+            }
+            if end >= r.text.len() { break }
+            at = end + 1
+        }
+    }
+    r.pane.set_rows(r.rows.len())
+}
+
+/// Whether a line begins with one to six `#` and a space.
+priv fn is_heading_at(text: str, at: u64) -> bool {
+    let i = at
+    while i < text.len() && i - at < 7 && text.byte(i) == '#' { i += 1 }
+    i > at && i - at < 7 && i < text.len() && text.byte(i) == ' '
+}
+
+/// `text` with one kind of line break, spaces for tabs, and no other control characters.
+priv fn clean_text(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= ' ' && c != 127 || c == '\n' { continue }
+        out.push(text[from..i])
+        from = i + 1
+        // `\r\n` becomes `\n`.
+        if c == '\t' { out.push("    ") } else if c != '\r' { out.push(" ") }
+    }
+    out.push(text[from..])
+    out
+}
