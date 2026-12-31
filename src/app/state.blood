@@ -170,6 +170,8 @@ pub enum Msg {
     CopyAsked { cut: bool }
     PasteAsked
     ListsAsked
+    /// The pointer drags a slider over this value. `Chosen` follows when it lets go.
+    Tried { choice: Choice }
     Chosen { choice: Choice }
     SettingsAsked
     SettingsLeft
@@ -326,10 +328,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
             if problem.is_some() { s.notice = problem }
         }
+        .Tried { choice } => s.choose(choice)
         .Chosen { choice } => {
-            let choices = s.choices()
-            choices.take(choice)
-            s.chosen = .Some(choices)
+            s.choose(choice)
             s.asks.push(.Remember(choice))
         }
         .SettingsAsked => {
@@ -478,6 +479,12 @@ priv fn State.begin(mut s: State, move job: Job) {
     s.sheet.has_focus = false
     s.phase = .Running
     s.asks.push(.Start { job })
+}
+
+priv fn State.choose(mut s: State, choice: Choice) {
+    let choices = s.choices()
+    choices.take(choice)
+    s.chosen = .Some(choices)
 }
 
 priv fn State.stop(mut s: State) {

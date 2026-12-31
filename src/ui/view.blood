@@ -19,15 +19,25 @@ pub fn settings_button_id() -> ui.Id { window_id().child("title").child("setting
 pub fn at_once_id(n: u64) -> ui.Id {
     let at: u64 = 0
     for i in 0..AT_ONCE.len() { if AT_ONCE[i] == n { at = i } }
-    panel_id().child("at_once").child("choice").index(at).child("press")
+    panel_id().child("at_once").child("choices").child("choice").index(at).child("press")
 }
 
 /// Everything except the settings.
 priv fn window_id() -> ui.Id { ui.key("root").child("window") }
 priv fn panel_id() -> ui.Id { ui.key("root").child("dialog").child("middle").child("panel") }
 
-/// The settings fit in the smallest window.
-priv const DIALOG_W: f32 = 560.0
+/// The width of the settings, in a window that has room for it.
+priv const DIALOG_W: f32 = 720.0
+/// Inside the settings, between their parts, and the parts that keep their width.
+priv const DIALOG_PAD: f32 = 20.0
+priv const SETTING_GAP: f32 = 20.0
+priv const SETTING_WORDS_W: f32 = 220.0
+/// Room for `10.0 s`.
+priv const SETTING_VALUE_W: f32 = 56.0
+
+priv fn dialog_w(window_w: f32) -> f32 { std.num.min(DIALOG_W, window_w - 2.0 * MARGIN) }
+/// A slider takes what the words and the value leave.
+priv fn slider_w(window_w: f32) -> f32 { dialog_w(window_w) - 2.0 * DIALOG_PAD - 2.0 * SETTING_GAP - SETTING_WORDS_W - SETTING_VALUE_W }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let p = Palette.sea()
@@ -52,27 +62,23 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
     let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.6)) })
     v.stack("dialog", ui.Box { style: shade, w: .Fill, h: .Fill }) { mut v =>
         v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.page), border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(20.0) })
-            v.col("panel", ui.Box { style: panel, w: .Fixed { pt: DIALOG_W }, gap: 16.0 }) { mut v =>
+            let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.page), border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(DIALOG_PAD) })
+            v.col("panel", ui.Box { style: panel, w: .Fixed { pt: dialog_w(s.window.w) }, gap: 16.0 }) { mut v =>
                 v.describe_dialog()
                 v.key(.Escape, ui.Mods {}, .SettingsLeft)
-                line(mut v, "title", "SETTINGS", 14.0, STRONG, p.blue)
-                v.describe_heading()
-                setting(p, mut v, "at_once", "Images at the same time", "Default: 5") { mut v =>
-                    for i in 0..AT_ONCE.len() { step(mut v, p, i, AT_ONCE[i], c.at_once == AT_ONCE[i], .AtOnce { n: AT_ONCE[i] }) }
+                v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    line(mut v, "title", "SETTINGS", 14.0, STRONG, p.blue)
+                    v.describe_heading()
+                    symbol_button(mut v, p, "close", "Close", "\u{e711}", .SettingsLeft)
                 }
-                setting(p, mut v, "retries", "Retries for each image", "Default: 3") { mut v =>
-                    for i in 0..RETRIES.len() { step(mut v, p, i, RETRIES[i], c.retries == RETRIES[i], .Retries { n: RETRIES[i] }) }
-                }
-                setting(p, mut v, "quality", "JPEG quality", "Default: 92") { mut v =>
-                    for i in 0..QUALITIES.len() {
-                        step(mut v, p, i, QUALITIES[i].to_u64(), c.jpeg_quality == QUALITIES[i], .JpegQuality { quality: QUALITIES[i] })
-                    }
-                }
-                v.row("end", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                    line(mut v, "when", "They count from the next run.", 13.0, TEXT, p.muted)
-                    button(mut v, p, "close", "Close", .Primary, true, .SettingsLeft)
-                }
+                numbers(p, mut v, "at_once", "Images at the same time", "Default: 5", AT_ONCE, c.at_once) { n => .AtOnce { n } }
+                let delay = ValueSlider { least: 0, most: MOST_DELAY_MS, step: 100, at: c.delay_ms, w: slider_w(s.window.w) }
+                time(p, mut v, "delay", "Delay between images", "Default: 0.0 s", delay, s.scale) { ms => .Delay { ms } }
+                numbers(p, mut v, "retries", "Retries for each image", "Default: 3", RETRIES, c.retries) { n => .Retries { n } }
+                let wait = ValueSlider { least: LEAST_RETRY_MS, most: MOST_RETRY_MS, step: 100, at: c.retry_ms, w: slider_w(s.window.w) }
+                time(p, mut v, "retry_delay", "Wait before a retry", "Default: 1.0 s, then doubles", wait, s.scale) { ms => .RetryDelay { ms } }
+                numbers(p, mut v, "quality", "JPEG quality", "Default: 92", QUALITIES, c.jpeg_quality.to_u64()) { n => .JpegQuality { quality: n.to_u32() } }
+                line(mut v, "when", "Changes are saved at once and count from the next run.", 12.0, TEXT, p.muted)
             }
         }
     }
@@ -81,12 +87,12 @@ priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
 /// What the settings offer. The settings file takes other numbers too, and then none of these is on.
 priv const AT_ONCE: [u64; 5] = [1, 3, 5, 8, 10]
 priv const RETRIES: [u64; 5] = [0, 1, 3, 5, 10]
-priv const QUALITIES: [u32; 4] = [75, 85, 92, 100]
+priv const QUALITIES: [u64; 4] = [75, 85, 92, 100]
 
-/// One row of the settings: what it is, its default, and the choices.
+/// One row of the settings: what it is, its default, and the control.
 priv fn setting(p: Palette, mut v: ui.View<Msg>, key: str, title: str, usual: str, body: |mut ui.View<Msg>| -> ()) {
-    v.row(key, ui.Box { gap: 20.0, align: .Center }) { mut v =>
-        v.col("words", ui.Box { w: .Fixed { pt: 200.0 }, gap: 1.0 }) { mut v =>
+    v.row(key, ui.Box { gap: SETTING_GAP, align: .Center }) { mut v =>
+        v.col("words", ui.Box { w: .Fixed { pt: SETTING_WORDS_W }, gap: 1.0 }) { mut v =>
             line(mut v, "title", title, 13.0, TEXT, p.text)
             line(mut v, "usual", usual, 12.0, TEXT, p.muted)
         }
@@ -94,11 +100,27 @@ priv fn setting(p: Palette, mut v: ui.View<Msg>, key: str, title: str, usual: st
     }
 }
 
-/// One of the numbers of a setting.
-priv fn step(mut v: ui.View<Msg>, p: Palette, i: u64, n: u64, is_on: bool, choice: Choice) {
-    choice_at(mut v, p, i, "$n", is_on, .Chosen { choice })
+/// A setting with a few numbers to choose from.
+priv fn numbers(p: Palette, mut v: ui.View<Msg>, key: str, title: str, usual: str, offered: [u64], now: u64, choice: |u64| -> Choice) {
+    setting(p, mut v, key, title, usual) { mut v =>
+        segments(mut v, p, "choices") { mut v =>
+            for i in 0..offered.len() { segment(mut v, p, i, "${offered[i]}", offered[i] == now, .Chosen(choice(offered[i]))) }
+        }
+    }
 }
 
+/// A setting with a time to choose on a slider.
+priv fn time(p: Palette, mut v: ui.View<Msg>, key: str, title: str, usual: str, s: ValueSlider, scale: f32, choice: |u64| -> Choice) {
+    setting(p, mut v, key, title, usual) { mut v =>
+        let value = "${seconds_text(s.at)} s"
+        slider(mut v, p, "slider", title, value, s, scale) { ms, is_final =>
+            if is_final { .Chosen(choice(ms)) } else { .Tried(choice(ms)) }
+        }
+        let style = v.style(ui.Style { font: ui.Font.aligned(13.0, TEXT, .Right), color: .Some(p.text) })
+        v.text_box("value", value, .Fixed { pt: SETTING_VALUE_W }, .Fixed { pt: 18.9 }, style)
+        v.decorative()
+    }
+}
 /// The name of the program and the settings button, where the title bar would be. Screen readers get it from the window itself.
 priv fn draw_title(p: Palette, mut v: ui.View<Msg>) {
     let area = v.style(ui.Style { pad: ui.Insets { left: MARGIN, top: 0.0, right: TITLE_END_W, bottom: 0.0 } })

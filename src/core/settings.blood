@@ -7,8 +7,12 @@ pub struct Choices {
     pub convert: Convert = .Keep
     /// Images that download at the same time.
     pub at_once: u64 = 5
+    /// The least time from the start or the end of one image to the start of another.
+    pub delay_ms: u64 = 0
     /// How often a download that may work later is tried again.
     pub retries: u64 = 3
+    /// The wait before the first retry. Each one after that waits twice as long as the one before.
+    pub retry_ms: u64 = 1_000
     /// From 1 to 100. More is a better picture and a larger file.
     pub jpeg_quality: u32 = 92
 }
@@ -18,7 +22,9 @@ pub struct Choices {
 pub enum Choice {
     Convert { convert: Convert }
     AtOnce { n: u64 }
+    Delay { ms: u64 }
     Retries { n: u64 }
+    RetryDelay { ms: u64 }
     JpegQuality { quality: u32 }
 }
 
@@ -26,13 +32,18 @@ pub fn Choices.take(mut c: Choices, choice: Choice) {
     match choice {
         .Convert { convert } => c.convert = convert
         .AtOnce { n } => c.at_once = n
+        .Delay { ms } => c.delay_ms = ms
         .Retries { n } => c.retries = n
+        .RetryDelay { ms } => c.retry_ms = ms
         .JpegQuality { quality } => c.jpeg_quality = quality
     }
 }
 
 pub const MOST_AT_ONCE: u64 = 10
 pub const MOST_RETRIES: u64 = 10
+pub const MOST_DELAY_MS: u64 = 5_000
+pub const LEAST_RETRY_MS: u64 = 500
+pub const MOST_RETRY_MS: u64 = 10_000
 
 /// A sentence about a settings file that cannot be used.
 @derive(Eq)
@@ -52,6 +63,8 @@ pub fn load_choices(path: str) -> Choices needs { std.sys.Fs } fails { BadSettin
             }
             "images_at_once" => out.at_once = number(path, e, 1, MOST_AT_ONCE)?
             "retries" => out.retries = number(path, e, 0, MOST_RETRIES)?
+            "seconds_between_images" => out.delay_ms = seconds(path, e, 0, MOST_DELAY_MS)?
+            "seconds_before_retry" => out.retry_ms = seconds(path, e, LEAST_RETRY_MS, MOST_RETRY_MS)?
             "jpeg_quality" => out.jpeg_quality = number(path, e, 1, 100)?.to_u32()
             _ => {}
         }
@@ -63,6 +76,21 @@ priv fn number(path: str, e: toml.Entry, least: u64, most: u64) -> u64 fails { B
     if e.value is .Int(n) && n >= least.to_i64() && n <= most.to_i64() { n.to_u64() } else { fail unusable(path, e.key, "a number from $least to $most") }
 }
 
+/// A number of seconds, whole or not, in milliseconds.
+priv fn seconds(path: str, e: toml.Entry, least: u64, most: u64) -> u64 fails { BadSettings } {
+    let ms = match e.value {
+        .Int { v } => v.to_f64() * 1000.0
+        .Float { v } => std.f64.round(v * 1000.0)
+        _ => -1.0
+    }
+    if ms >= least.to_f64() && ms <= most.to_f64() { ms.to_u64() } else {
+        fail unusable(path, e.key, "a number of seconds from ${seconds_text(least)} to ${seconds_text(most)}")
+    }
+}
+
+/// Seconds with one digit after the point, such as `0.5`.
+pub fn seconds_text(ms: u64) -> str { "${ms / 1000}.${ms % 1000 / 100}" }
+
 priv fn unusable(path: str, key: str, use: str) -> BadSettings { BadSettings { problem: "Setting `$key` in $path: use $use." } }
 
 /// Stores one choice. Everything else in the file stays as it was.
@@ -72,6 +100,8 @@ pub fn remember(path: str, choice: Choice) needs { std.sys.Fs } fails { BadSetti
     let op: toml.EditOp = match choice {
         .Convert { convert } => .Set { path: "convert", raw_value: convert.word(), as_string: true }
         .AtOnce { n } => .Set { path: "images_at_once", raw_value: "$n", as_string: false }
+        .Delay { ms } => .Set { path: "seconds_between_images", raw_value: seconds_text(ms), as_string: false }
+        .RetryDelay { ms } => .Set { path: "seconds_before_retry", raw_value: seconds_text(ms), as_string: false }
         .Retries { n } => .Set { path: "retries", raw_value: "$n", as_string: false }
         .JpegQuality { quality } => .Set { path: "jpeg_quality", raw_value: "$quality", as_string: false }
     }

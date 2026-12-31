@@ -8,9 +8,13 @@ test "a choice is remembered, and the rest of the file stays" {
         assert load_choices(path)? == Choices {}
         remember(path, .Convert(.Jpeg))?
         remember(path, .AtOnce(10))?
+        remember(path, .Delay(1_300))?
+        remember(path, .RetryDelay(2_500))?
         remember(path, .Retries(0))?
         remember(path, .JpegQuality(80))?
-        assert load_choices(path)? == Choices { convert: .Jpeg, at_once: 10, retries: 0, jpeg_quality: 80 }
+        assert load_choices(path)? == Choices { convert: .Jpeg, at_once: 10, delay_ms: 1_300, retries: 0, retry_ms: 2_500, jpeg_quality: 80 }
+        std.sys.Fs.write(path, std.bytes.of_str("seconds_between_images = 5\nseconds_before_retry = 0.5\n"))?
+        assert load_choices(path)? == Choices { delay_ms: 5_000, retry_ms: 500 }
         std.sys.Fs.write(path, std.bytes.of_str("# mine\nother = 1\nconvert = \"keep\"\n"))?
         remember(path, .Convert(.Png))?
         let text = std.sys.Fs.read_text(path)?
@@ -21,7 +25,7 @@ test "a choice is remembered, and the rest of the file stays" {
 test "a broken file is explained and not overwritten" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("D:\\app")?
-        for text in ["images_at_once = 0", "images_at_once = 11", "retries = 11", "retries = -1", "jpeg_quality = 101", "jpeg_quality = \"high\"", "convert = \"gif\"", "convert = 3", "convert = "] {
+        for text in ["images_at_once = 0", "images_at_once = 11", "retries = 11", "retries = -1", "seconds_between_images = 5.1", "seconds_between_images = -0.1", "seconds_between_images = nan", "seconds_before_retry = 0", "jpeg_quality = 101", "jpeg_quality = \"high\"", "convert = \"gif\"", "convert = 3", "convert = "] {
             std.sys.Fs.write("D:\\app\\settings.toml", std.bytes.of_str(text))?
             assert (try load_choices("D:\\app\\settings.toml")) is .Err
         }

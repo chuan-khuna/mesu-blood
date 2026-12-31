@@ -26,7 +26,9 @@ change in the code.
 - **Blood's `image` reads and writes pictures, and Windows reads the rest**, above all AVIF. AVIF needs the AV1
   extension. Very small AVIF pictures (8 by 6) fail there too.
 - **A conversion that fails keeps the original file**, and the window says so. Animations count as failed.
-- **Retries wait 1, 2, 4 .. 30 seconds**, less up to half at random, so that images that failed together do not
+- **The delay between images counts from the start and from the end of every other image.** So it is a real pause
+  with one image at a time, and images still start apart with ten. Retries do not wait for it.
+- **Retries wait 1, 2, 4 .. 30 seconds**, or from another first wait that the person chose, less up to half at random, so that images that failed together do not
   come back together. `Retry-After` is added in front. Above 60 seconds the image fails and says how long the
   server asks to wait. Only what may work later is tried again: no answer, a lost connection, and HTTP 408, 425,
   429, 500, 502, 503, 504 and from 520 on. `http.Client.Retry` is not used, because it can neither report the

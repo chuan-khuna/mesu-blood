@@ -13,9 +13,9 @@ priv struct Play {
 priv const FOLDER: str = "D:\\app\\downloads\\2026-12-31-1619"
 
 /// A new window whose settings file was read.
-priv fn opened() -> Play {
-    let p = Play { s: State.new("D:\\app\\downloads"), ses: ui.Session.open<Msg>(256, 1080.0, 760.0) }
-    p.tell(.Resized { window: ui.Size { w: 1080.0, h: 760.0 }, scale: 1.0 })
+priv fn opened(w: f32 = 1080.0, h: f32 = 760.0) -> Play {
+    let p = Play { s: State.new("D:\\app\\downloads"), ses: ui.Session.open<Msg>(256, w, h) }
+    p.tell(.Resized { window: ui.Size { w, h }, scale: 1.0 })
     p.tell(.SettingsRead(Choices {}))
     p.asked.clear()
     p
@@ -318,8 +318,53 @@ test "the settings are remembered at once and count for the next run" {
     assert p.asked == [Ask.Remember { choice: .AtOnce(10) }, Ask.Remember { choice: .Retries(0) }, Ask.Remember { choice: .JpegQuality(75) }]
     p.key(.Escape)
     assert !p.shows("Images at the same time") && p.ses.scene.focused() == settings_button_id()
+    p.click("Settings")
+    p.click("Close")
+    assert !p.shows("Images at the same time") && p.ses.scene.focused() == settings_button_id()
     p.click("Start")
     assert p.jobs()[0].choices == Choices { at_once: 10, retries: 0, jpeg_quality: 75 }
+}
+
+test "the settings fit in the smallest window" {
+    let p = opened(640.0, 520.0)
+    p.click("Settings")
+    let .Some(at) = p.ses.scene.rect_of(panel_id()) else { assert false; return }
+    assert at.x >= 0.0 && at.y >= 0.0 && at.x + at.w <= 640.0 && at.y + at.h <= 520.0
+    // The controls of every row end at the same place.
+    let .Some(value) = p.ses.scene.rect_of(panel_id().child("retry_delay").child("value")) else { assert false; return }
+    let .Some(numbers) = p.ses.scene.rect_of(panel_id().child("retries").child("choices")) else { assert false; return }
+    assert value.w == SETTING_VALUE_W && std.f32.abs(value.x + value.w - numbers.x - numbers.w) < 0.5
+}
+
+priv fn slider_id(key: str) -> ui.Id { panel_id().child(key).child("slider").child("press") }
+
+test "a slider follows the pointer and the keys, and is remembered when the pointer lets go" {
+    let p = opened()
+    p.click("Settings")
+    let .Some(at) = p.ses.scene.rect_of(slider_id("delay")) else { assert false; return }
+    let y = at.y + at.h / 2.0
+    p.asked.clear()
+    p.input(.Move { x: at.x + 5.0, y })
+    p.input(.Down { x: at.x + 5.0, y })
+    p.input(.Move { x: at.x + at.w / 2.0, y })
+    assert p.s.choices().delay_ms == 2_500 && p.asked.is_empty() && p.shows("Delay between images: 2.5 s")
+    p.input(.Move { x: at.x + at.w + 300.0, y })
+    p.input(.Up { x: at.x + at.w + 300.0, y })
+    assert p.asked == [Ask.Remember { choice: .Delay(5_000) }]
+    p.input(.Focus { id: slider_id("delay") })
+    p.key(.Left)
+    assert p.s.choices().delay_ms == 4_900
+    p.key(.Home)
+    p.key(.Left)
+    assert p.s.choices().delay_ms == 0
+    p.input(.Focus { id: slider_id("retry_delay") })
+    p.key(.Right)
+    p.key(.PageUp)
+    assert p.s.choices().retry_ms == 2_100
+    p.key(.Home)
+    assert p.s.choices().retry_ms == LEAST_RETRY_MS
+    p.key(.End)
+    assert p.s.choices().retry_ms == MOST_RETRY_MS
 }
 
 test "the settings button is where Windows leaves the pointer to it, and the list ends above the edge" {

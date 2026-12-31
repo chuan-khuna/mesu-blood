@@ -74,14 +74,15 @@ pub struct Retry {
     pub seconds: u64
 }
 
-/// The wait before the first retry. Each one after that waits twice as long as the one before.
-priv const FIRST_WAIT_MS: u64 = 1_000
+/// However often a download failed, its next try comes after this at the latest.
 priv const LONGEST_WAIT_MS: u64 = 30_000
 /// When a server asks for a longer wait than this, the image fails, and the person decides when to try again.
 priv const MOST_ASKED_MS: u64 = 60_000
 priv const CHUNK: u64 = 64 * 1024
 /// The longest time for which a stop goes unread while a download waits to try again.
-priv const NAP: std.time.Duration = std.time.millis(100)
+priv const NAP_NS: u64 = 100 * MS
+/// Nanoseconds in a millisecond.
+priv const MS: u64 = 1_000_000
 
 /// The window's side of a run.
 priv shareable service Front {
@@ -175,9 +176,15 @@ priv fn go(job: Job) needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, s
     }
     let names = std.sync.Mutex.new(taken)
     defer { let _ = std.sync.Mutex.into_inner(move names) }
+    // The time before which no other image may start.
+    let turn = std.sync.Mutex.new(0u64)
+    defer { let _ = std.sync.Mutex.into_inner(move turn) }
     loop {
         let endings = std.tasks.for_n_bounded(left.len(), job.choices.at_once) { i =>
+            wait_for_turn(turn, job.choices.delay_ms)
             let ending = download(folder, left[i], job.choices, names)
+            let earliest = std.sys.Clock.now() + job.choices.delay_ms * MS
+            turn.with { mut next => next = std.num.max(next, earliest) }
             if ending is .Failed { reason } {
                 Front.report(.FileFailed(FailedFile { item: left[i].clone(), reason: reason.clone() }))
             }
@@ -229,7 +236,7 @@ priv fn download(folder: str, item: Item, choices: Choices, names: std.sync.Mute
         if asked_ms > MOST_ASKED_MS { return .Failed("$reason It asks to wait ${long_wait(asked_ms / 1000)}.") }
         if tries == choices.retries { return .Failed(reason) }
         tries += 1
-        rest(item, tries, choices.retries, asked_ms + backoff_ms(tries, chance()))
+        rest(item, tries, choices.retries, asked_ms + backoff_ms(tries, choices.retry_ms, chance()))
     }
 }
 
@@ -250,10 +257,29 @@ priv fn save(folder: str, item: Item, choices: Choices, names: std.sync.Mutex<Se
     .Saved
 }
 
-/// How long to wait before retry `number`, which is 1 for the first. `chance` is any number: it takes up to half
-/// of the wait away, so that images that failed together do not all come back together.
-pub fn backoff_ms(number: u64, chance: u64) -> u64 {
-    let longest = FIRST_WAIT_MS
+/// Waits until this image may start, unless the run stops.
+priv fn wait_for_turn(turn: std.sync.Mutex<u64>, delay_ms: u64) needs { std.sys.Clock, Front } {
+    let now = std.sys.Clock.now()
+    let start = turn.with { mut next =>
+        let at = std.num.max(next, now)
+        next = at + delay_ms * MS
+        at
+    }
+    while !Front.is_stopped() && nap_until(start) {}
+}
+
+/// Sleeps a little, but not past `until`. Answers `false` when that time has come.
+priv fn nap_until(until: u64) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= until { return false }
+    std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, NAP_NS)))
+    true
+}
+
+/// How long to wait before retry `number`, which is 1 for the first and waits `first_ms`. `chance` is any number:
+/// it takes up to half of the wait away, so that images that failed together do not all come back together.
+pub fn backoff_ms(number: u64, first_ms: u64, chance: u64) -> u64 {
+    let longest = first_ms
     for _ in 1..number { longest = std.num.min(longest * 2, LONGEST_WAIT_MS) }
     longest - chance % (longest / 2 + 1)
 }
@@ -273,7 +299,7 @@ priv fn long_wait(seconds: u64) -> str {
 
 /// Waits before retry `number`, unless the run stops, and reports the seconds that are left.
 priv fn rest(item: Item, number: u64, most: u64, ms: u64) needs { std.sys.Clock, Front } {
-    let until = std.sys.Clock.now() + ms * 1_000_000
+    let until = std.sys.Clock.now() + ms * MS
     let told: Option<u64> = .None
     while !Front.is_stopped() {
         let now = std.sys.Clock.now()
@@ -281,7 +307,7 @@ priv fn rest(item: Item, number: u64, most: u64, ms: u64) needs { std.sys.Clock,
         if told != .Some(seconds) { Front.report(.FileWaits { item: item.clone(), retry: Retry { number, most, seconds } }) }
         if seconds == 0 { return }
         told = .Some(seconds)
-        std.sys.Clock.sleep(NAP)
+        let _ = nap_until(until)
     }
 }
 
