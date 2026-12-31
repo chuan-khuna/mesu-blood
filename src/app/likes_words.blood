@@ -1,0 +1,118 @@
+/// The sentences of the X tool.
+namespace utils
+
+/// What the run does, in a few words.
+pub fn likes_title(s: State) -> str {
+    if s.is_closing { return "Stopping. The window closes after that." }
+    let l: view Likes = s.likes
+    match l.phase {
+        .Starting => "Checking your login"
+        .Running => if l.wait_left(s.now).is_some() { "Waiting for X" } else { "Downloading the likes of @${l.user}" }
+        .Pausing => "Pausing"
+        .Paused => "Paused"
+        .Stopping => "Stopping"
+        .Idle | .Ended => match l.outcome {
+            .None => "Ready"
+            .Some(o) => match o {
+                .Finished => if l.files.failed.is_empty() { "Finished" } else { "Finished, but not every file was saved" }
+                .Stopped => "Stopped"
+                .Login { .. } => "Not logged in to X"
+                .Broken { .. } => "The run could not go on"
+            }
+        }
+    }
+}
+
+/// One line that explains the title.
+pub fn likes_detail(s: State) -> str {
+    let l: view Likes = s.likes
+    match l.phase {
+        .Starting => "This takes a few seconds."
+        .Running => if l.wait_left(s.now) is .Some(left) { "X limits how often a program may ask. The run goes on in ${clock(left)}." } else { likes_progress(l) }
+        .Pausing => "The run pauses as soon as it can."
+        .Paused => "Click Continue to go on. ${likes_progress(l)}"
+        .Stopping => "Unfinished files are kept, so the next run can continue them."
+        .Idle | .Ended => match l.outcome {
+            .None => if l.link.is_empty() { "Type your X id, then click Start." } else { "Click Start to save the liked photos and videos." }
+            .Some(o) => match o {
+                .Finished => if !l.files.failed.is_empty() { "Open the Failed tab to see why, and to try those files again." } else if l.files.saved.is_empty() { "There was nothing new to save." } else { "Every new file is saved." }
+                .Stopped => "The next run continues where this one stopped."
+                .Login { problem } => login_words(problem)
+                .Broken { step, detail } => "It stopped while $step. $detail"
+            }
+        }
+    }
+}
+
+priv fn likes_progress(l: Likes) -> str {
+    if l.found == 0 { return "Reading the list of likes." }
+    "${l.files.done()} of ${if l.found == 1 { "1 file" } else { "${l.found} files" }} done. More may follow while the list is read."
+}
+
+/// What the chosen kind of run does.
+pub fn scope_words(only_new: bool) -> str {
+    if only_new { "Stops after ${utils.x.KNOWN_ITEMS_LIMIT} known files in a row." } else { "Checks every like." }
+}
+
+/// Why files were skipped, such as "38 already saved, 2 replies". Empty when none were.
+pub fn skip_reasons(l: Likes) -> str {
+    let parts: Vec<str> = []
+    for c in l.skipped { parts.push("${c.count} ${skip_words(c.reason, c.count == 1)}") }
+    std.text.join(parts, ", ")
+}
+
+priv fn skip_words(reason: utils.x.SkipReason, is_one: bool) -> str {
+    match reason {
+        .AlreadySaved => "already saved"
+        .Retweet => if is_one { "retweet" } else { "retweets" }
+        .Quote => if is_one { "quote" } else { "quotes" }
+        .Reply => if is_one { "reply" } else { "replies" }
+        .Ad => if is_one { "ad" } else { "ads" }
+        .RemovedTweet => if is_one { "removed tweet" } else { "removed tweets" }
+        .UnavailableMedia => "no longer on X"
+        .UnreadableTweet => if is_one { "unreadable tweet" } else { "unreadable tweets" }
+    }
+}
+
+/// What a login problem means for the person.
+pub fn login_words(problem: utils.x.LoginProblem) -> str {
+    match problem {
+        .Missing => "The cookie file does not exist, or it holds no X login."
+        .Expired => "The login in the cookie file has expired."
+        .Rejected => "X did not accept the login in the cookie file."
+        .AccountLocked => "X has locked this account. Open x.com in your browser and unlock it first."
+    }
+}
+
+/// How to get a cookie file that works, one step in each entry.
+pub const LOGIN_STEPS: [str; 3] = [
+    "Open x.com in your browser and log in.",
+    "Export the cookies of x.com to a cookies.txt file in the Netscape format. Browser add-ons can do this.",
+    "Choose the new file here, then click Start.",
+]
+
+/// The day of a time in seconds since 1970, such as "2026-12-30".
+pub fn day_words(seconds: i64, utc_offset: i64) -> str {
+    std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns: seconds * 1_000_000_000 }, utc_offset), "%Y-%m-%d")
+}
+
+/// `4:05`, or `1:04:05` from one hour.
+pub fn clock(seconds: u64) -> str {
+    let h = seconds / 3600
+    let m = seconds / 60 % 60
+    let s = two(seconds % 60)
+    if h > 0 { "$h:${two(m)}:$s" } else { "$m:$s" }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn kind_word(kind: utils.x.MediaKind) -> str {
+    match kind {
+        .Photo => "Photo"
+        .Video => "Video"
+        .Gif => "GIF"
+    }
+}
+
+/// What a file is and who made it, such as "Photo by @ada_l".
+pub fn about_words(item: utils.x.Item) -> str { "${kind_word(item.kind)} by @${item.author}" }

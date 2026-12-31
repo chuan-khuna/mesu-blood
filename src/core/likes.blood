@@ -1,0 +1,126 @@
+/// What the person can choose for the X tool, and its table in the settings file. `utils.x` does the work.
+namespace utils
+
+/// The table of the settings file for the X tool. Its names are those of `twdl`, the program that this tool was.
+priv const LIKES_TABLE: str = "x_likes"
+pub const MOST_LIKES_AT_ONCE: u64 = 16
+
+@derive(Eq)
+pub struct LikesChoices {
+    /// The X id or the link to the likes, as the person gave it.
+    pub link: str = ""
+    /// Empty while none is chosen.
+    pub cookie_file: str = ""
+    /// Where the files go. Empty for the usual folder.
+    pub folder: str = ""
+    /// Stop at likes that are known, and do not read them all.
+    pub only_new: bool = false
+    pub naming: utils.x.Naming = .MediaId
+    pub include: utils.x.Include = utils.x.Include {}
+    pub at_once: u64 = 5
+    /// The most new files of one run.
+    pub most: Option<u64> = .None
+    /// Only in the settings file: query ids of X that replace the built-in ones.
+    pub query_ids: Vec<utils.x.QueryId> = []
+}
+
+/// Tweets that a run saves only when the person wants them.
+@derive(Copy, Eq, Show)
+pub enum Extra {
+    Retweets
+    Quotes
+    Replies
+}
+
+/// One choice that the person made for the X tool.
+@derive(Eq)
+pub enum LikesChoice {
+    Link { link: str }
+    CookieFile { path: str }
+    Folder { path: str }
+    OnlyNew { is_on: bool }
+    Naming { naming: utils.x.Naming }
+    Extra { extra: Extra, is_on: bool }
+    AtOnce { n: u64 }
+    Most { n: Option<u64> }
+}
+
+pub fn LikesChoices.take(mut c: LikesChoices, choice: LikesChoice) {
+    match choice {
+        .Link { link } => { c.link = link.clone() }
+        .CookieFile { path } => { c.cookie_file = path.clone() }
+        .Folder { path } => { c.folder = path.clone() }
+        .OnlyNew { is_on } => c.only_new = is_on
+        .Naming { naming } => c.naming = naming
+        .Extra { extra, is_on } => match extra {
+            .Retweets => c.include.retweets = is_on
+            .Quotes => c.include.quotes = is_on
+            .Replies => c.include.replies = is_on
+        }
+        .AtOnce { n } => c.at_once = n
+        .Most { n } => c.most = n
+    }
+}
+
+/// The folder for the likes until the person chooses another one.
+pub fn likes_beside(program: str) -> str { in_folder(folder_of(program), "likes") }
+
+/// The stored choices, like `load_choices`. A path in the file may start from the folder of the file.
+pub fn load_likes_choices(path: str) -> LikesChoices needs { std.sys.Fs } fails { BadSettings } {
+    let out = LikesChoices {}
+    let .Table(all) = parse_settings(path, read_settings(path)?)? else { return out }
+    for table in all {
+        if table.key != LIKES_TABLE { continue }
+        let .Table(entries) = table.value else { fail unusable(path, LIKES_TABLE, "a table, [$LIKES_TABLE]") }
+        for e in entries {
+            match e.key {
+                "link" => { out.link = text_in(path, e)? }
+                "cookie_file" => { out.cookie_file = path_in(path, e)? }
+                "output_dir" => { out.folder = path_in(path, e)? }
+                "only_new" => out.only_new = is_on(path, e)?
+                "naming" => out.naming = match text_in(path, e)? {
+                    "media-id" => .MediaId
+                    "tweet-id" => .TweetId
+                    _ => fail unusable(path, "naming", "\"media-id\" or \"tweet-id\"")
+                }
+                "retweets" => out.include.retweets = is_on(path, e)?
+                "quotes" => out.include.quotes = is_on(path, e)?
+                "replies" => out.include.replies = is_on(path, e)?
+                "max_downloads" => out.at_once = number(path, e, 1, MOST_LIKES_AT_ONCE)?
+                "item_limit" => out.most = .Some(number(path, e, 1, 1_000_000_000)?)
+                "query_ids" => {
+                    let .Table(ids) = e.value else { fail unusable(path, "query_ids", "a table, [$LIKES_TABLE.query_ids]") }
+                    for q in ids { out.query_ids.push(utils.x.QueryId { operation: q.key.clone(), id: text_in(path, q)? }) }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+priv fn text_in(path: str, e: toml.Entry) -> str fails { BadSettings } {
+    if e.value is .Str(s) { s.clone() } else { fail unusable(path, e.key, "text in quotes") }
+}
+
+/// An empty path chooses nothing.
+priv fn path_in(path: str, e: toml.Entry) -> str fails { BadSettings } {
+    let text = text_in(path, e)?
+    if text.trim().is_empty() { "" } else { in_folder(folder_of(path), text) }
+}
+
+/// Stores one choice, like `remember`.
+pub fn remember_likes(path: str, choice: LikesChoice) needs { std.sys.Fs } fails { BadSettings } {
+    let (key, value, is_text): (str, str, bool) = match choice {
+        .Link { link } => ("link", link.clone(), true)
+        .CookieFile { path } => ("cookie_file", path.clone(), true)
+        .Folder { path } => ("output_dir", path.clone(), true)
+        .OnlyNew { is_on } => ("only_new", "$is_on", false)
+        .Naming { naming } => ("naming", if naming is .MediaId { "media-id" } else { "tweet-id" }, true)
+        .Extra { extra, is_on } => (match extra { .Retweets => "retweets", .Quotes => "quotes", .Replies => "replies" }, "$is_on", false)
+        .AtOnce { n } => ("max_downloads", "$n", false)
+        .Most { n: .Some(n) } => ("item_limit", "$n", false)
+        .Most { n: .None } => return store(path, .Del { path: "$LIKES_TABLE.item_limit", if_exists: true })?
+    }
+    store(path, .Set { path: "$LIKES_TABLE.$key", raw_value: value, as_string: is_text })?
+}

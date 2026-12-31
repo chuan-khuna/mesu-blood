@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 16 16" shape-rendering="crispEdges" role="img">
+  <title>Stack</title>
+  <path fill="#6ea8fe" d="M4 1h11v1h-11zM4 2h1v2h-1zM14 2h1v8h-1zM1 4h11v1h-11zM1 5h1v5h-1zM11 5h1v4h-1zM8 7h1v1h-1zM7 8h3v1h-3zM3 9h1v1h-1zM6 9h6v1h-6zM1 10h11v4h-11zM13 10h2v1h-2z"/>
+  <path fill="#5fd4e6" d="M3 6h2v2h-2z"/>
+</svg>

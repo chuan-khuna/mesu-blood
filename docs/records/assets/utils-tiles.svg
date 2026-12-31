@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 16 16" shape-rendering="crispEdges" role="img">
+  <title>Tiles</title>
+  <path fill="#0b121c" d="M1 0h14v1h-14zM0 1h16v1h-16zM0 2h2v12h-2zM6 2h1v4h-1zM14 2h2v4h-2zM6 6h10v1h-10zM6 7h1v6h-1zM14 7h2v3h-2zM12 8h1v2h-1zM10 9h1v1h-1zM9 10h1v1h-1zM11 10h1v1h-1zM13 10h3v1h-3zM8 11h1v1h-1zM10 11h1v1h-1zM12 11h4v1h-4zM8 12h6v1h-6zM15 12h1v1h-1zM6 13h3v1h-3zM10 13h2v1h-2zM13 13h3v1h-3zM0 14h16v1h-16zM1 15h14v1h-14z"/>
+  <path fill="#6ea8fe" d="M2 3h4v10h-4zM7 3h7v3h-7z"/>
+  <path fill="#b8d4ff" d="M2 2h4v1h-4zM7 2h7v1h-7z"/>
+  <path fill="#3f74c9" d="M2 13h4v1h-4z"/>
+  <path fill="#5fd4e6" d="M7 7h7v1h-7zM7 8h5v1h-5zM13 8h1v2h-1zM7 9h3v1h-3zM11 9h1v1h-1zM7 10h2v1h-2zM10 10h1v1h-1zM12 10h1v1h-1zM7 11h1v2h-1zM9 11h1v1h-1zM11 11h1v1h-1zM14 12h1v1h-1zM9 13h1v1h-1zM12 13h1v1h-1z"/>
+</svg>

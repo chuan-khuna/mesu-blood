@@ -2,13 +2,15 @@
 /// drawing only reads it, and work for other threads leaves it as an `Ask`.
 namespace utils
 
-/// What the window can do. Each tool has its own controls, and both can work at the same time.
+/// What the window can do. Each tool has its own controls, and all can work at the same time.
 @derive(Copy, Eq, Show)
 pub enum Tool {
     /// Downloads images.
     Images
     /// Reads web pages with Firecrawl.
     Pages
+    /// Saves the photos and videos of liked tweets on X.
+    Likes
 }
 
 @derive(Copy, Eq, Show)
@@ -27,41 +29,6 @@ pub enum Phase {
 /// Whether a run can still change files.
 pub fn Phase.is_active(p: Phase) -> bool { !(p is .Idle | .Ended) }
 
-/// An image that downloads now.
-@derive(Eq)
-pub struct Transfer {
-    pub item: Item
-    pub received: u64
-    pub total: Option<u64>
-    /// Set while it waits for another try.
-    pub retry: Option<Retry> = .None
-}
-
-@derive(Copy, Eq)
-pub enum Thumb {
-    /// Not in memory. The picture is loaded when its tile is near the visible area.
-    Unloaded
-    Loading
-    Shown { image: ui.ImageId }
-    /// The file is saved, but Windows cannot show it.
-    Unreadable
-}
-
-@derive(Eq)
-pub struct SavedFile {
-    pub name: str
-    /// Absent when the file is not one that may be opened.
-    pub image: Option<SavedImage>
-    pub bytes: u64
-    pub thumb: Thumb = .Unloaded
-}
-
-@derive(Copy, Eq, Show)
-pub enum Tab {
-    Saved
-    Failed
-}
-
 /// Work that may not happen while the state changes, in the order it was asked for.
 @derive(Eq)
 pub enum Ask {
@@ -75,15 +42,19 @@ pub enum Ask {
     Paste
     Start { job: Job }
     Tell { command: Command }
-    Open { image: SavedImage }
-    ShowInFolder { image: SavedImage }
+    Open { media: SavedMedia }
+    ShowInFolder { media: SavedMedia }
     Scrape { job: PageJob }
     /// Stops the run of the Firecrawl tool.
     StopScrape
     /// Reads the file of a page that a run saved in `folder`.
     ReadPage { folder: str, page: Page }
     ShowPage { folder: str, page: Page }
-    LoadThumb { file: u64, image: SavedImage, size: PixelSize }
+    RememberLikes { choice: LikesChoice }
+    PickPath { what: LikesPath }
+    StartLikes { job: LikesJob }
+    TellLikes { command: utils.x.Command }
+    LoadThumb { tool: Tool, file: u64, media: SavedMedia, size: PixelSize }
     /// Frees a picture that is no longer on screen.
     Release { image: ui.ImageId }
 }
@@ -100,8 +71,8 @@ pub enum Dialog {
 /// What the wheel, a scroll bar or a key moves.
 @derive(Copy, Eq, Show)
 pub enum Scroll {
-    /// The open tab's list of the image tool.
-    Files
+    /// The open tab's list of a tool with a `Gallery`.
+    Files { tool: Tool }
     /// The open tab's list of the Firecrawl tool.
     Pages
     /// The text of a page.
@@ -122,6 +93,7 @@ pub enum ScrollMove {
 pub struct State {
     pub tool: Tool = .Images
     pub scraper: Scraper
+    pub likes: Likes
     pub sheet: Sheet = Sheet {}
     /// What the lines of `sheet` hold.
     pub links: Links = Links {}
@@ -157,46 +129,20 @@ pub struct State {
     /// Lines of the list that the run left out.
     pub skipped: u64 = 0
     pub not_converted: u64 = 0
-    /// One place for each image that downloads at the same time. An image keeps its place, and the next one takes
-    /// it over, so the list does not jump.
-    pub transfers: Vec<Option<Transfer>> = []
-    pub saved: Vec<SavedFile> = []
-    pub failed: Vec<FailedFile> = []
-    /// The number of `saved[0]`. Numbers are never used again, so a late answer about a file of an earlier run
-    /// finds nothing.
-    pub first_file: u64 = 0
-
-    pub tab: Tab = .Saved
-    /// How many of `saved` the pages count. While the person looks at older files, or is about to click one, new
-    /// files wait outside the pages, so that nothing moves away. See `State.follows_newest`.
-    pub listed: u64 = 0
-    /// The open page of saved files. Page 0 holds the newest ones.
-    pub page: u64 = 0
-    /// The open page.
-    pub grid: Pane = Pane {}
-    /// Seconds for which the grid still holds new files back, because the pointer moved over it.
-    pub hold_s: u64 = 0
+    pub files: Gallery = Gallery { tool: .Images, is_open: true }
     /// Seconds since 1970, UTC. Goes on only while `needs_time` says so.
     pub now: i64 = 0
-    /// The tile that has the keyboard focus.
-    pub focused_file: Option<u64> = .None
-    pub failures: Pane = Pane { row_h: FAILURE_ROW_H }
     /// What the pointer holds.
     pub drag: Drag = .None
     pub window: ui.Size = ui.Size { w: 0.0, h: 0.0 }
     /// Pixels for each point.
     pub scale: f32 = 1.0
-    /// Numbers of the files whose pictures are in memory.
-    pub shown_thumbs: Vec<u64> = []
-    pub loading_thumbs: u64 = 0
     pub asks: Vec<Ask> = []
 }
 
 @derive(Copy, Eq, Show)
 pub enum Drag {
     None
-    /// The scroll bar of the open tab's list.
-    ListBar
     /// The scroll bar of the box for links.
     SheetBar
     /// The end of a selection in the box for links.
@@ -220,6 +166,10 @@ pub enum Msg {
     ToolChosen { tool: Tool }
     /// For the Firecrawl tool.
     Scraper { msg: ScraperMsg }
+    /// For the X tool.
+    Likes { msg: LikesMsg }
+    /// For the files of a tool.
+    Files { tool: Tool, msg: GalleryMsg }
     Edited { edit: Edit }
     /// The pointer went down in the box for links. The caret goes there, or a double click selects the line.
     SheetPressed { edit: Edit }
@@ -246,29 +196,8 @@ pub enum Msg {
     RetryAsked
     CloseAsked
     NoticeRead
-    TabChosen { tab: Tab }
-    /// To the newest files, those that waited included.
-    NewestAsked
-    NewerAsked
-    OlderAsked
-    OpenAsked { file: u64 }
-    ShowAsked { file: u64 }
-    /// Shows the newest file in the folder of the run.
-    FolderAsked
-    /// The wheel moved the open tab's list.
-    Scrolled { dy: f32 }
-    /// The scroll bar was pressed or dragged to this offset.
-    Dragged { to: f32 }
+    /// The pointer let go of what it held.
     DragEnded
-    /// A key moved the keyboard focus from one tile to another.
-    Moved { file: u64, step: Step }
-    /// A key moved the open tab's list.
-    Paged { step: Step }
-    /// A tile got the keyboard focus, or lost it.
-    Focused { file: u64 }
-    Blurred { file: u64 }
-    /// The pointer moved over the saved files.
-    PointerMoved
 
     /// From the run.
     Run { event: Event }
@@ -276,35 +205,22 @@ pub enum Msg {
     RunReturned
 
     // From the background tasks and the window.
-    SettingsRead { choices: Choices }
+    SettingsRead { choices: Choices, likes: LikesChoices }
     ListsPicked { paths: Vec<str> }
     /// The text of the chosen files, and a sentence about those that could not be read.
     ListsRead { text: str, problem: Option<str> }
     Pasted { text: str }
     /// Something beside the run went wrong.
     Trouble { problem: str }
-    ThumbReady { file: u64, image: ui.ImageId }
-    ThumbUnreadable { file: u64 }
     Ticked { now: i64 }
     Resized { window: ui.Size, scale: f32 }
-    /// Where drawing placed the open tab's list.
-    ListPlaced { w: f32, h: f32 }
 }
-
-/// Blood's `ui` package gives 24 points for a notch of the wheel, and a row of tiles is eight times that.
-priv const WHEEL_GAIN: f32 = 3.0
-/// Pictures that background tasks load at the same time.
-priv const MAX_LOADING: u64 = 4
-/// How long the grid stays as it is after the pointer moved over it.
-pub const HOLD_S: u64 = 3
-/// Saved files on a page.
-pub const PAGE_FILES: u64 = 100
 
 /// The state of a new window, which reads the settings file first.
 ///
-/// Images go to the folder `downloads`, and pages to `pages`.
-pub fn State.new(downloads: str, pages: str) -> State {
-    let s = State { downloads: downloads.clone(), scraper: Scraper { pages: pages.clone() } }
+/// Images go to the folder `downloads`, pages to `pages`, and what a person liked on X to `likes`.
+pub fn State.new(downloads: str, pages: str, likes: str) -> State {
+    let s = State { downloads: downloads.clone(), scraper: Scraper { pages: pages.clone() }, likes: Likes { usual_folder: likes.clone() } }
     s.asks.push(.ReadSettings)
     s
 }
@@ -324,63 +240,18 @@ pub fn State.series(s: State) -> Series fails { NoSeries } {
     Series.new(s.example.lines[0], a.at, b.at, s.first, s.last, s.digits)?
 }
 
-pub fn State.saved_file(s: State, file: u64) -> Option<view SavedFile> {
-    if file < s.first_file { .None } else { s.saved.get_view(file - s.first_file) }
-}
-
-/// Images that this run is done with, one way or the other.
-pub fn State.done(s: State) -> u64 { s.saved.len() + s.failed.len() }
-
-pub fn State.pages(s: State) -> u64 { std.num.max((s.listed + PAGE_FILES - 1) / PAGE_FILES, 1) }
-
-/// New files that wait outside the pages.
-pub fn State.unseen(s: State) -> u64 { s.saved.len() - s.listed }
-
 /// Whether something on the screen depends on the time.
-pub fn State.needs_time(s: State) -> bool { s.hold_s > 0 }
-
-/// The numbers of the files on the open page. The last one is the newest, and the grid starts with it.
-pub fn State.page_files(s: State) -> Rows {
-    let end = s.listed - s.page * PAGE_FILES
-    Rows { first: s.first_file + end.saturating_sub(PAGE_FILES), end: s.first_file + end }
-}
-
-/// The file at a place of the grid, which counts from the top left.
-pub fn State.file_at(s: State, place: u64) -> Option<u64> {
-    let files = s.page_files()
-    if place < files.end - files.first { .Some(files.end - 1 - place) } else { .None }
-}
-
-/// The place of a file that is on the open page.
-pub fn State.place_of_file(s: State, file: u64) -> u64 { s.page_files().end - 1 - file }
-
-/// The numbers of the files in `rows` of the grid.
-pub fn State.files_in(s: State, rows: Rows) -> Rows {
-    let files = s.page_files()
-    let n = files.end - files.first
-    Rows { first: files.end - std.num.min(rows.end * COLUMNS, n), end: files.end - std.num.min(rows.first * COLUMNS, n) }
-}
-
-/// Whether the grid shows each new file at once. It does at the top of the newest page, unless the person uses
-/// the pointer or the keyboard there.
-priv fn State.follows_newest(s: State) -> bool {
-    s.page == 0 && s.grid.offset == 0.0 && s.hold_s == 0 && s.focused_file.is_none()
-}
-
-/// Opens a page at its top.
-priv fn State.open_page(mut s: State, page: u64) {
-    s.page = page
-    // The tiles go, and one that is not on the screen cannot tell that it lost the focus.
-    s.focused_file = .None
-    let files = s.page_files()
-    s.grid.set_rows(rows_for(files.end - files.first))
-    s.grid.scroll_to(0.0)
-}
+pub fn State.needs_time(s: State) -> bool { s.files.hold_s > 0 || s.likes.files.hold_s > 0 || s.likes.waiting_until.is_some() }
 
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
-        .ToolChosen { tool } => s.tool = tool
+        .ToolChosen { tool } => {
+            s.tool = tool
+            s.files.set_open(tool is .Images, mut s.asks)
+            s.likes.files.set_open(tool is .Likes, mut s.asks)
+        }
         .Scraper { msg: inner } => s.update_scraper(move inner, mut cmds)
+        .Likes { msg: inner } => s.update_likes(move inner, mut cmds)
         .Edited { edit } => s.edit(edit)
         .SheetPressed { edit } => {
             let is_whole = edit is .SelectRun { .. }
@@ -420,7 +291,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .SettingsAsked => {
             s.dialog = .Settings
-            cmds.focus(if s.tool is .Pages { pages_at_once_id(s.choices().pages.at_once) } else { at_once_id(s.choices().at_once) })
+            cmds.focus(match s.tool {
+                .Images => at_once_id(s.choices().at_once)
+                .Pages => pages_at_once_id(s.choices().pages.at_once)
+                .Likes => likes_at_once_id(s.likes.choices.at_once)
+            })
         }
         .GeneratorAsked => {
             s.dialog = .Generator
@@ -444,7 +319,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             cmds.focus(if s.dialog is .Generator { generator_button_id() } else { settings_button_id() })
             s.dialog = .None
         }
-        .SettingsRead { choices } => { if s.chosen.is_none() { s.chosen = .Some(choices) } }
+        .SettingsRead { choices, likes } => {
+            if s.chosen.is_none() { s.chosen = .Some(choices) }
+            s.likes.take_choices(likes)
+        }
         .StartAsked => s.start(mut cmds)
         .StopAsked => s.stop()
         .RetryAsked => s.retry()
@@ -452,45 +330,15 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.is_closing = true
             s.stop()
             s.stop_scrape()
+            s.stop_likes()
             s.quit_when_over(mut cmds)
         }
         .NoticeRead => { s.notice = .None }
-        .TabChosen { tab } => { s.tab = tab }
-        .NewestAsked => {
-            s.listed = s.saved.len()
-            s.open_page(0)
-        }
-        .NewerAsked => { if s.page > 0 { s.open_page(s.page - 1) } }
-        .OlderAsked => { if s.page + 1 < s.pages() { s.open_page(s.page + 1) } }
-        .OpenAsked { file } => {
-            // The arrow keys go on from the file that was clicked.
-            if s.page_files().contains(file) { cmds.focus(tile_id(s, file)) }
-            if s.saved_file(file) is .Some(f) && f.image is .Some(image) {
-                s.asks.push(if image.is_plain() { .Open(image.clone()) } else { .ShowInFolder(image.clone()) })
-            }
-        }
-        .ShowAsked { file } => s.show_in_folder(file)
-        .FolderAsked => { if !s.saved.is_empty() { s.show_in_folder(s.first_file + s.saved.len() - 1) } }
-        .Scrolled { dy } => { if s.tab is .Saved { s.grid.scroll_by(dy * WHEEL_GAIN) } else { s.failures.scroll_by(dy * WHEEL_GAIN) } }
-        .Dragged { to } => {
-            s.drag = .ListBar
-            if s.tab is .Saved { s.grid.scroll_to(to) } else { s.failures.scroll_to(to) }
-        }
+        .Files { tool, msg: inner } => if tool is .Likes { s.likes.files.update(move inner, mut s.asks, mut cmds) } else { s.files.update(move inner, mut s.asks, mut cmds) }
         .DragEnded => {
             if s.drag is .Selection { s.read_number() }
             s.drag = .None
         }
-        .Paged { step } => { if s.tab is .Saved { s.grid.scroll_step(step) } else { s.failures.scroll_step(step) } }
-        .Moved { file, step } => s.move_focus(file, step, mut cmds)
-        .Focused { file } => {
-            // The tile may belong to the last run.
-            if !s.page_files().contains(file) { return }
-            s.focused_file = .Some(file)
-            let row = s.place_of_file(file) / COLUMNS
-            if !s.grid.visible().contains(row) { s.grid.reveal(row) }
-        }
-        .Blurred { file } => { if s.focused_file == .Some(file) { s.focused_file = .None } }
-        .PointerMoved => { s.hold_s = HOLD_S }
         .Run { event } => {
             // A run that makes room for the next one has nothing more to say.
             if s.next_job.is_none() { s.hear(event, mut cmds) }
@@ -500,22 +348,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.is_closing { s.quit_when_over(mut cmds) } else if std.mem.take(mut s.next_job) is .Some(job) { s.begin(job) }
         }
         .Trouble { problem } => { s.notice = .Some(problem) }
-        .ThumbReady { file, image } => {
-            s.loading_thumbs -= 1
-            if s.saved_file(file).is_some() {
-                s.saved[file - s.first_file].thumb = .Shown { image }
-                s.shown_thumbs.push(file)
-            } else {
-                s.asks.push(.Release { image })
-            }
-        }
-        .ThumbUnreadable { file } => {
-            s.loading_thumbs -= 1
-            if s.saved_file(file).is_some() { s.saved[file - s.first_file].thumb = .Unreadable }
-        }
         .Ticked { now } => {
             s.now = now
-            s.hold_s = s.hold_s.saturating_sub(1)
+            s.files.hold_s = s.files.hold_s.saturating_sub(1)
+            s.likes.files.hold_s = s.likes.files.hold_s.saturating_sub(1)
+            if s.likes.waiting_until is .Some(until) && until <= now { s.likes.waiting_until = .None }
         }
         .Resized { window, scale } => {
             s.window = window
@@ -524,13 +361,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.sheet.resize(size.w, size.h)
             s.fit_example()
         }
-        .ListPlaced { w, h } => s.fit_lists(w, h)
     }
-    if s.unseen() > 0 && s.follows_newest() {
-        s.listed = s.saved.len()
-        s.open_page(0)
-    }
-    s.load_thumbs()
+    s.files.settle(s.scale, mut s.asks)
+    s.likes.files.settle(s.scale, mut s.asks)
 }
 
 /// Changes the text that the person can reach: the example, or the box for links behind it.
@@ -565,10 +398,6 @@ priv fn State.read_links(mut s: State) {
     s.link_problem = .None
 }
 
-priv fn State.show_in_folder(mut s: State, file: u64) {
-    if s.saved_file(file) is .Some(f) && f.image is .Some(image) { s.asks.push(.ShowInFolder(image.clone())) }
-}
-
 priv fn State.start(mut s: State, mut cmds: ui.Cmds<Msg>) {
     if s.phase.is_active() || s.is_closing { return }
     s.notice = .None
@@ -593,23 +422,12 @@ priv fn State.start(mut s: State, mut cmds: ui.Cmds<Msg>) {
 }
 
 priv fn State.begin(mut s: State, move job: Job) {
-    for file in s.shown_thumbs {
-        if s.saved[file - s.first_file].thumb is .Shown { image } { s.asks.push(.Release { image }) }
-    }
-    s.shown_thumbs.clear()
-    s.first_file += s.saved.len()
-    s.saved.clear()
-    s.failed.clear()
-    s.transfers.clear()
+    s.files.begin(mut s.asks)
     s.total = job.links.len()
     s.skipped = s.links.bad + s.links.repeated
     s.not_converted = 0
     s.outcome = .None
     s.folder = ""
-    s.listed = 0
-    s.open_page(0)
-    s.failures.set_rows(0)
-    s.tab = .Saved
     s.sheet.has_focus = false
     s.phase = .Running
     s.asks.push(.Start { job })
@@ -623,7 +441,7 @@ priv fn State.choose(mut s: State, choice: Choice) {
 
 /// Closes the window when the person asked for it and no run can change files any more.
 pub fn State.quit_when_over(s: State, mut cmds: ui.Cmds<Msg>) {
-    if s.is_closing && !s.phase.is_active() && !s.scraper.phase.is_active() { cmds.quit() }
+    if s.is_closing && !s.phase.is_active() && !s.scraper.phase.is_active() && !s.likes.phase.is_active() { cmds.quit() }
 }
 
 priv fn State.stop(mut s: State) {
@@ -634,12 +452,10 @@ priv fn State.stop(mut s: State) {
 }
 
 priv fn State.retry(mut s: State) {
-    if !(s.phase is .Ended) || s.failed.is_empty() { return }
-    s.failed.clear()
-    s.failures.set_rows(0)
+    if !(s.phase is .Ended) || s.files.failed.is_empty() { return }
+    s.files.begin_retry()
     s.outcome = .None
     s.phase = .Running
-    s.tab = .Saved
     s.asks.push(.Tell(.RetryFailed))
 }
 
@@ -647,30 +463,17 @@ priv fn State.retry(mut s: State) {
 priv fn State.hear(mut s: State, event: Event, mut cmds: ui.Cmds<Msg>) {
     match event {
         .FolderMade { folder } => { s.folder = folder.clone() }
-        .FileStarted { item, total } => {
-            s.put(Transfer { item: item.clone(), received: 0, total })
-        }
-        .FileWaits { item, retry } => {
-            s.put(Transfer { item: item.clone(), received: 0, total: .None, retry: .Some(retry) })
-        }
-        .BytesReceived { number, received, total } => {
-            if s.place_of(number) is .Some(place) && s.transfers[place] is .Some(t) {
-                s.transfers[place] = .Some(Transfer { item: t.item.clone(), received, total })
-            }
-        }
+        .FileStarted { item, total } => s.files.put(Transfer { key: "${item.number}", name: item.title.clone(), total })
+        .FileWaits { item, retry } => s.files.put(Transfer { key: "${item.number}", name: item.title.clone(), retry: .Some(retry) })
+        .BytesReceived { number, received, total } => s.files.progress("$number", received, total)
         .FileFinished { item, path, bytes, not_converted } => {
-            s.clear_place(item.number)
             if not_converted { s.not_converted += 1 }
-            s.saved.push(SavedFile { name: name_in(path), image: SavedImage.check(path), bytes })
+            s.files.add("${item.number}", SavedFile { name: name_in(path), media: SavedMedia.check(path), note: size_words(bytes) })
         }
-        .FileFailed { failed } => {
-            s.clear_place(failed.item.number)
-            s.failed.push(failed.clone())
-            s.failures.set_rows(s.failed.len())
-        }
+        .FileFailed { failed } => s.files.add_failed("${failed.item.number}", FailedLine { name: failed.item.link.clone(), reason: failed.reason.clone() })
         .RunEnded { outcome } => {
             s.outcome = .Some(outcome.clone())
-            s.transfers.clear()
+            s.files.transfers.clear()
             s.phase = .Ended
             s.quit_when_over(mut cmds)
         }
@@ -683,100 +486,4 @@ priv fn name_in(path: str) -> str {
     let other = path.rfind("/") ?? 0
     let at = std.num.max(slash, other)
     if at == 0 { path.clone() } else { path[at + 1..].clone() }
-}
-
-priv fn State.place_of(s: State, number: u64) -> Option<u64> {
-    for i in 0..s.transfers.len() {
-        if s.transfers[i] is .Some(t) && t.item.number == number { return .Some(i) }
-    }
-    .None
-}
-
-priv fn State.free_place(s: State) -> Option<u64> {
-    for i in 0..s.transfers.len() { if s.transfers[i].is_none() { return .Some(i) } }
-    .None
-}
-
-/// Shows a transfer where its image was before, or in a free place.
-priv fn State.put(mut s: State, move t: Transfer) {
-    let place = s.place_of(t.item.number) ?? (s.free_place() ?? s.transfers.len())
-    if place < s.transfers.len() { s.transfers[place] = .Some(t) } else { s.transfers.push(.Some(t)) }
-}
-
-priv fn State.clear_place(mut s: State, number: u64) {
-    if s.place_of(number) is .Some(place) { s.transfers[place] = .None }
-}
-
-priv fn rows_for(files: u64) -> u64 { (files + COLUMNS - 1) / COLUMNS }
-
-/// Fits both lists to the place that drawing gave them, and keeps the first visible row.
-priv fn State.fit_lists(mut s: State, w: f32, h: f32) {
-    s.failures.resize(w, h, FAILURE_ROW_H)
-    s.grid.resize(w, h, picture_h(tile_w(w)) + CAPTION_H + TILE_GAP)
-}
-
-priv fn State.move_focus(mut s: State, file: u64, step: Step, mut cmds: ui.Cmds<Msg>) {
-    let files = s.page_files()
-    if !files.contains(file) { return }
-    let last = files.end - files.first - 1
-    let at = s.place_of_file(file)
-    let page = std.num.max((s.grid.h / s.grid.row_h).to_u64(), 1) * COLUMNS
-    let to = match step {
-        .Left => at.saturating_sub(1)
-        .Right => at + 1
-        .Up => if at >= COLUMNS { at - COLUMNS } else { at }
-        .Down => at + COLUMNS
-        .PageUp => if at >= page { at - page } else { at % COLUMNS }
-        .PageDown => at + page
-        .First => 0
-        .Last => last
-    }
-    let to = std.num.min(to, last)
-    s.grid.reveal(to / COLUMNS)
-    if s.file_at(to) is .Some(next) { cmds.focus(tile_id(s, next)) }
-}
-
-/// Asks for the pictures that the grid needs now, those in view first, and frees others for them.
-priv fn State.load_thumbs(mut s: State) {
-    if !(s.tab is .Saved) { return }
-    let near = s.files_in(s.grid.built())
-    for files in [s.files_in(s.grid.visible()), near] {
-        for i in 0..files.end - files.first {
-            if s.loading_thumbs >= MAX_LOADING { return }
-            let file = files.end - 1 - i
-            let f: view SavedFile = s.saved[file - s.first_file]
-            if f.thumb is .Unloaded && f.image is .Some(image) {
-                let image = image.clone()
-                if !s.make_room(near) { return }
-                s.saved[file - s.first_file].thumb = .Loading
-                s.loading_thumbs += 1
-                s.asks.push(.LoadThumb { file, image, size: s.thumb_size() })
-            }
-        }
-    }
-}
-
-/// Pixels for each picture of the grid.
-pub fn State.thumb_size(s: State) -> PixelSize { PixelSize.of_tile(tile_w(s.grid.w), s.scale) }
-
-/// Makes room in memory for one more picture. Frees the picture that is farthest from `near`, and answers false
-/// when only near ones are left.
-priv fn State.make_room(mut s: State, near: Rows) -> bool {
-    if s.shown_thumbs.len() + s.loading_thumbs < s.thumb_size().most_in_memory() { return true }
-    let far: Option<u64> = .None
-    let distance: u64 = 0
-    for i in 0..s.shown_thumbs.len() {
-        let file = s.shown_thumbs[i]
-        let d = if file < near.first { near.first - file } else if file >= near.end { file - near.end + 1 } else { 0 }
-        if d > distance {
-            distance = d
-            far = .Some(i)
-        }
-    }
-    let .Some(i) = far else { return false }
-    let file = s.shown_thumbs[i]
-    s.shown_thumbs.retain { f => f != file }
-    if s.saved[file - s.first_file].thumb is .Shown { image } { s.asks.push(.Release { image }) }
-    s.saved[file - s.first_file].thumb = .Unloaded
-    true
 }

@@ -1,21 +1,23 @@
 # Architecture
 
-How the app fits together, and why. It is one window with two tools: Images, and Firecrawl, which has
-[a note of its own](firecrawl.md). The look and the window code come from the sibling project, the X likes downloader.
+How the app fits together, and why. It is one window with three tools: Images, [Firecrawl](firecrawl.md) and
+[X likes](x-likes.md). The last two have notes of their own.
 
 ## Parts
 
 One Blood package, `utils`, with one namespace. The folders only sort the files, so a move between them needs no
-change in the code. Firecrawl is a second package, in `vendor/`.
+change in the code. Firecrawl is a package in `vendor/`, and the engine of the X tool is one in `src/x/`.
 
 - `core/run.blood` does a whole run of the image tool. Commands come in on one channel and events go out on another, so it knows
   nothing about the window.
 - `core/pictures.blood` makes thumbnails and converts. `avif.blood` and `profile.blood` read the few parts of image
   files that no package reads, and `windows.blood` names the functions of Windows.
 - `app/state.blood` holds all that is on screen. `update` changes it, `ui/view.blood` only reads it. Work for other
-  threads leaves the state as an `Ask`. `State.tool` says which tool is on the screen. The other one goes on working.
-- `app/window.blood` owns the loop. One task runs downloads, one runs Firecrawl, one does chores
-  (dialogs, disk), two make thumbnails.
+  threads leaves the state as an `Ask`. `State.tool` says which tool is on the screen. The others go on working.
+- `app/gallery.blood` holds the files of a run: those that arrive, the saved and the failed ones. Images and X likes each
+  have one, and `ui/gallery_view.blood` draws both.
+- `app/window.blood` owns the loop. Each tool has a task for its runs, one task does chores (dialogs, disk), and two make
+  thumbnails.
 
 ## Decisions
 
@@ -44,6 +46,8 @@ change in the code. Firecrawl is a second package, in `vendor/`.
 - **The link generator uses the same editor for its example** (`draw_editor`), because `v.field` neither tells the
   program what is selected nor shows it without the focus. The messages of the editor go to the example while the
   generator is open. `core/series.blood` makes the links and knows nothing about the window.
+- **A tool that is not on the screen gives its pictures back.** Windows takes at most 256 pictures for the whole window, and
+  two galleries together can need more. `Gallery.set_open` frees them and asks for them again later.
 - **`ui.desktop` is not used.** Its functions belong to the window's thread, and a dialog there stops the drawing.
 
 ## AVIF and Windows
@@ -68,9 +72,16 @@ place belongs to the settings button, again after each change of the width.
 
 ## The list of the tools
 
-The person chooses a tool in a list at the left (`draw_nav` in `ui/view.blood`), as they asked on 2026-12-31. A new tool
-is one more line in `TOOLS`. The list is `NAV_W` wide, and the rest of the window belongs to the open tool, so its widths
+The person chooses a tool in a list at the left (`draw_nav` in `ui/view.blood`), as they asked on 2026-12-31. Each tool
+has its icon over its name. A new tool is one more line in `TOOLS` and one more drawing in `ui/tool_icons.blood`. The list is `NAV_W` wide, and the rest of the window belongs to the open tool, so its widths
 come from `State.tool_w` and not from the width of the window. A dialog lies over both.
+
+## Icons
+
+All icons are 16 rows of 16 square pixels, written as text. `ui/icon.blood` has the one of the program, Tiles, and
+`tools/icon.py` makes the file for Windows from it. Run that tool again after a change of the drawing. The icons of the
+tools are in a file of their own, because `icon.py` takes every row that it finds in `icon.blood`. The other proposals
+are in [the record of the icons](../../records/icons.html).
 
 ## Dithered bars
 

@@ -1,0 +1,253 @@
+/// Tests of the X tool as a person meets it. No login and no network: the tests play the run's part.
+namespace utils
+
+priv const LIKED: str = "D:\\liked"
+priv const LOGIN: str = "D:\\keys\\cookies.txt"
+
+/// The X tool in a new window, with what the settings file holds for it.
+priv fn likes_opened(move choices: LikesChoices, w: f32 = NEW_W, h: f32 = 760.0) -> Play {
+    let p = opened(w, h)
+    p.tell(.SettingsRead { choices: Choices {}, likes: choices })
+    p.click("X likes")
+    p.asked.clear()
+    p
+}
+
+priv fn with_login() -> LikesChoices { LikesChoices { link: "ada_l", cookie_file: LOGIN, folder: LIKED } }
+
+/// A window in which a run has just begun and its login was accepted.
+priv fn liking(w: f32 = NEW_W, h: f32 = 760.0) -> Play {
+    let p = likes_opened(with_login(), w, h)
+    p.click("Start")
+    p.liked(.LoginChecked)
+    p.asked.clear()
+    p
+}
+
+priv fn Play.liked(mut p: Play, move event: utils.x.Event) { p.tell(.Likes(.Run { event, utc_offset: 0 })) }
+
+priv fn Play.likes_jobs(p: Play) -> Vec<LikesJob> {
+    let out: Vec<LikesJob> = []
+    for a in p.asked { if a is .StartLikes { job } { out.push(job.clone()) } }
+    out
+}
+
+/// What the run was told.
+priv fn Play.told(p: Play) -> Vec<utils.x.Command> {
+    let out: Vec<utils.x.Command> = []
+    for a in p.asked { if a is .TellLikes { command } { out.push(command) } }
+    out
+}
+
+priv fn tweet_item(n: u64, kind: utils.x.MediaKind = .Photo) -> utils.x.Item {
+    utils.x.Item { media_id: "m$n", tweet_id: "t$n", number: 1, author: "bob_k", tweet_date: 1_700_000_000, kind, file_name: if kind is .Photo { "m$n.jpg" } else { "m$n.mp4" } }
+}
+
+priv fn like_saved(n: u64, kind: utils.x.MediaKind = .Photo) -> utils.x.Event {
+    let i = tweet_item(n, kind)
+    .FileFinished { path: "$LIKED\\${i.file_name}", item: i, bytes: 10 }
+}
+
+priv fn like_failed(n: u64) -> utils.x.Event { .FileFailed { failed: utils.x.FailedFile { item: tweet_item(n), reason: "The connection was lost." } } }
+
+priv fn likes_ended(move outcome: utils.x.Outcome) -> utils.x.Event { .RunEnded { summary: utils.x.RunSummary { outcome } } }
+
+test "Start begins a run with the id and the choices, and remembers a new id" {
+    let p = likes_opened(LikesChoices { cookie_file: LOGIN, include: utils.x.Include { quotes: true }, most: .Some(100) })
+    p.click("ONLY NEW")
+    p.input(.Focus { id: likes_link_id() })
+    p.input(.Commit { text: "https://x.com/ada_l/likes" })
+    p.key(.Enter)
+    assert p.asked[0] == Ask.RememberLikes { choice: .OnlyNew { is_on: true } }
+    assert p.asked[1] == Ask.RememberLikes { choice: .Link { link: "https://x.com/ada_l/likes" } }
+    let jobs = p.likes_jobs()
+    assert jobs.len() == 1 && jobs[0].link.user() == "ada_l"
+    assert jobs[0].settings == utils.x.Settings { output_dir: "D:\\app\\likes", cookie_file: LOGIN, include: utils.x.Include { quotes: true }, only_new: true, item_limit: .Some(100) }
+    assert p.shows("Checking your login") && p.shows("Saving to D:\\app\\likes")
+    p.liked(.LoginChecked)
+    assert p.shows("Downloading the likes of @ada_l")
+}
+
+test "Start explains what is missing" {
+    let p = likes_opened(LikesChoices {})
+    p.click("Start")
+    assert p.shows("Type your X id, such as ada_l") && p.shows("Choose the file first.") && p.ses.scene.focused() == likes_link_id()
+    p.input(.Commit { text: "https://x.com/ada_l" })
+    p.click("Start")
+    assert p.shows("is not an X id or a likes link")
+    p.tell(.Likes(.LinkEdited { text: "@ada_l" }))
+    p.click("Start")
+    assert !p.shows("is not an X id") && p.shows("Choose the file first.") && p.ses.scene.focused() == cookie_button_id()
+    assert p.likes_jobs().is_empty()
+    p.asked.clear()
+    p.click("Choose cookie file")
+    p.click("Choose folder")
+    assert p.asked == [Ask.PickPath { what: .CookieFile }, Ask.PickPath { what: .Folder }]
+    p.tell(.Likes(.Chosen(.CookieFile { path: LOGIN })))
+    assert p.asked[2] == Ask.RememberLikes { choice: .CookieFile { path: LOGIN } } && p.shows(LOGIN) && !p.shows("Choose the file first.")
+}
+
+test "progress shows every current file, the whole run and the totals" {
+    let p = liking()
+    for n in 0..4 { p.liked(.ItemFound { item: tweet_item(n) }) }
+    for reason in [utils.x.SkipReason.AlreadySaved, .AlreadySaved, .Reply] { p.liked(.ItemSkipped { reason, tweet_id: "t", item: .None }) }
+    p.liked(.FileStarted { item: tweet_item(1), received: 0, total: .Some(4_000_000) })
+    p.liked(.FileStarted { item: tweet_item(2), received: 0, total: .None })
+    p.liked(.BytesReceived { media_id: "m1", received: 1_500_000, total: .Some(4_000_000) })
+    assert p.shows("m1.jpg") && p.shows("1.5 of 4.0 MB")
+    // After a lost connection a file starts again in its place.
+    p.liked(.FileStarted { item: tweet_item(1), received: 1_500_000, total: .Some(4_000_000) })
+    assert p.s.likes.files.transfers.len() == 2
+    p.liked(like_saved(1))
+    p.liked(like_failed(2))
+    assert p.shows("2 of 4 files done.") && p.shows("Skipped: 2 already saved, 1 reply") && !p.shows("of 4.0 MB")
+    assert p.s.likes.files.saved.len() == 1 && p.s.likes.skipped_total() == 3 && p.s.likes.files.failed.len() == 1
+}
+
+test "Pause, Continue and Stop reach the run, and the screen waits for its answer" {
+    let p = liking()
+    p.click("Pause")
+    assert p.shows("Pausing") && !p.shows("Paused")
+    p.liked(.Paused)
+    assert p.shows("Paused")
+    p.click("Continue")
+    assert p.shows("Downloading the likes of @ada_l")
+    // A pause that was taken back does not stick.
+    p.click("Pause")
+    p.click("Continue")
+    p.liked(.Paused)
+    assert button_in(p.ses.scene, "Pause").is_some()
+    p.click("Stop")
+    assert p.told() == [utils.x.Command.Pause, .Continue, .Pause, .Continue, .Stop]
+    assert p.shows("Stopping") && button_in(p.ses.scene, "Stop").is_none()
+    p.liked(likes_ended(.Stopped))
+    p.tell(.Likes(.RunReturned))
+    assert p.shows("The next run continues where this one stopped.") && button_in(p.ses.scene, "Start").is_some()
+}
+
+test "a wait for X counts down and ends by itself" {
+    let p = liking()
+    p.liked(.Waiting { until: 1_000_245 })
+    assert p.s.needs_time()
+    p.tell(.Ticked { now: 1_000_000 })
+    assert p.shows("Waiting for X") && p.shows("The run goes on in 4:05.")
+    p.tell(.Ticked { now: 1_000_245 })
+    assert !p.shows("Waiting for X") && !p.s.needs_time()
+    assert clock(3_845) == "1:04:05"
+}
+
+test "a login problem explains how to export new cookies" {
+    for (problem, words) in [(utils.x.LoginProblem.Missing, "holds no X login"), (.Expired, "has expired"), (.Rejected, "did not accept"), (.AccountLocked, "has locked this account")] {
+        let p = liking()
+        p.liked(likes_ended(.Login { problem }))
+        p.tell(.Likes(.RunReturned))
+        assert p.shows("Not logged in to X") && p.shows(words) && p.shows("Export the cookies of x.com to a cookies.txt file")
+        assert button_in(p.ses.scene, "Choose cookie file").is_some()
+    }
+    let p = liking()
+    p.liked(likes_ended(.Broken { step: "reading the likes timeline", detail: "X answered in an unknown form." }))
+    assert p.shows("It stopped while reading the likes timeline. X answered in an unknown form.")
+}
+
+test "failed files say why, and Retry tries them again" {
+    let p = liking()
+    p.liked(like_saved(1))
+    p.liked(like_failed(2))
+    p.liked(likes_ended(.Finished))
+    assert p.shows("Finished, but not every file was saved")
+    p.click("FAILED (1)")
+    assert p.shows("m2.jpg") && p.shows("Photo by @bob_k") && p.shows("The connection was lost.")
+    p.click("Retry failed files")
+    assert p.told() == [utils.x.Command.RetryFailed] && p.s.likes.files.failed.is_empty()
+    p.liked(like_saved(2))
+    p.liked(likes_ended(.Finished))
+    assert p.shows("Every new file is saved.") && p.s.likes.files.saved.len() == 2
+}
+
+test "a new run after failed files waits until the last one has let go" {
+    let p = liking()
+    p.liked(like_failed(1))
+    p.liked(likes_ended(.Finished))
+    p.click("Start")
+    assert p.told() == [utils.x.Command.Stop] && p.likes_jobs().is_empty()
+    p.liked(likes_ended(.Stopped))
+    assert p.shows("Checking your login")
+    p.tell(.Likes(.RunReturned))
+    assert p.likes_jobs().len() == 1 && p.s.likes.files.failed.is_empty()
+}
+
+test "the window closes after both runs have ended" {
+    let p = liking()
+    p.click("Images")
+    p.type_in("https://a.com/1.jpg")
+    p.click("Start")
+    p.tell(.CloseAsked)
+    assert p.told() == [utils.x.Command.Stop] && !p.ses.quit()
+    p.run(.RunEnded(.Stopped))
+    assert !p.ses.quit()
+    p.liked(likes_ended(.Stopped))
+    assert p.ses.quit()
+}
+
+test "a click opens a photo or a video, and a video has a sign instead of a picture" {
+    let p = liking()
+    p.liked(like_saved(1))
+    p.liked(like_saved(2, .Video))
+    let loads: u64 = 0
+    for a in p.asked { if a is .LoadThumb { .. } { loads += 1 } }
+    assert loads == 1 && p.shows("Video") && p.shows("2023-11-14")
+    p.asked.clear()
+    p.click("Open m2.mp4, Video by @bob_k")
+    p.click("Show m1.jpg in its folder")
+    let paths = [if a is .Open { media } { "open ${media.path()}" } else if a is .ShowInFolder { media } { "show ${media.path()}" } else { "" } for a in p.asked]
+    assert paths == ["open D:\\liked\\m2.mp4", "show D:\\liked\\m1.jpg"]
+}
+
+/// Windows takes only so many pictures for the whole window, so the tools must not keep them at the same time.
+test "a tool that is not on the screen gives its pictures back, and loads them again later" {
+    let p = liking()
+    p.liked(like_saved(1))
+    p.liked(like_saved(2))
+    p.tell(.Files { tool: .Likes, msg: .ThumbReady { file: 0, image: ui.ImageId { raw: 7 } } })
+    p.asked.clear()
+    p.click("Images")
+    assert p.asked == [Ask.Release { image: ui.ImageId { raw: 7 } }]
+    // This one was still on its way.
+    p.tell(.Files { tool: .Likes, msg: .ThumbReady { file: 1, image: ui.ImageId { raw: 8 } } })
+    assert p.asked[1] == Ask.Release { image: ui.ImageId { raw: 8 } } && p.asked.len() == 2
+    p.asked.clear()
+    p.click("X likes")
+    assert p.asked.len() == 2 && p.asked[0] is .LoadThumb { tool: .Likes, .. }
+}
+
+test "the settings of the X tool are remembered at once" {
+    let p = likes_opened(with_login())
+    p.click("Settings")
+    assert p.shows("X SETTINGS") && p.ses.scene.focused() == likes_at_once_id(5)
+    p.click("10")
+    p.click("500")
+    p.click("No limit")
+    p.click("Tweet id")
+    assert p.asked == [
+        Ask.RememberLikes { choice: .AtOnce { n: 10 } }, Ask.RememberLikes { choice: .Most { n: .Some(500) } },
+        Ask.RememberLikes { choice: .Most { n: .None } }, Ask.RememberLikes { choice: .Naming { naming: .TweetId } },
+    ]
+    p.key(.Escape)
+    p.click("Start")
+    let settings = p.likes_jobs()[0].settings
+    assert settings.max_downloads == 10 && settings.item_limit.is_none() && settings.naming is .TweetId
+}
+
+test "the smallest window keeps room for the files of a run" {
+    let p = liking(LEAST_W, 520.0)
+    p.liked(.Waiting { until: 1_000_245 })
+    p.liked(.ItemSkipped { reason: .AlreadySaved, tweet_id: "t", item: .None })
+    for n in 0..5 { p.liked(.FileStarted { item: tweet_item(n), received: 0, total: .None }) }
+    let .Some(list) = p.ses.scene.rect_of(list_id()) else { assert false; return }
+    assert list.h >= 100.0 && list.y + list.h <= 520.0
+    assert !ui.Scene.reads_viewport(p.ses.scene)
+    let p = likes_opened(with_login(), LEAST_W, 520.0)
+    p.click("Settings")
+    let .Some(panel) = p.ses.scene.rect_of(panel_id()) else { assert false; return }
+    assert panel.y >= 0.0 && panel.y + panel.h <= 520.0
+}

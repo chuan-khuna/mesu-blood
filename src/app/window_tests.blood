@@ -13,14 +13,14 @@ pub struct Play {
 priv const FOLDER: str = "D:\\app\\downloads\\2026-12-31-1619"
 
 /// The widths of a new window and of the smallest one. The list of the tools has `NAV_W` of them.
-priv const NEW_W: f32 = 1220.0
-priv const LEAST_W: f32 = 780.0
+priv const NEW_W: f32 = 1176.0
+priv const LEAST_W: f32 = 736.0
 
 /// A new window whose settings file was read.
 priv fn opened(w: f32 = NEW_W, h: f32 = 760.0) -> Play {
-    let p = Play { s: State.new("D:\\app\\downloads", "D:\\app\\pages"), ses: ui.Session.open<Msg>(256, w, h) }
+    let p = Play { s: State.new("D:\\app\\downloads", "D:\\app\\pages", "D:\\app\\likes"), ses: ui.Session.open<Msg>(256, w, h) }
     p.tell(.Resized { window: ui.Size { w, h }, scale: 1.0 })
-    p.tell(.SettingsRead(Choices {}))
+    p.tell(.SettingsRead { choices: Choices {}, likes: LikesChoices {} })
     p.asked.clear()
     p
 }
@@ -250,7 +250,7 @@ test "the run shows what downloads, what is saved and what failed" {
     assert p.asked[0] == Ask.Tell { command: .RetryFailed }
     p.run(file_saved(1))
     p.run(.RunEnded(.Finished))
-    assert p.shows("Every image is saved.") && p.s.saved.len() == 3
+    assert p.shows("Every image is saved.") && p.s.files.saved.len() == 3
 }
 
 test "an image that waits for a retry says so in its place" {
@@ -258,7 +258,7 @@ test "an image that waits for a retry says so in its place" {
     p.run(.FileWaits { item: item(0), retry: Retry { number: 1, most: 3, seconds: 4 } })
     assert p.shows("Retry 1 of 3 in 4 s")
     p.run(.FileWaits { item: item(0), retry: Retry { number: 1, most: 3, seconds: 0 } })
-    assert p.shows("Retry 1 of 3") && !p.shows(" in 4 s") && p.s.transfers.len() == 1
+    assert p.shows("Retry 1 of 3") && !p.shows(" in 4 s") && p.s.files.transfers.len() == 1
     p.run(.FileStarted { item: item(0), total: .Some(2_000_000) })
     assert p.shows("0.0 of 2.0 MB") && !p.shows("Retry 1 of 3")
 }
@@ -272,15 +272,15 @@ test "a click opens a picture, but shows a drawing in its folder" {
     p.click("Open d.svg")
     let opened: Vec<str> = []
     for a in p.asked {
-        if a is .Open { image } { opened.push("open ${image.path()}") }
-        if a is .ShowInFolder { image } { opened.push("show ${image.path()}") }
+        if a is .Open { media } { opened.push("open ${media.path()}") }
+        if a is .ShowInFolder { media } { opened.push("show ${media.path()}") }
     }
     assert opened == ["open $FOLDER\\0.jpg", "show $FOLDER\\d.svg"]
 }
 
 test "only images can be opened" {
-    for path in ["D:\\a.exe", "D:\\a", "D:\\a.jpg:b.jpg", "D:\\a.jpg.lnk", ""] { assert SavedImage.check(path).is_none() }
-    assert SavedImage.check("D:\\a.JPG").is_some()
+    for path in ["D:\\a.exe", "D:\\a", "D:\\a.jpg:b.jpg", "D:\\a.jpg.lnk", ""] { assert SavedMedia.check(path).is_none() }
+    assert SavedMedia.check("D:\\a.JPG").is_some()
 }
 
 test "Stop stops the run, and Start then begins a new one" {
@@ -302,7 +302,7 @@ test "Start after failed images ends the last run first" {
     p.click("Start")
     assert p.asked == [Ask.Tell { command: .Stop }]
     p.tell(.RunReturned)
-    assert p.jobs().len() == 1 && p.s.failed.is_empty()
+    assert p.jobs().len() == 1 && p.s.files.failed.is_empty()
 }
 
 /// While a person drags the edge of the window, `ui` redraws only a view that did not ask for the window's size. A view
@@ -314,17 +314,17 @@ test "the window can be redrawn while its edge is dragged" {
     let p = running(60)
     p.run(.FileStarted { item: item(59), total: .None })
     for i in 0..59 { p.s.asks.clear(); p.tell(.Run(file_saved(i))) }
-    p.tell(.Paged { step: .PageDown })
-    assert p.s.grid.offset > 0.0 && !ui.Scene.reads_viewport(p.ses.scene)
+    p.tell(.Files { tool: .Images, msg: .Scrolled { by: .Step { step: .PageDown } } })
+    assert p.s.files.grid.offset > 0.0 && !ui.Scene.reads_viewport(p.ses.scene)
 }
 
 test "a scrolled list begins above its place and shows whole rows at its end" {
     let p = running(60)
     for i in 0..60 { p.s.asks.clear(); p.tell(.Run(file_saved(i))) }
-    p.tell(.Paged { step: .Last })
+    p.tell(.Files { tool: .Images, msg: .Scrolled { by: .Step { step: .Last } } })
     let .Some(list) = p.ses.scene.rect_of(list_id()) else { assert false; return }
-    let .Some(tile) = p.ses.scene.rect_of(tile_id(p.s, p.s.file_at(p.s.grid.rows * COLUMNS - COLUMNS) ?? 0)) else { assert false; return }
-    let row_end = tile.y - TILE_GAP + p.s.grid.row_h
+    let .Some(tile) = p.ses.scene.rect_of(tile_id(p.s.files, p.s.files.file_at(p.s.files.grid.rows * COLUMNS - COLUMNS) ?? 0)) else { assert false; return }
+    let row_end = tile.y - TILE_GAP + p.s.files.grid.row_h
     assert std.f32.abs(row_end - (list.y + list.h)) < 1.0
 }
 
@@ -458,6 +458,18 @@ test "a slider follows the pointer and the keys, and is remembered when the poin
     assert p.s.choices().retry_ms == MOST_RETRY_MS
 }
 
+test "the list of the tools shows each icon over its name" {
+    let p = opened()
+    for (key, _, _) in TOOLS {
+        let item = window_id().child("body").child("nav").child(key)
+        let .Some(all) = p.ses.scene.rect_of(item) else { assert false; return }
+        let .Some(icon) = p.ses.scene.rect_of(item.child("face").child("icon")) else { assert false; return }
+        let .Some(name) = p.ses.scene.rect_of(item.child("face").child("name")) else { assert false; return }
+        assert icon.y >= all.y && icon.y + icon.h <= name.y && name.y + name.h <= all.y + all.h
+        assert std.f32.abs(icon.x + icon.w / 2.0 - all.x - all.w / 2.0) < 1.0 && all.x + all.w <= NAV_W
+    }
+}
+
 test "the settings button is where Windows leaves the pointer to it, and the list ends above the edge" {
     let p = opened()
     let at = settings_button_place(NEW_W)
@@ -470,12 +482,12 @@ test "the settings button is where Windows leaves the pointer to it, and the lis
 test "a large run keeps the page still while the pointer is on it, and frees old pictures" {
     let p = running(400)
     for i in 0..250 { p.s.asks.clear(); p.tell(.Run(file_saved(i))) }
-    assert p.s.pages() == 3 && p.shows("1-100 of 250")
-    p.tell(.PointerMoved)
+    assert p.s.files.pages() == 3 && p.shows("1-100 of 250")
+    p.tell(.Files { tool: .Images, msg: .PointerMoved })
     p.run(file_saved(250))
-    assert p.s.unseen() == 1
+    assert p.s.files.unseen() == 1
     p.click("1 new")
-    assert p.s.unseen() == 0
+    assert p.s.files.unseen() == 0
     p.click("Older")
     assert p.shows("101-200 of 251")
 }

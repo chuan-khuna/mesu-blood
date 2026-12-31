@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>New icons</title>
+<link rel="icon" href="assets/utils-tiles.svg">
+<link rel="stylesheet" href="../shared/globals.css">
+<script src="../shared/doc.js"></script>
+<style>
+/* The colours of the app itself (Palette.sea in src/ui/look.blood). They stay the same in every theme of this page. */
+:root {
+  --app-page: oklch(15.88% 0.0137 264.08);
+  --app-panel: oklch(21.66% 0.0218 260.51);
+  --app-line: oklch(34.64% 0.0350 260.14);
+  --app-text: oklch(94.12% 0.0138 258.35);
+  --app-muted: oklch(67.93% 0.0300 258.37);
+  --app-blue: oklch(72.87% 0.1398 258.07);
+  --app-cyan: oklch(80.97% 0.1076 208.95);
+  --ground-dark: oklch(23.93% 0.0142 266.97);
+  --ground-light: oklch(95.73% 0.0074 260.73);
+}
+img { display: block; flex: none; }
+
+.icon-cards { list-style: none; margin: 16px 0; padding: 0; display: grid; gap: 28px 20px; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+.icon-card { margin: 0; min-width: 0; }
+.icon-card .big { display: grid; place-items: center; padding: 20px; background: var(--app-page); border-radius: var(--radius) var(--radius) 0 0; }
+.sizes { display: flex; align-items: center; justify-content: center; gap: 14px; height: 60px; }
+.on-dark { background: var(--ground-dark); }
+.on-light { background: var(--ground-light); }
+.icon-card .sizes:last-of-type { border-radius: 0 0 var(--radius) var(--radius); }
+main.doc .icon-card h4 { margin: 12px 0 2px; }
+.icon-card p { margin: 0 0 6px; font-size: 14px; line-height: 1.6; }
+.icon-card a { font-size: 13px; }
+.best { margin-left: 6px; padding: 1px 7px; font-size: 12px; font-weight: 600; color: var(--text); background: var(--accent-soft); border-radius: var(--radius); }
+
+.try { display: grid; gap: 16px; margin: 16px 0; }
+.try fieldset { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.try legend { margin-bottom: 6px; padding: 0; font-size: 14px; font-weight: 600; color: var(--subtle); }
+.try label { position: relative; display: flex; align-items: center; gap: 10px; padding: 6px 12px 6px 6px; font-size: 14px; background: var(--surface); border: 1px solid var(--hl-med); border-radius: var(--radius); cursor: pointer; }
+.try label img { background: var(--app-page); outline: 4px solid var(--app-page); outline-offset: -1px; margin: 3px; }
+.try label:hover { border-color: var(--hl-high); }
+.try label:has(:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.try label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.try input { position: absolute; opacity: 0; pointer-events: none; }
+
+.app { overflow: hidden; color: var(--app-text); background: var(--app-page); border: 1px solid var(--app-line); border-radius: 8px; font: 13px/1.45 Consolas, var(--font-mono); }
+.app-title { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 20px; font-size: 12px; font-weight: 700; color: var(--app-blue); }
+.app-body { display: flex; height: 252px; }
+.app-nav { flex: none; width: 96px; padding-top: 10px; border-right: 1px solid var(--app-line); }
+.app-nav button { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; width: 100%; height: 74px; margin: 0 0 2px; padding: 0 3px 0 0; font: inherit; font-size: 12px; color: var(--app-muted); background: none; border: 0; border-left: 3px solid transparent; cursor: pointer; }
+.app-nav button img { filter: grayscale(1) opacity(0.7); }
+.app-nav button:hover { color: var(--app-text); }
+.app-nav button:focus-visible { outline: 2px solid var(--app-text); outline-offset: -2px; }
+.app-nav button[aria-pressed="true"] { font-weight: 700; color: var(--app-text); background: var(--app-panel); border-left-color: var(--app-blue); }
+.app-nav button[aria-pressed="true"] img { filter: none; }
+.app-tool { flex: 1; min-width: 0; padding: 16px 20px; color: var(--app-muted); }
+.app-tool div { height: 34px; padding: 7px 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; background: var(--app-panel); border: 1px solid var(--app-line); }
+.taskbars { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.taskbars .sizes { border-radius: var(--radius); }
+
+.chip { display: inline-block; width: 22px; height: 22px; vertical-align: middle; border: 1px solid var(--hl-high); border-radius: 3px; }
+</style>
+</head>
+<body data-doc-name="New icons">
+<main class="doc">
+<header class="doc-head">
+  <h1>New icons</h1>
+  <p class="byline">31 December 2026. Tiles, Picture, Flame and Heart are in the program.</p>
+</header>
+
+<p>The app has more than one tool now, but its icon showed a picture that falls apart. That stood for the image tool
+alone. Here are five drawings for the program, and three for each tool in the list at the left, which had no icons. The third tool,
+X likes, came later and has one drawing.</p>
+
+<h2>Try them together</h2>
+<p>Choose one of each. The window and the bars below show them at the size that they have in use.</p>
+<form class="try" id="try">
+<fieldset>
+<legend>Program</legend>
+<label><input type="radio" name="app" value="utils-toolbox"><img src="assets/utils-toolbox.svg" width="32" height="32" alt=""><span>Toolbox</span></label>
+<label><input type="radio" name="app" value="utils-letter"><img src="assets/utils-letter.svg" width="32" height="32" alt=""><span>Letter</span></label>
+<label><input type="radio" name="app" value="utils-tiles" checked><img src="assets/utils-tiles.svg" width="32" height="32" alt=""><span>Tiles</span></label>
+<label><input type="radio" name="app" value="utils-wrench"><img src="assets/utils-wrench.svg" width="32" height="32" alt=""><span>Wrench</span></label>
+<label><input type="radio" name="app" value="utils-window"><img src="assets/utils-window.svg" width="32" height="32" alt=""><span>Window</span></label>
+</fieldset>
+<fieldset>
+<legend>Images</legend>
+<label><input type="radio" name="images" value="images-picture" checked><img src="assets/images-picture.svg" width="32" height="32" alt=""><span>Picture</span></label>
+<label><input type="radio" name="images" value="images-stack"><img src="assets/images-stack.svg" width="32" height="32" alt=""><span>Stack</span></label>
+<label><input type="radio" name="images" value="images-save"><img src="assets/images-save.svg" width="32" height="32" alt=""><span>Save</span></label>
+</fieldset>
+<fieldset>
+<legend>Firecrawl</legend>
+<label><input type="radio" name="crawl" value="firecrawl-flame" checked><img src="assets/firecrawl-flame.svg" width="32" height="32" alt=""><span>Flame</span></label>
+<label><input type="radio" name="crawl" value="firecrawl-links"><img src="assets/firecrawl-links.svg" width="32" height="32" alt=""><span>Links</span></label>
+<label><input type="radio" name="crawl" value="firecrawl-spider"><img src="assets/firecrawl-spider.svg" width="32" height="32" alt=""><span>Spider</span></label>
+</fieldset>
+</form>
+<div class="app" role="group" aria-label="Preview of the window">
+  <div class="app-title"><img data-shows="app" src="assets/utils-tiles.svg" width="16" height="16" alt="">UTILS</div>
+  <div class="app-body">
+    <div class="app-nav">
+      <button type="button" aria-pressed="true" data-says="Paste image links here"><img data-shows="images" src="assets/images-picture.svg" width="32" height="32" alt="">Images</button>
+      <button type="button" aria-pressed="false" data-says="https://site.com"><img data-shows="crawl" src="assets/firecrawl-flame.svg" width="32" height="32" alt="">Firecrawl</button>
+      <button type="button" aria-pressed="false" data-says="ada_l"><img src="assets/likes-heart.svg" width="32" height="32" alt="">X likes</button>
+    </div>
+    <div class="app-tool"><div id="says">Paste image links here</div></div>
+  </div>
+</div>
+<div class="taskbars" style="margin-top: 12px">
+  <div class="sizes on-dark" role="img" aria-label="The program's icon on a dark taskbar"><img data-shows="app" src="assets/utils-tiles.svg" width="16" height="16" alt=""><img data-shows="app" src="assets/utils-tiles.svg" width="24" height="24" alt=""><img data-shows="app" src="assets/utils-tiles.svg" width="32" height="32" alt=""><img data-shows="app" src="assets/utils-tiles.svg" width="48" height="48" alt=""></div>
+  <div class="sizes on-light" role="img" aria-label="The program's icon on a light taskbar"><img data-shows="app" src="assets/utils-tiles.svg" width="16" height="16" alt=""><img data-shows="app" src="assets/utils-tiles.svg" width="24" height="24" alt=""><img data-shows="app" src="assets/utils-tiles.svg" width="32" height="32" alt=""><img data-shows="app" src="assets/utils-tiles.svg" width="48" height="48" alt=""></div>
+</div>
+
+<h2>The program</h2>
+<p>For the title strip, the taskbar and Explorer. The small sizes are 16, 24, 32 and 48 pixels, on a dark and on a light ground.</p>
+<ul class="icon-cards">
+<li class="icon-card">
+  <div class="big"><img src="assets/utils-toolbox.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/utils-toolbox.svg" width="16" height="16" alt=""><img src="assets/utils-toolbox.svg" width="24" height="24" alt=""><img src="assets/utils-toolbox.svg" width="32" height="32" alt=""><img src="assets/utils-toolbox.svg" width="48" height="48" alt=""></div>
+  <div class="sizes on-light"><img src="assets/utils-toolbox.svg" width="16" height="16" alt=""><img src="assets/utils-toolbox.svg" width="24" height="24" alt=""><img src="assets/utils-toolbox.svg" width="32" height="32" alt=""><img src="assets/utils-toolbox.svg" width="48" height="48" alt=""></div>
+  <h4 id="utils-toolbox">Toolbox</h4>
+  <p>Many tools in one box. The outline stays clear at 16 pixels, and the lower edge has the dither of the app's bars.</p>
+  <a href="assets/utils-toolbox.svg"><code>utils-toolbox.svg</code></a>
+</li>
+<li class="icon-card">
+  <div class="big"><img src="assets/utils-letter.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/utils-letter.svg" width="16" height="16" alt=""><img src="assets/utils-letter.svg" width="24" height="24" alt=""><img src="assets/utils-letter.svg" width="32" height="32" alt=""><img src="assets/utils-letter.svg" width="48" height="48" alt=""></div>
+  <div class="sizes on-light"><img src="assets/utils-letter.svg" width="16" height="16" alt=""><img src="assets/utils-letter.svg" width="24" height="24" alt=""><img src="assets/utils-letter.svg" width="32" height="32" alt=""><img src="assets/utils-letter.svg" width="48" height="48" alt=""></div>
+  <h4 id="utils-letter">Letter</h4>
+  <p>The first letter of the name, on the blue that runs into cyan like a progress bar. It is the brightest of the five on a dark taskbar.</p>
+  <a href="assets/utils-letter.svg"><code>utils-letter.svg</code></a>
+</li>
+<li class="icon-card">
+  <div class="big"><img src="assets/utils-tiles.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/utils-tiles.svg" width="16" height="16" alt=""><img src="assets/utils-tiles.svg" width="24" height="24" alt=""><img src="assets/utils-tiles.svg" width="32" height="32" alt=""><img src="assets/utils-tiles.svg" width="48" height="48" alt=""></div>
+  <div class="sizes on-light"><img src="assets/utils-tiles.svg" width="16" height="16" alt=""><img src="assets/utils-tiles.svg" width="24" height="24" alt=""><img src="assets/utils-tiles.svg" width="32" height="32" alt=""><img src="assets/utils-tiles.svg" width="48" height="48" alt=""></div>
+  <h4 id="utils-tiles">Tiles <span class="best">in use</span></h4>
+  <p>One tile for each tool. The last one falls into loose pixels, which is what the old icon did. It says the least about what the app is.</p>
+  <a href="assets/utils-tiles.svg"><code>utils-tiles.svg</code></a>
+</li>
+<li class="icon-card">
+  <div class="big"><img src="assets/utils-wrench.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/utils-wrench.svg" width="16" height="16" alt=""><img src="assets/utils-wrench.svg" width="24" height="24" alt=""><img src="assets/utils-wrench.svg" width="32" height="32" alt=""><img src="assets/utils-wrench.svg" width="48" height="48" alt=""></div>
+  <div class="sizes on-light"><img src="assets/utils-wrench.svg" width="16" height="16" alt=""><img src="assets/utils-wrench.svg" width="24" height="24" alt=""><img src="assets/utils-wrench.svg" width="32" height="32" alt=""><img src="assets/utils-wrench.svg" width="48" height="48" alt=""></div>
+  <h4 id="utils-wrench">Wrench</h4>
+  <p>The common sign for tools. Many programs use it for their settings, so it can be mistaken for that.</p>
+  <a href="assets/utils-wrench.svg"><code>utils-wrench.svg</code></a>
+</li>
+<li class="icon-card">
+  <div class="big"><img src="assets/utils-window.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/utils-window.svg" width="16" height="16" alt=""><img src="assets/utils-window.svg" width="24" height="24" alt=""><img src="assets/utils-window.svg" width="32" height="32" alt=""><img src="assets/utils-window.svg" width="48" height="48" alt=""></div>
+  <div class="sizes on-light"><img src="assets/utils-window.svg" width="16" height="16" alt=""><img src="assets/utils-window.svg" width="24" height="24" alt=""><img src="assets/utils-window.svg" width="32" height="32" alt=""><img src="assets/utils-window.svg" width="48" height="48" alt=""></div>
+  <h4 id="utils-window">Window</h4>
+  <p>The app itself: a list at the left and the open tool beside it. The small parts run together at 16 pixels.</p>
+  <a href="assets/utils-window.svg"><code>utils-window.svg</code></a>
+</li>
+</ul>
+
+<h2>The tools</h2>
+<p>For the list at the left. They have no ground of their own, because they lie on the window. The list shows them 32 pixels wide,
+over the name of the tool.</p>
+<h3>Images</h3>
+<ul class="icon-cards">
+<li class="icon-card">
+  <div class="big"><img src="assets/images-picture.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/images-picture.svg" width="16" height="16" alt=""><img src="assets/images-picture.svg" width="24" height="24" alt=""><img src="assets/images-picture.svg" width="32" height="32" alt=""></div>
+  <h4 id="images-picture">Picture <span class="best">in use</span></h4>
+  <p>The picture of the old icon, whole again. It is the clearest of the three when small.</p>
+  <a href="assets/images-picture.svg"><code>images-picture.svg</code></a>
+</li>
+<li class="icon-card">
+  <div class="big"><img src="assets/images-stack.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/images-stack.svg" width="16" height="16" alt=""><img src="assets/images-stack.svg" width="24" height="24" alt=""><img src="assets/images-stack.svg" width="32" height="32" alt=""></div>
+  <h4 id="images-stack">Stack</h4>
+  <p>More than one image, because the tool takes a list of links. The back frame gets thin at 16 pixels.</p>
+  <a href="assets/images-stack.svg"><code>images-stack.svg</code></a>
+</li>
+<li class="icon-card">
+  <div class="big"><img src="assets/images-save.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/images-save.svg" width="16" height="16" alt=""><img src="assets/images-save.svg" width="24" height="24" alt=""><img src="assets/images-save.svg" width="32" height="32" alt=""></div>
+  <h4 id="images-save">Save</h4>
+  <p>A picture with an arrow into it, for the download. The arrow takes room from the picture.</p>
+  <a href="assets/images-save.svg"><code>images-save.svg</code></a>
+</li>
+</ul>
+<h3>Firecrawl</h3>
+<ul class="icon-cards">
+<li class="icon-card">
+  <div class="big"><img src="assets/firecrawl-flame.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/firecrawl-flame.svg" width="16" height="16" alt=""><img src="assets/firecrawl-flame.svg" width="24" height="24" alt=""><img src="assets/firecrawl-flame.svg" width="32" height="32" alt=""></div>
+  <h4 id="firecrawl-flame">Flame <span class="best">in use</span></h4>
+  <p>For the first half of the name. It has the simplest outline. It is a new drawing and not the logo of Firecrawl.</p>
+  <a href="assets/firecrawl-flame.svg"><code>firecrawl-flame.svg</code></a>
+</li>
+<li class="icon-card">
+  <div class="big"><img src="assets/firecrawl-links.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/firecrawl-links.svg" width="16" height="16" alt=""><img src="assets/firecrawl-links.svg" width="24" height="24" alt=""><img src="assets/firecrawl-links.svg" width="32" height="32" alt=""></div>
+  <h4 id="firecrawl-links">Links</h4>
+  <p>One page that leads to others, which is what a crawl follows. It explains the work and not the name.</p>
+  <a href="assets/firecrawl-links.svg"><code>firecrawl-links.svg</code></a>
+</li>
+<li class="icon-card">
+  <div class="big"><img src="assets/firecrawl-spider.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/firecrawl-spider.svg" width="16" height="16" alt=""><img src="assets/firecrawl-spider.svg" width="24" height="24" alt=""><img src="assets/firecrawl-spider.svg" width="32" height="32" alt=""></div>
+  <h4 id="firecrawl-spider">Spider</h4>
+  <p>For the second half of the name. The legs are one pixel wide, so it is the busiest at 16 pixels.</p>
+  <a href="assets/firecrawl-spider.svg"><code>firecrawl-spider.svg</code></a>
+</li>
+</ul>
+<h3>X likes</h3>
+<ul class="icon-cards">
+<li class="icon-card">
+  <div class="big"><img src="assets/likes-heart.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/likes-heart.svg" width="16" height="16" alt=""><img src="assets/likes-heart.svg" width="24" height="24" alt=""><img src="assets/likes-heart.svg" width="32" height="32" alt=""></div>
+  <h4 id="likes-heart">Heart <span class="best">in use</span></h4>
+  <p>The sign for a like. It came with the X tool, after the other drawings, so there is only one. It is a new drawing and no mark of X.</p>
+  <a href="assets/likes-heart.svg"><code>likes-heart.svg</code></a>
+</li>
+</ul>
+
+<h2>How they are drawn</h2>
+<p>Each icon has 16 rows of 16 square pixels and at most five colours. That is the format of <code>src/ui/icon.blood</code>,
+from which the window draws its icon and <code>src/tools/icon.py</code> makes the file for Windows. So each of the drawings
+for the program can go in without a change of that code.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Letter</th><th>Colour</th><th>In the SVG</th><th>Used for</th></tr></thead>
+<tbody>
+<tr><td><code>k</code></td><td><span class="chip" style="background: oklch(18.05% 0.0234 257.30)"></span></td><td><code>#0b121c</code></td><td>The ground of the program's icon</td></tr>
+<tr><td><code>m</code></td><td><span class="chip" style="background: oklch(72.87% 0.1398 258.07)"></span></td><td><code>#6ea8fe</code></td><td>The main shape</td></tr>
+<tr><td><code>h</code></td><td><span class="chip" style="background: oklch(86.38% 0.0672 258.87)"></span></td><td><code>#b8d4ff</code></td><td>Lit edges</td></tr>
+<tr><td><code>l</code></td><td><span class="chip" style="background: oklch(56.53% 0.1435 259.45)"></span></td><td><code>#3f74c9</code></td><td>Edges in the shade</td></tr>
+<tr><td><code>a</code></td><td><span class="chip" style="background: oklch(80.97% 0.1076 208.95)"></span></td><td><code>#5fd4e6</code></td><td>The one part that stands out</td></tr>
+</tbody>
+</table></div>
+<p>The SVG files name their colours in hex, because many programs that open SVG files do not read <code>oklch()</code>.</p>
+
+<h2>Decision</h2>
+<p><a href="#utils-tiles">Tiles</a> is the icon of the program: one tile for each tool, and a last one that keeps the loose
+pixels of the old icon. It is in the title strip and in the file for Windows.</p>
+<p>The list at the left shows the icon of each tool over its name. It has <a href="#images-picture">Picture</a> and
+<a href="#firecrawl-flame">Flame</a>, the suggestions, because they have the clearest outlines when small. <a href="#likes-heart">Heart</a>
+stands for X likes. Another drawing can take their place in <code>src/ui/tool_icons.blood</code>.</p>
+</main>
+<script>
+(() => {
+  const form = document.getElementById("try");
+  const show = () => {
+    for (const img of document.querySelectorAll("[data-shows]")) img.src = `assets/${form.elements[img.dataset.shows].value}.svg`;
+  };
+  form.addEventListener("change", show);
+  show(); // The browser may have kept another choice from the last visit.
+  const tools = document.querySelectorAll(".app-nav button");
+  for (const tool of tools) tool.addEventListener("click", () => {
+    for (const t of tools) t.setAttribute("aria-pressed", String(t === tool));
+    document.getElementById("says").textContent = tool.dataset.says;
+  });
+})();
+</script>
+</body>
+</html>

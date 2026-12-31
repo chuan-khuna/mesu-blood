@@ -6,8 +6,9 @@ namespace utils
 /// Plays Windows, and writes down what it was asked.
 priv layer Desk.Script(log: std.sync.Channel<str>): Desk {
     fn pick() -> Vec<str> fails { DeskFailed } { ["D:\\list.txt", "D:\\picture.txt"] }
-    fn open(image: SavedImage) fails { DeskFailed } {
-        let _ = log.send("open ${image.path()[image.path().rfind("\\") ?? 0..]}")
+    fn pick_path(what: LikesPath) -> Option<str> fails { DeskFailed } { .Some(if what is .CookieFile { "D:\\keys\\cookies.txt" } else { "D:\\liked" }) }
+    fn open(media: SavedMedia) fails { DeskFailed } {
+        let _ = log.send("open ${media.path()[media.path().rfind("\\") ?? 0..]}")
         fail DeskFailed {}
     }
     fn show_in_folder(path: str) fails { DeskFailed } { let _ = log.send("show $path") }
@@ -17,6 +18,15 @@ priv layer Desk.Script(log: std.sync.Channel<str>): Desk {
 /// Firecrawl itself, with a scripted web.
 priv layer PageEngine.Script: PageEngine needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn run(job: PageJob, halt: std.sync.Channel<()>, events: std.sync.Channel<PageEvent>) { provide { fcb.InOrder(2), AnyName, Site } { scrape(job, halt, events) } }
+}
+
+/// The real run of the X tool, against a made-up X that has lost one of its photos.
+priv layer LikesEngine.Script: LikesEngine needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn run(job: LikesJob, commands: std.sync.Channel<utils.x.Command>, events: std.sync.Channel<utils.x.Event>) {
+        let tweets = [utils.x.sim.entry("${1_790_000_000_000_000_000 + i}", utils.x.sim.tweet("${1_790_000_000_000_000_000 + i}", "bob_k", [utils.x.sim.photo("pic$i")])) for i in 0..4]
+        let site = utils.x.sim.Site { likes: [tweets], rules: [utils.x.sim.always("/media/pic1?", utils.x.sim.status(404))] }
+        provide { utils.x.sim.Web(site) } { let _ = utils.x.run(job.link, job.settings, commands, events) }
+    }
 }
 
 priv fn event(kind: u32, mods: u32 = 0, a: i32 = 0, b: i32 = 0) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods, a, b, t_ns: 0 } }
@@ -41,7 +51,7 @@ test "a person adds a text file, converts, runs, retries, opens a file and close
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         provide { std.sys.MemFs } {
             provide { Web, Pictures.Script, Desk.Script(log) } {
-                provide { Engine.Real, PageEngine.Script } {
+                provide { Engine.Real, PageEngine.Script, LikesEngine.Script } {
                     std.sys.Fs.make_dir_all("D:\\app")?
                     std.sys.Fs.make_dir_all("D:\\asked")?
                     std.sys.Fs.write("D:\\list.txt", std.bytes.of_str("https://a.com/a.webp\r\nhttps://a.com/missing.jpg\r\n"))?
@@ -58,9 +68,9 @@ test "a person adds a text file, converts, runs, retries, opens a file and close
                             0 => press(mut r, "Add text files")
                             1 => if s.links.links.len() == 2 { has_notice = s.notice.is_some(); press(mut r, "TO JPEG") } else { [] }
                             2 => press(mut r, "Start")
-                            3 => if s.phase is .Ended && s.loading_thumbs == 0 { press(mut r, "FAILED (1)") } else { [] }
+                            3 => if s.phase is .Ended && s.files.loading_thumbs == 0 { press(mut r, "FAILED (1)") } else { [] }
                             4 => press(mut r, "Retry failed images")
-                            5 => if s.phase is .Ended && s.failed.len() == 1 { press(mut r, "Open a.jpg") } else { [] }
+                            5 => if s.phase is .Ended && s.files.failed.len() == 1 { press(mut r, "Open a.jpg") } else { [] }
                             6 => if s.notice.is_some() { [event(ui.engine.EV_QUIT)] } else { [] }
                             _ => []
                         }
@@ -86,7 +96,7 @@ test "closing the window during a run stops the run first and leaves no part of 
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         provide { std.sys.MemFs } {
             provide { Web, Pictures.Script, Desk.Script(log) } {
-                provide { Engine.Real, PageEngine.Script } {
+                provide { Engine.Real, PageEngine.Script, LikesEngine.Script } {
                     std.sys.Fs.make_dir_all("D:\\app")?
                     std.sys.Fs.make_dir_all("D:\\asked")?
                     std.sys.Fs.write("D:\\list.txt", std.bytes.of_str("https://a.com/endless.jpg"))?
@@ -100,7 +110,7 @@ test "closing the window during a run stops the run first and leaves no part of 
                         let input = match stage {
                             0 => press(mut r, "Add text files")
                             1 => if s.links.links.len() == 1 { press(mut r, "Start") } else { [] }
-                            2 => if s.transfers.len() == 1 { [event(ui.engine.EV_QUIT)] } else { [] }
+                            2 => if s.files.transfers.len() == 1 { [event(ui.engine.EV_QUIT)] } else { [] }
                             _ => []
                         }
                         if !input.is_empty() { stage += 1 }
@@ -127,7 +137,7 @@ test "a person crawls a site, reads a page, shows it in its folder and closes" {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         provide { std.sys.MemFs } {
             provide { Web, Pictures.Script, Desk.Script(log) } {
-                provide { Engine.Real, PageEngine.Script } {
+                provide { Engine.Real, PageEngine.Script, LikesEngine.Script } {
                     std.sys.Fs.make_dir_all("D:\\app")?
                     let r = ui.app.Runner<ui.app.Main, Msg>.open_headless(.Scale1x)
                     defer r.close()
@@ -169,7 +179,7 @@ test "closing the window during a crawl stops it first" {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         provide { std.sys.MemFs } {
             provide { Web, Pictures.Script, Desk.Script(log) } {
-                provide { Engine.Real, PageEngine.Script } {
+                provide { Engine.Real, PageEngine.Script, LikesEngine.Script } {
                     std.sys.Fs.make_dir_all("D:\\app")?
                     let r = ui.app.Runner<ui.app.Main, Msg>.open_headless(.Scale1x)
                     defer r.close()
@@ -199,4 +209,54 @@ test "closing the window during a crawl stops it first" {
             }
         }
     }
+}
+
+test "a person chooses a login and a folder, saves the likes of X, opens a photo and closes" {
+    let log = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script, Desk.Script(log) } {
+                provide { Engine.Real, PageEngine.Script, LikesEngine.Script } {
+                    std.sys.Fs.make_dir_all("D:\\app")?
+                    std.sys.Fs.make_dir_all("D:\\asked")?
+                    std.sys.Fs.make_dir_all("D:\\keys")?
+                    std.sys.Fs.write("D:\\picture.txt", [0u8, 1, 2])?
+                    let login: Vec<str> = [".x.com\tTRUE\t/\tTRUE\t4000000000\tauth_token\tmade-up-login", ".x.com\tTRUE\t/\tTRUE\t4000000000\tct0\tmade-up-csrf", ""]
+                    std.sys.Fs.write("D:\\keys\\cookies.txt", std.bytes.of_str(std.text.join(login, "\n")))?
+                    let r = ui.app.Runner<ui.app.Main, Msg>.open_headless(.Scale1x)
+                    defer r.close()
+                    let deadline = std.sys.Clock.wall().ns + PATIENCE * 1_000_000_000
+                    let stage: u64 = 0
+                    serve(mut r, PROGRAM) { mut r, s =>
+                        if std.sys.Clock.wall().ns > deadline { r.request_quit() }
+                        let l: view Likes = s.likes
+                        let input = match stage {
+                            0 => press(mut r, "X likes")
+                            1 => press(mut r, "Choose cookie file")
+                            2 => if !l.choices.cookie_file.is_empty() { press(mut r, "Choose folder") } else { [] }
+                            3 => if !l.choices.folder.is_empty() { type_at(likes_link_id(), "ada_l") } else { [] }
+                            4 => if l.link == "ada_l" { press(mut r, "Start") } else { [] }
+                            5 => if l.phase is .Ended && l.files.loading_thumbs == 0 { press(mut r, "FAILED (1)") } else { [] }
+                            6 => press(mut r, "Retry failed files")
+                            7 => if l.phase is .Ended && l.files.failed.len() == 1 { press(mut r, "Open pic0.jpg, Photo by @bob_k") } else { [] }
+                            8 => if s.notice.is_some() { [event(ui.engine.EV_QUIT)] } else { [] }
+                            _ => []
+                        }
+                        if !input.is_empty() { stage += 1 }
+                        input
+                    }
+                    assert stage == 9
+                    let names: Vec<str> = []
+                    for e in std.sys.Fs.list("D:\\liked")? { if !e.name.starts_with(".") { names.push(e.name.clone()) } }
+                    names.sort()
+                    assert names == ["pic0.jpg", "pic2.jpg", "pic3.jpg"]
+                    assert load_likes_choices(settings_beside(PROGRAM))? == LikesChoices { link: "ada_l", cookie_file: "D:\\keys\\cookies.txt", folder: "D:\\liked" }
+                }
+            }
+        }
+    }
+    let said: Vec<str> = []
+    let _ = log.drain(mut said)
+    assert said == ["open \\pic0.jpg"]
 }

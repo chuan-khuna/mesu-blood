@@ -31,7 +31,7 @@ pub fn draw_scraper(s: State, p: Palette, mut v: ui.View<Msg>) {
 
 /// A text field of the setup. `hint` shows while it is empty.
 priv fn setup_field(mut v: ui.View<Msg>, p: Palette, key: str, label: str, hint: str, text: str, w: ui.Sizing, is_bad: bool, send: |move str| -> ScraperMsg) {
-    let spec = field_spec(mut v, p, key, 0.0, text, is_bad)
+    let spec = field_spec(mut v, p, 0.0, text, is_bad)
     spec.w = w
     v.field(key, hint, text, spec) { move text => .Scraper(send(move text)) }
     v.describe_label(label)
@@ -185,7 +185,7 @@ priv fn draw_scraper_content(s: State, p: Palette, mut v: ui.View<Msg>) {
             let pad = ui.Insets { left: MARGIN, top: 0.0, right: if has_reader { 0.0 } else { MARGIN - TRACK_W }, bottom: 0.0 }
             if pane.built().end == 0 { draw_nothing(r, p, mut v) } else {
                 draw_rows(pane, mut v, "list", pad) { mut v, i =>
-                    if is_failed { draw_failure(p, mut v, i, r.failed[i].link, r.failed[i].reason) } else if r.has_pages() { draw_page(r, p, mut v, i, r.saved[i]) } else { draw_found(p, mut v, i, r.links[i]) }
+                    if is_failed { draw_failure(p, mut v, i, FailedLine { name: r.failed[i].link.clone(), reason: r.failed[i].reason.clone() }) } else if r.has_pages() { draw_page(r, p, mut v, i, r.saved[i]) } else { draw_found(p, mut v, i, r.links[i]) }
                 }
             }
             draw_track(pane, p, mut v)

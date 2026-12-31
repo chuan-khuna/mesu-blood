@@ -6,32 +6,39 @@ namespace utils
 @derive(Copy, Eq, Show)
 pub struct DeskFailed {}
 
-/// The path of an image that a run saved. Only `check` makes one, so a file that Windows would run cannot reach
+/// The path of a picture or video that a run saved. Only `check` makes one, so a file that Windows would run cannot reach
 /// `Desk.open`.
 @derive(Eq)
-pub struct SavedImage {
+pub struct SavedMedia {
     priv path: str
     priv ending: str
 }
 
-pub fn SavedImage.check(path: str) -> Option<SavedImage> {
+/// The only ending of the videos that X has.
+priv const VIDEO: str = "mp4"
+
+pub fn SavedMedia.check(path: str) -> Option<SavedMedia> {
     // A colon after the drive letter names a hidden stream of another file.
     if path.len() < 3 || path[2..].contains(":") { return .None }
     let dot = path.rfind(".") ?? return .None
     let ending = std.text.ascii_lower_str(path[dot + 1..].clone())
-    if is_image_ending(ending) { .Some(SavedImage { path: path.clone(), ending }) } else { .None }
+    if ending == VIDEO || is_image_ending(ending) { .Some(SavedMedia { path: path.clone(), ending }) } else { .None }
 }
 
-pub fn SavedImage.path(i: SavedImage) -> view str { i.path }
+pub fn SavedMedia.path(m: SavedMedia) -> view str { m.path }
 
-/// Whether the file holds nothing but a picture. An SVG drawing can hold a script, which a browser would run.
-pub fn SavedImage.is_plain(i: SavedImage) -> bool { i.ending != "svg" }
+pub fn SavedMedia.is_video(m: SavedMedia) -> bool { m.ending == VIDEO }
+
+/// Whether the file holds nothing but a picture or a video. An SVG drawing can hold a script, which a browser would run.
+pub fn SavedMedia.is_plain(m: SavedMedia) -> bool { m.ending != "svg" }
 
 pub service Desk {
     /// Shows a dialog for text files, and waits for the person. An empty list means cancelled.
     fn pick() -> Vec<str> fails { DeskFailed }
-    /// Opens a plain image with its default program.
-    fn open(image: SavedImage) fails { DeskFailed }
+    /// Shows a dialog for the cookie file or for a folder, and waits for the person. `.None` means cancelled.
+    fn pick_path(what: LikesPath) -> Option<str> fails { DeskFailed }
+    /// Opens a plain picture or a video with its default program.
+    fn open(media: SavedMedia) fails { DeskFailed }
     /// Opens the folder of a file and selects the file. This does not open the file.
     fn show_in_folder(path: str) fails { DeskFailed }
     /// Lets the pointer press what is at `place` in the strip at the top. Everywhere else there it moves the
@@ -54,13 +61,21 @@ pub layer Desk.Live: Desk needs { WindowsC, TitleC } {
         // The dialog shows the files through COM.
         if WindowsC.start_com(0, SINGLE_THREAD) < 0 { fail DeskFailed {} }
         defer WindowsC.end_com()
-        pick_text_files()?
+        pick_text_files("Choose text files with image links", SEVERAL_FILES)?
     }
-    fn open(image: SavedImage) fails { DeskFailed } {
-        // Windows may hand the file to a program through COM.
-        if !image.is_plain() || WindowsC.start_com(0, SINGLE_THREAD) < 0 { fail DeskFailed {} }
+    fn pick_path(what: LikesPath) -> Option<str> fails { DeskFailed } {
+        if WindowsC.start_com(0, SINGLE_THREAD) < 0 { fail DeskFailed {} }
         defer WindowsC.end_com()
-        let answer = WindowsC.shell_execute(0, std.sys.utf8_to_utf16_nul("open"), std.sys.utf8_to_utf16_nul(image.path), 0, 0, SHOW_NORMAL)
+        match what {
+            .CookieFile => only_path(pick_text_files("Choose the cookies.txt file with your X login", 0)?)
+            .Folder => pick_folder("Choose the folder for the files that you liked.")?
+        }
+    }
+    fn open(media: SavedMedia) fails { DeskFailed } {
+        // Windows may hand the file to a program through COM.
+        if !media.is_plain() || WindowsC.start_com(0, SINGLE_THREAD) < 0 { fail DeskFailed {} }
+        defer WindowsC.end_com()
+        let answer = WindowsC.shell_execute(0, std.sys.utf8_to_utf16_nul("open"), std.sys.utf8_to_utf16_nul(media.path), 0, 0, SHOW_NORMAL)
         if answer <= 32 { fail DeskFailed {} }
     }
     fn show_in_folder(path: str) fails { DeskFailed } {
@@ -79,13 +94,33 @@ priv const SHOW_NORMAL: i32 = 1
 priv const FIXED_ZEROS: u32 = 0x40
 /// Letters that the paths of all chosen files may take together.
 priv const PATHS_LEN: u64 = 65_536
-/// Several files, only ones that exist, no box "read-only", and no change of the program's own folder.
-priv const DIALOG_FLAGS: u32 = 0x0008_1a0c
+/// Only files that exist, no box "read-only", and no change of the program's own folder.
+priv const DIALOG_FLAGS: u32 = 0x0008_180c
+priv const SEVERAL_FILES: u32 = 0x0000_0200
+/// Only folders of a disk or the network, in a window that can grow, with a field for a typed path.
+priv const FOLDER_FLAGS: u32 = 0x0000_0051
 
-priv fn pick_text_files() -> Vec<str> needs { WindowsC } fails { DeskFailed } {
+priv fn pick_folder(title: str) -> Option<str> needs { WindowsC } fails { DeskFailed } {
+    let title = std.sys.utf8_to_utf16_nul(title)
+    let memory = WindowsC.allocate(FIXED_ZEROS, title.len() * 2)
+    if memory == 0 { fail DeskFailed {} }
+    defer { let _ = WindowsC.free(memory) }
+    WindowsC.copy_in(memory, title, title.len() * 2)
+    let item = WindowsC.pick_folder(mut FolderDialog { title: memory, flags: FOLDER_FLAGS })
+    if item == 0 { return .None }
+    defer WindowsC.free_item(item)
+    let units: Vec<u16> = Vec.filled(PATHS_LEN, 0u16)
+    if WindowsC.path_of_item(item, mut units, PATHS_LEN.to_u32(), 0) == 0 { fail DeskFailed {} }
+    let paths = picked_paths(units) catch { _ => fail DeskFailed {} }
+    only_path(paths)
+}
+
+priv fn only_path(paths: Vec<str>) -> Option<str> { if paths.is_empty() { .None } else { .Some(paths[0].clone()) } }
+
+priv fn pick_text_files(title: str, more_flags: u32) -> Vec<str> needs { WindowsC } fails { DeskFailed } {
     // Two texts for each choice: its name and its pattern.
     let filter = std.sys.utf8_to_utf16_nul("Text files (*.txt)\0*.txt\0All files\0*.*\0")
-    let title = std.sys.utf8_to_utf16_nul("Choose text files with image links")
+    let title = std.sys.utf8_to_utf16_nul(title)
     let memory = WindowsC.allocate(FIXED_ZEROS, (PATHS_LEN + filter.len() + title.len()) * 2)
     if memory == 0 { fail DeskFailed {} }
     defer { let _ = WindowsC.free(memory) }
@@ -93,7 +128,7 @@ priv fn pick_text_files() -> Vec<str> needs { WindowsC } fails { DeskFailed } {
     let title_at = filter_at + filter.len() * 2
     WindowsC.copy_in(filter_at, filter, filter.len() * 2)
     WindowsC.copy_in(title_at, title, title.len() * 2)
-    let dialog = OpenDialog { filter: filter_at, file: memory, file_len: PATHS_LEN.to_u32(), title: title_at, flags: DIALOG_FLAGS }
+    let dialog = OpenDialog { filter: filter_at, file: memory, file_len: PATHS_LEN.to_u32(), title: title_at, flags: DIALOG_FLAGS | more_flags }
     if WindowsC.open_dialog(mut dialog) == 0 {
         if WindowsC.dialog_problem() != 0 { fail DeskFailed {} }
         return []

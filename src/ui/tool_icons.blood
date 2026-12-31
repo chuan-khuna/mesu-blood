@@ -1,0 +1,69 @@
+/// The icons of the tools, for the list at the left. `docs/records/icons.html` shows them beside the other proposals.
+namespace utils
+
+/// A picture with its sun. `m` is the main shape, `a` the part that stands out, and a dot is clear.
+priv const IMAGES_ICON: [str; 16] = [
+    "................",
+    "................",
+    ".mmmmmmmmmmmmmm.",
+    ".m............m.",
+    ".m.aa.........m.",
+    ".m.aa.....m...m.",
+    ".m.......mmm..m.",
+    ".m...m..mmmmm.m.",
+    ".m..mmmmmmmmmmm.",
+    ".m.mmmmmmmmmmmm.",
+    ".mmmmmmmmmmmmmm.",
+    ".mmmmmmmmmmmmmm.",
+    ".mmmmmmmmmmmmmm.",
+    "................",
+    "................",
+    "................",
+]
+
+/// A flame, for the name of Firecrawl. It is a drawing of this app and not the logo of Firecrawl.
+priv const FIRECRAWL_ICON: [str; 16] = [
+    "................",
+    "........m.......",
+    ".......mm.......",
+    "......mmm...m...",
+    ".....mmmm..mm...",
+    ".....mmmmm.mm...",
+    "...m.mmmmmmmmm..",
+    "..mm.mmmmmmmmm..",
+    "..mmmmmmammmmm..",
+    "..mmmmmaammmmm..",
+    "..mmmmaaaammmm..",
+    "..mmmmaaaaammm..",
+    "...mmmaaaaamm...",
+    "....mmmaaamm....",
+    "......mmmm......",
+    "................",
+]
+
+/// A heart, for likes. It is no mark of X.
+priv const LIKES_ICON: [str; 16] = [
+    "................",
+    "................",
+    "...mmm....mmm...",
+    "..mmmmm..mmmmm..",
+    ".mmaammmmmmmmmm.",
+    ".mmammmmmmmmmmm.",
+    ".mmammmmmmmmmmm.",
+    ".mmmmmmmmmmmmmm.",
+    "..mmmmmmmmmmmm..",
+    "...mmmmmmmmmm...",
+    "....mmmmmmmm....",
+    ".....mmmmmm.....",
+    "......mmmm......",
+    ".......mm.......",
+    "................",
+    "................",
+]
+
+/// Draws the icon of a tool, `side` points wide. Only the open tool has colour.
+pub fn tool_icon(mut v: ui.View<Msg>, p: Palette, key: str, tool: Tool, side: f32, is_open: bool) {
+    let rows = match tool { .Images => IMAGES_ICON, .Pages => FIRECRAWL_ICON, .Likes => LIKES_ICON }
+    let (main, part) = if is_open { (p.blue, p.cyan) } else { (p.muted, p.line) }
+    pixels(mut v, key, rows, side) { letter => if letter == 'm' { .Some(main) } else if letter == 'a' { .Some(part) } else { .None } }
+}

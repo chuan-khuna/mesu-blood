@@ -130,9 +130,7 @@ priv fn unusable(path: str, key: str, use: str) -> BadSettings { BadSettings { p
 
 /// Stores one choice. Everything else in the file stays as it was.
 pub fn remember(path: str, choice: Choice) needs { std.sys.Fs } fails { BadSettings } {
-    let old = read_settings(path)?
-    let _ = parse_settings(path, old)?
-    let op: toml.EditOp = match choice {
+    store(path, match choice {
         .Convert { convert } => .Set { path: "convert", raw_value: convert.word(), as_string: true }
         .AtOnce { n } => .Set { path: "images_at_once", raw_value: "$n", as_string: false }
         .Delay { ms } => .Set { path: "seconds_between_images", raw_value: seconds_text(ms), as_string: false }
@@ -143,7 +141,13 @@ pub fn remember(path: str, choice: Choice) needs { std.sys.Fs } fails { BadSetti
         .PageDelay { ms } => .Set { path: "$PAGES_TABLE.seconds_between_pages", raw_value: seconds_text(ms), as_string: false }
         .PageTimeout { seconds } => .Set { path: "$PAGES_TABLE.seconds_for_a_page", raw_value: "$seconds", as_string: false }
         .OldTls { is_on } => .Set { path: "$PAGES_TABLE.tls_1_2", raw_value: "$is_on", as_string: false }
-    }
+    })?
+}
+
+/// Makes one change to the settings file. A file with a mistake stays as it is.
+priv fn store(path: str, move op: toml.EditOp) needs { std.sys.Fs } fails { BadSettings } {
+    let old = read_settings(path)?
+    let _ = parse_settings(path, old)?
     let new = try { toml.edit(old, [op])? } catch { _ => fail BadSettings { problem: "The settings file $path could not be changed." } }
     if new == old { return }
     try { std.sys.Fs.write_atomic(path, new)? } catch {

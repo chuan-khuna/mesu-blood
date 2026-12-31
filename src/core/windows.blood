@@ -25,6 +25,10 @@ pub shareable extern service WindowsC {
     /// then `dialog_problem` is above 0 for the second.
     fn open_dialog(mut dialog: OpenDialog) -> i32 = "GetOpenFileNameW"
     fn dialog_problem() -> u32 = "CommDlgExtendedError"
+    /// Shows the dialog and waits for the person. Answers the folder for `free_item`, or 0.
+    fn pick_folder(mut dialog: FolderDialog) -> u64 = "SHBrowseForFolderW"
+    /// Answers 0 when the item is no folder of a disk.
+    fn path_of_item(item: u64, @ptr mut path: [u16], len: u32, options: u32) -> i32 = "SHGetPathFromIDListEx"
     fn allocate(flags: u32, len: u64) -> u64 = "GlobalAlloc"
     /// Answers 0.
     fn free(memory: u64) -> u64 = "GlobalFree"
@@ -65,6 +69,19 @@ pub struct OpenDialog {
     reserved: u64 = 0
     reserved_too: u32 = 0
     more_flags: u32 = 0
+}
+
+/// `BROWSEINFOW`. A pointer is a number here, to memory from `allocate`.
+@repr(C)
+pub struct FolderDialog {
+    owner: u64 = 0
+    root: u64 = 0
+    name: u64 = 0
+    title: u64 = 0
+    flags: u32 = 0
+    hook: u64 = 0
+    hook_data: u64 = 0
+    picture: i32 = 0
 }
 
 /// The first picture of a file, as Windows decodes it.

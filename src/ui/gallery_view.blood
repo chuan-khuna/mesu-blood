@@ -1,0 +1,194 @@
+/// Draws a `Gallery`: the files that download, and the list of those that a run saved or could not save.
+namespace utils
+
+/// The ids of the open tool's list and of a tile in it.
+pub fn list_id() -> ui.Id { tool_id().child("files").child("list") }
+pub fn tile_id(g: Gallery, file: u64) -> ui.Id {
+    list_id().child("part").child("rows").child("row").index(g.place_of_file(file) / COLUMNS).child("tile").index(file).child("picture").child("open")
+}
+
+/// What the list says for one tool.
+pub struct GalleryWords {
+    /// Instead of the first file, during a run and without one.
+    pub coming: str
+    pub none_saved: str
+    pub none_failed: str
+    /// The name of the list of failed files, for a screen reader.
+    pub failed_list: str
+    /// On the button that tries the failed files again.
+    pub retry: str
+}
+
+/// The tabs and the open tab's list. `retry` is what the button for failed files sends, once the run is over.
+priv fn draw_gallery(g: Gallery, p: Palette, mut v: ui.View<Msg>, words: GalleryWords, is_active: bool, can_retry: bool, move retry: Msg) {
+    draw_tabs(g, p, mut v, words, can_retry, move retry)
+    draw_list(g, p, mut v, words, is_active)
+}
+
+/// The files that download now, in rows like those of the saved files. `w` is the width of a row.
+priv fn draw_transfers(g: Gallery, p: Palette, mut v: ui.View<Msg>, w: f32, scale: f32) {
+    let n = g.transfers.len()
+    if n == 0 { return }
+    let w = tile_w(w)
+    for row in 0..(n + COLUMNS - 1) / COLUMNS {
+        v.row_at("transfers", row, ui.Box { gap: TILE_GAP }) { mut v =>
+            for i in row * COLUMNS..(row + 1) * COLUMNS {
+                v.col_at("transfer", i, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 50.0 }, gap: 4.0 }) { mut v =>
+                    if i < n && g.transfers[i] is .Some(t) { draw_transfer(p, mut v, w, t, scale) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_transfer(p: Palette, mut v: ui.View<Msg>, w: f32, t: Transfer, scale: f32) {
+    line(mut v, "name", t.name, 12.0, TEXT, p.text)
+    let part = if t.total is .Some(total) && total > 0 { t.received.to_f32() / total.to_f32() } else { 0.0 }
+    bar(mut v, p, "bar", part, ui.Size { w, h: 8.0 }, scale)
+    v.describe_range(part * 100.0, 0.0, 100.0)
+    line(mut v, "size", transfer_words(t), 12.0, TEXT, p.muted)
+}
+
+priv fn draw_tabs(g: Gallery, p: Palette, mut v: ui.View<Msg>, words: GalleryWords, can_retry: bool, move retry: Msg) {
+    let tool = g.tool
+    let area = v.style(ui.Style { pad: ui.Insets { left: MARGIN, top: 4.0, right: MARGIN, bottom: 0.0 } })
+    v.row("tabs", ui.Box { style: area, gap: 20.0, align: .Center, h: .Fixed { pt: 42.0 } }) { mut v =>
+        choice(mut v, p, "saved", "Saved files", .Tab, g.tab is .Saved, .Files { tool, msg: .TabChosen { tab: .Saved } })
+        choice(mut v, p, "failed", if g.failed.is_empty() { "Failed" } else { "Failed (${g.failed.len()})" }, .Tab, g.tab is .Failed, .Files { tool, msg: .TabChosen { tab: .Failed } })
+        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+        match g.tab {
+            .Saved => {
+                draw_pager(g, p, mut v)
+                if !g.saved.is_empty() { button(mut v, p, "folder", "Open folder", .Plain, true, .Files { tool, msg: .FolderAsked }) }
+            }
+            .Failed => if !g.failed.is_empty() { button(mut v, p, "retry", words.retry, .Primary, can_retry, move retry) }
+        }
+    }
+}
+
+/// Moves between the pages of saved files, and tells about new files that the open page does not show.
+priv fn draw_pager(g: Gallery, p: Palette, mut v: ui.View<Msg>) {
+    let tool = g.tool
+    let unseen = g.unseen()
+    if g.pages() == 1 && unseen == 0 { return }
+    v.row("pager", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        button(mut v, p, "newest", if unseen > 0 { "$unseen new" } else { "Newest" }, if unseen > 0 { .Primary } else { .Quiet }, true, .Files { tool, msg: .NewestAsked })
+        button(mut v, p, "newer", "Newer", .Quiet, g.page > 0, .Files { tool, msg: .NewerAsked })
+        let words = v.style(ui.Style { font: ui.Font.aligned(13.0, TEXT, .Center), color: .Some(p.muted) })
+        v.text_box("range", page_words(g), .Hug, .Fixed { pt: 18.9 }, words)
+        button(mut v, p, "older", "Older", .Quiet, g.page + 1 < g.pages(), .Files { tool, msg: .OlderAsked })
+    }
+}
+
+/// The open tab's list. Only the rows near the visible area are drawn.
+priv fn draw_list(g: Gallery, p: Palette, mut v: ui.View<Msg>, words: GalleryWords, is_active: bool) {
+    let pane = if g.tab is .Saved { g.grid } else { g.failures }
+    v.row("files", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if pane.built().end == 0 {
+            let empty = if g.tab is .Failed { words.none_failed } else if is_active { words.coming } else { words.none_saved }
+            draw_empty(g, p, mut v, empty)
+        } else {
+            draw_rows(pane, mut v, "list", ui.Insets { left: MARGIN, top: 0.0, right: MARGIN - TRACK_W, bottom: 0.0 }) { mut v, row =>
+                if g.tab is .Saved { draw_tiles(g, p, mut v, row) } else { draw_failure(p, mut v, row, g.failed[row]) }
+            }
+        }
+        draw_track(pane, p, mut v)
+    }
+    if pane.slider().is_some() { draw_scrolling(mut v, .Files { tool: g.tool }, pane, g.is_dragging, if g.tab is .Saved { "List of saved files" } else { words.failed_list }) }
+}
+
+/// Takes the list's place and id, so that the window knows the size before the first file arrives.
+priv fn draw_empty(g: Gallery, p: Palette, mut v: ui.View<Msg>, text: str) {
+    v.col("list", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let style = v.style(ui.Style { font: ui.Font.aligned(13.0, TEXT, .Center), color: .Some(p.muted) })
+        if g.grid.h >= 40.0 { v.text_box("empty", text, .Hug, .Hug, style) }
+    }
+}
+
+/// One row of the grid.
+priv fn draw_tiles(g: Gallery, p: Palette, mut v: ui.View<Msg>, row: u64) {
+    v.row_at("row", row, ui.Box { h: .Fixed { pt: g.grid.row_h }, gap: TILE_GAP, pad: ui.Insets { left: 0.0, top: TILE_GAP, right: 0.0, bottom: 0.0 } }) { mut v =>
+        for i in 0..COLUMNS {
+            if g.file_at(row * COLUMNS + i) is .Some(file) {
+                v.col_at("tile", file, ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v => draw_tile(g, p, mut v, file, g.saved[file - g.first_file]) }
+            } else {
+                v.col_at("gap", i, ui.Box { w: .Fill }) { mut _v => }
+            }
+        }
+    }
+}
+
+priv fn draw_tile(g: Gallery, p: Palette, mut v: ui.View<Msg>, file: u64, f: SavedFile) {
+    let tool = g.tool
+    let name = f.name
+    let h = g.grid.row_h - CAPTION_H - TILE_GAP
+    let holds_still = g.hold_s == HOLD_S
+    // The frame carries the focus ring, because it would cut the button's own.
+    let frame = v.style(ui.Style { focus_for: tile_id(g, file), clip_children: true })
+    v.stack("picture", ui.Box { style: frame, w: .Fill, h: .Fixed { pt: h } }) { mut v =>
+        let ground = v.style(ui.Style { font: HIDDEN, bg: .Some(p.panel), hover_bg: .Some(ui.Color.over_srgb(p.panel, p.text, 0.08)) })
+        v.button_box("open", if f.about.is_empty() { "Open $name" } else { "Open $name, ${f.about}" }, .Fill, .Fill, ground, .Files { tool, msg: .OpenAsked { file } })
+        if f.thumb is .Unreadable { v.describe(0, "No preview") }
+        for (key, step) in SCROLL_KEYS { v.on_key(key, ui.Mods {}, .Files { tool, msg: .Moved { file, step } }) }
+        // The wheel stops at the innermost handler, so the tile passes it to the list itself.
+        v.on_input { move e =>
+            match e.kind {
+                .Focus => .Send(.Files { tool, msg: .Focused { file } })
+                .Blur => .Send(.Files { tool, msg: .Blurred { file } })
+                .Move => if holds_still { .Pass } else { .Send(.Files { tool, msg: .PointerMoved }) }
+                .Wheel { dy, .. } => .Send(.Files { tool, msg: .Scrolled { by: .By { dy } } })
+                _ => .Pass
+            }
+        }
+        draw_face(p, mut v, ui.Size { w: h / 0.75, h }, f)
+    }
+    v.row("caption", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+            line(mut v, "name", name, 12.0, TEXT, p.text)
+            line(mut v, "note", f.note, 12.0, TEXT, p.muted)
+        }
+        symbol_button(mut v, p, "show", "Show $name in its folder", "\u{e838}", .Files { tool, msg: .ShowAsked { file } })
+    }
+}
+
+/// What a tile shows of its file: the picture, a sign for a video, or that there is no preview.
+priv fn draw_face(p: Palette, mut v: ui.View<Msg>, size: ui.Size, f: SavedFile) {
+    if f.media is .Some(m) && m.is_video() {
+        centered(mut v, "face") { mut v =>
+            let block = v.style(ui.Style { bg: .Some(p.cyan) })
+            v.col("block", ui.Box { style: block, w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
+                symbol(mut v, "play", "\u{e768}", 18.0, p.on_block)
+            }
+            let word = ink(mut v, 12.0, TEXT, p.muted)
+            v.text("kind", f.kind, word)
+        }
+        return
+    }
+    match f.thumb {
+        .Shown { image } => {
+            v.image("image", size, image)
+            v.decorative()
+        }
+        .Unreadable => centered(mut v, "face") { mut v =>
+            symbol(mut v, "sign", "\u{e91b}", 24.0, p.muted)
+            let word = ink(mut v, 12.0, TEXT, p.muted)
+            v.text("words", "No preview", word)
+        }
+        .Unloaded | .Loading => {}
+    }
+}
+
+priv fn draw_failure(p: Palette, mut v: ui.View<Msg>, row: u64, f: FailedLine) {
+    v.row_at("failure", row, ui.Box { h: .Fixed { pt: FAILURE_ROW_H }, gap: 12.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            if f.about.is_empty() { line(mut v, "name", f.name, 13.0, TEXT, p.text) } else {
+                v.row("file", ui.Box { gap: 10.0 }) { mut v =>
+                    let strong = ink(mut v, 13.0, STRONG, p.text)
+                    v.text_box("name", f.name, .Hug, .Fixed { pt: 18.9 }, strong)
+                    line(mut v, "about", f.about, 13.0, TEXT, p.muted)
+                }
+            }
+            line(mut v, "reason", f.reason, 13.0, TEXT, p.danger)
+        }
+    }
+}

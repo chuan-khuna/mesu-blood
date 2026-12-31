@@ -20,7 +20,7 @@ pub const TITLE_END_W: f32 = WINDOW_BUTTONS_W + TITLE_GAP
 pub fn settings_button_place(w: f32) -> ui.Rect { ui.Rect.new(w - TITLE_END_W - SYMBOL_BUTTON, (TITLE_H - SYMBOL_BUTTON) / 2.0, SYMBOL_BUTTON, SYMBOL_BUTTON) }
 
 /// The list of the tools at the left, with the line beside it. The open tool has the rest of the width.
-pub const NAV_W: f32 = 140.0
+pub const NAV_W: f32 = 96.0
 /// Between the content and the sides of the window.
 pub const MARGIN: f32 = 20.0
 /// The scroll bar's part of the right margin.
@@ -255,15 +255,20 @@ priv const SLIDER_KEYS: [(ui.KeyIn, i64); 8] = [
     (.Left, -1), (.Down, -1), (.Right, 1), (.Up, 1), (.PageDown, -10), (.PageUp, 10), (.Home, -1_000), (.End, 1_000),
 ]
 
+/// The ground of a field that takes the keys now. Its border is blue too. `ui` would draw a white ring around it, but
+/// only for a shape that names the field in `focus_for`, so the fields do not.
+pub fn Palette.active(p: Palette) -> ui.Color { ui.Color.over_srgb(p.panel, p.blue, 0.10) }
+
 /// How a field for a short text looks. An empty one shows its label.
-pub fn field_spec(mut v: ui.View<Msg>, p: Palette, key: str, w: f32, text: str, is_bad: bool) -> ui.FieldSpec {
+pub fn field_spec(mut v: ui.View<Msg>, p: Palette, w: f32, text: str, is_bad: bool) -> ui.FieldSpec {
     let style = v.style(ui.Style {
-        focus_for: v.scope_id().child(key)
         font: ui.Font.sized(13.0, TEXT)
         bg: .Some(p.panel)
+        pressed_bg: .Some(p.active())
         color: .Some(if text.is_empty() { p.muted } else { p.text })
         border_w: 1.0
         border: .Some(if is_bad { p.danger } else { p.line })
+        pressed_border: .Some(if is_bad { p.danger } else { p.blue })
         pad: ui.Insets.xy(12.0, 7.0)
     })
     ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: 34.0 }, style }

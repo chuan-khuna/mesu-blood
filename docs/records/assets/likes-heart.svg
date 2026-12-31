@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 16 16" shape-rendering="crispEdges" role="img">
+  <title>Heart</title>
+  <path fill="#6ea8fe" d="M3 2h3v1h-3zM10 2h3v1h-3zM2 3h5v1h-5zM9 3h5v1h-5zM1 4h2v3h-2zM5 4h10v1h-10zM4 5h11v2h-11zM1 7h14v1h-14zM2 8h12v1h-12zM3 9h10v1h-10zM4 10h8v1h-8zM5 11h6v1h-6zM6 12h4v1h-4zM7 13h2v1h-2z"/>
+  <path fill="#5fd4e6" d="M3 4h2v1h-2zM3 5h1v2h-1z"/>
+</svg>

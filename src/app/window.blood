@@ -1,7 +1,7 @@
 /// Opens the window, and joins it to the run and to the tasks that may wait.
 ///
-/// The window's thread owns the state. It sends work to four kinds of tasks and never waits for them: one runs
-/// the downloads, one runs Firecrawl, one asks Windows and the disk, and two make small pictures.
+/// The window's thread owns the state. It sends work to five kinds of tasks and never waits for them: one for the
+/// runs of each tool, one that asks Windows and the disk, and two that make small pictures.
 namespace utils
 
 /// What performs a run. A test may put a scripted run in its place.
@@ -34,11 +34,26 @@ pub layer PageEngine.Real: PageEngine needs { tls.Tls, std.sys.Fs, std.sys.Clock
     }
 }
 
+/// What performs a run of the X tool. A test may put a scripted run in its place.
+pub service LikesEngine {
+    /// Like `utils.x.run`.
+    fn run(job: LikesJob, commands: std.sync.Channel<utils.x.Command>, events: std.sync.Channel<utils.x.Event>)
+}
+
+/// The X tool's own way to the network. Its requests hold the person's login, so it takes https only and follows no
+/// redirect to another server.
+pub layer LikesEngine.Real: LikesEngine needs { tls.Tls, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
+    fn run(job: LikesJob, commands: std.sync.Channel<utils.x.Command>, events: std.sync.Channel<utils.x.Event>) {
+        provide { http.DnsLookup, http.Client.Live } { let _ = utils.x.run(job.link, job.settings, commands, events) }
+    }
+}
+
 /// What a task tells the window's thread. Each `Ask` that goes to a task has one `Note` as its answer.
 priv enum Note {
     RunReturned
+    LikesReturned
     Say { msg: Msg }
-    Small { file: u64, size: PixelSize, pixels: Vec<u8> }
+    Small { tool: Tool, file: u64, size: PixelSize, pixels: Vec<u8> }
     /// Done, and there is nothing to show.
     Done
 }
@@ -56,7 +71,7 @@ priv const MOST_LIST_BYTES: u64 = 16 * 1024 * 1024
 /// Shows the window until the person closes it. A run that still goes on is stopped cleanly first. The settings
 /// file and the downloads are beside `program`.
 pub fn show(program: str) needs { http.Client, Pictures, tls.Tls, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, Desk } {
-    provide { Engine.Real, PageEngine.Real } {
+    provide { Engine.Real, PageEngine.Real, LikesEngine.Real } {
         let r = ui.app.Runner<ui.app.Main, Msg>.open()
         defer r.close()
         r.font(SYMBOLS, "Segoe Fluent Icons")
@@ -67,7 +82,7 @@ pub fn show(program: str) needs { http.Client, Pictures, tls.Tls, std.sys.Fs, st
 
 /// Runs an opened window together with its tasks. Asks `more_input` after each frame for events to put in the
 /// window's queue. A test plays the person there, and the program has none.
-pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |mut ui.app.Runner<ui.app.Main, Msg>, State| -> Vec<ui.engine.HostEvent>) needs { Engine, PageEngine, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, Desk } {
+pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |mut ui.app.Runner<ui.app.Main, Msg>, State| -> Vec<ui.engine.HostEvent>) needs { Engine, PageEngine, LikesEngine, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, Desk } {
     let settings_path = settings_beside(program)
     let jobs = std.sync.Channel.new<Job>(0)
     let commands = std.sync.Channel.new<Command>(0)
@@ -75,18 +90,25 @@ pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |
     let page_jobs = std.sync.Channel.new<PageJob>(0)
     let halt = std.sync.Channel.new<()>(0)
     let page_events = std.sync.Channel.new<PageEvent>(EVENT_ROOM)
+    let likes_jobs = std.sync.Channel.new<LikesJob>(0)
+    let likes_commands = std.sync.Channel.new<utils.x.Command>(0)
+    let likes_events = std.sync.Channel.new<utils.x.Event>(EVENT_ROOM)
     let chores = std.sync.Channel.new<Ask>(0)
     let pictures = std.sync.Channel.new<Ask>(0)
     let notes = std.sync.Channel.new<Note>(0)
     scope {
         let runner = fork { run_jobs(jobs, commands, events, notes) }
         let scraper = fork { run_page_jobs(page_jobs, halt, page_events) }
+        let liker = fork { run_likes_jobs(likes_jobs, likes_commands, likes_events, notes) }
         let helper = fork { do_chores(chores, notes, settings_path) }
         let painter_1 = fork { make_pictures(pictures, notes) }
         let painter_2 = fork { make_pictures(pictures, notes) }
-        drive(mut r, State.new(downloads_beside(program), pages_beside(program)), jobs, commands, events, page_jobs, halt, page_events, chores, pictures, notes, more_input)
-        // The run may still wait for a retry, or for room for its last messages.
+        drive(mut r, State.new(downloads_beside(program), pages_beside(program), likes_beside(program)), jobs, commands, events, page_jobs, halt, page_events, likes_jobs, likes_commands, likes_events, chores, pictures, notes, more_input)
+        // A run may still wait for a retry, or for room for its last messages.
         let _ = commands.send(.Stop)
+        let _ = likes_commands.send(.Stop)
+        std.sync.Channel.close(likes_commands)
+        std.sync.Channel.close(likes_jobs)
         std.sync.Channel.close(commands)
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(halt)
@@ -95,8 +117,10 @@ pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |
         std.sync.Channel.close(pictures)
         loop { let _ = events.recv() catch { std.sync.ChannelClosed {} => break } }
         loop { let _ = page_events.recv() catch { std.sync.ChannelClosed {} => break } }
+        loop { let _ = likes_events.recv() catch { std.sync.ChannelClosed {} => break } }
         std.tasks.Task.join_ok(move runner)
         std.tasks.Task.join_ok(move scraper)
+        std.tasks.Task.join_ok(move liker)
         std.tasks.Task.join_ok(move helper)
         std.tasks.Task.join_ok(move painter_1)
         std.tasks.Task.join_ok(move painter_2)
@@ -107,6 +131,9 @@ pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |
     std.sync.Channel.release(move page_jobs)
     std.sync.Channel.release(move halt)
     std.sync.Channel.release(move page_events)
+    std.sync.Channel.release(move likes_jobs)
+    std.sync.Channel.release(move likes_commands)
+    std.sync.Channel.release(move likes_events)
     std.sync.Channel.release(move chores)
     std.sync.Channel.release(move pictures)
     std.sync.Channel.release(move notes)
@@ -122,6 +149,9 @@ priv fn drive(
     page_jobs: std.sync.Channel<PageJob>,
     halt: std.sync.Channel<()>,
     page_events: std.sync.Channel<PageEvent>,
+    likes_jobs: std.sync.Channel<LikesJob>,
+    likes_commands: std.sync.Channel<utils.x.Command>,
+    likes_events: std.sync.Channel<utils.x.Event>,
     chores: std.sync.Channel<Ask>,
     pictures: std.sync.Channel<Ask>,
     notes: std.sync.Channel<Note>,
@@ -131,6 +161,7 @@ priv fn drive(
     let open_asks: u64 = 0
     // The run's task returned, but its last messages may still wait.
     let run_returned = false
+    let likes_returned = false
     // The width of the window for which the settings button takes the pointer.
     let button_for: f32 = 0.0
     while r.next(mut s, { _, mut sh => shell(mut sh) }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }) {
@@ -138,15 +169,16 @@ priv fn drive(
             let .Ok(note) = notes.try_recv() else { break }
             match move note {
                 .RunReturned => run_returned = true
+                .LikesReturned => likes_returned = true
                 .Say { msg } => {
                     open_asks -= 1
                     tell(mut r, mut s, move msg)
                 }
-                .Small { file, size, pixels } => {
+                .Small { tool, file, size, pixels } => {
                     open_asks -= 1
                     let image = ui.ImageId.none()
                     let _ = r.with_window(ui.app.MAIN) { mut w => image = w.upload_image(pixels, size.w.to_u64(), size.h.to_u64()) }
-                    tell(mut r, mut s, if image.is_none() { .ThumbUnreadable { file } } else { .ThumbReady { file, image } })
+                    tell(mut r, mut s, .Files { tool, msg: if image.is_none() { .ThumbUnreadable { file } } else { .ThumbReady { file, image } } })
                 }
                 .Done => open_asks -= 1
             }
@@ -158,6 +190,18 @@ priv fn drive(
         for _ in 0..EVENTS_A_FRAME {
             let .Ok(event) = page_events.try_recv() else { break }
             tell(mut r, mut s, .Scraper(.Run { event }))
+        }
+        for _ in 0..EVENTS_A_FRAME {
+            let .Ok(event) = likes_events.try_recv() else { break }
+            let utc_offset = if event is .FileFinished { item, .. } {
+                // Summer time may have changed since the tweet.
+                std.sys.Clock.zone_offset(std.time.Timestamp { ns: item.tweet_date * 1_000_000_000 }) ?? 0
+            } else { 0 }
+            tell(mut r, mut s, .Likes(.Run { event, utc_offset }))
+        }
+        if likes_returned && likes_events.len() == 0 {
+            likes_returned = false
+            tell(mut r, mut s, .Likes(.RunReturned))
         }
         if run_returned && events.len() == 0 {
             run_returned = false
@@ -184,6 +228,11 @@ priv fn drive(
                     let _ = page_jobs.send(job.clone())
                 }
                 .StopScrape => { let _ = halt.send(()) }
+                .StartLikes { job } => {
+                    let _ = likes_commands.drain(mut [])
+                    let _ = likes_jobs.send(job.clone())
+                }
+                .TellLikes { command } => { let _ = likes_commands.send(command) }
                 .Copy { text } => { let _ = ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), text) }
                 .Paste => { if ui.engine.host_clipboard_read(r.window_handle(ui.app.MAIN)) is .Some(text) { tell(mut r, mut s, .Pasted(text)) } }
                 .Release { image } => { let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(image) } }
@@ -191,7 +240,7 @@ priv fn drive(
                 _ => { if chores.send(ask.clone()).is_ok() { open_asks += 1 } }
             }
         }
-        r.set_idle_wait_ms(if s.phase.is_active() || s.scraper.phase.is_active() || open_asks > 0 || s.needs_time() { BUSY_WAIT_MS } else { IDLE_WAIT_MS })
+        r.set_idle_wait_ms(if s.phase.is_active() || s.scraper.phase.is_active() || s.likes.phase.is_active() || open_asks > 0 || s.needs_time() { BUSY_WAIT_MS } else { IDLE_WAIT_MS })
         for ev in more_input(mut r, s) {
             let _ = ui.WindowHost.post_event(r.window_handle(ui.app.MAIN), ev.kind.to_u64(), ev.mods.to_u64(), ev.a.to_i64(), ev.b.to_i64())
         }
@@ -215,7 +264,7 @@ priv fn tell(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, move msg: Msg
 
 /// Where the last frame put what the state must know the size of. What is not on the screen has no size.
 pub struct Places {
-    /// The open tab's list of the image tool, without its margins.
+    /// The open tab's list of a tool with a `Gallery`, without its margins.
     files: Option<ui.Size> = .None
     /// The open tab's list of the Firecrawl tool.
     pages: Option<ui.Size> = .None
@@ -242,7 +291,8 @@ pub fn Places.of(scene: ui.Scene<Msg>) -> Places {
 /// What to tell the state about places that it does not know yet.
 pub fn Places.changes(p: Places, s: State) -> Vec<Msg> {
     let out: Vec<Msg> = []
-    if p.files is .Some(at) && (at.w != s.grid.w || at.h != s.grid.h) { out.push(.ListPlaced { w: at.w, h: at.h }) }
+    let grid = if s.tool is .Likes { s.likes.files.grid } else { s.files.grid }
+    if p.files is .Some(at) && (at.w != grid.w || at.h != grid.h) { out.push(.Files { tool: s.tool, msg: .Placed { w: at.w, h: at.h } }) }
     let list = s.scraper.list
     if p.pages is .Some(at) && (at.w != list.w || at.h != list.h) { out.push(.Scraper(.Placed { place: .Pages, w: at.w, h: at.h })) }
     let text = s.scraper.reader.pane
@@ -267,6 +317,15 @@ priv fn run_page_jobs(jobs: std.sync.Channel<PageJob>, halt: std.sync.Channel<()
     }
 }
 
+priv fn run_likes_jobs(jobs: std.sync.Channel<LikesJob>, commands: std.sync.Channel<utils.x.Command>, events: std.sync.Channel<utils.x.Event>, notes: std.sync.Channel<Note>) needs { LikesEngine } {
+    defer std.sync.Channel.close(events)
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        LikesEngine.run(job, commands, events)
+        let _ = notes.send(.LikesReturned)
+    }
+}
+
 /// Does the work that waits for a person, for Windows or for a file, one after the other.
 priv fn do_chores(chores: std.sync.Channel<Ask>, notes: std.sync.Channel<Note>, settings_path: str) needs { Desk, std.sys.Fs } {
     loop {
@@ -277,14 +336,21 @@ priv fn do_chores(chores: std.sync.Channel<Ask>, notes: std.sync.Channel<Note>, 
 
 priv fn chore(ask: Ask, settings_path: str) -> Option<Msg> needs { Desk, std.sys.Fs } {
     match ask {
-        .ReadSettings => .Some(try { .SettingsRead(load_choices(settings_path)?) } catch { BadSettings { problem } => .Trouble(problem.clone()) })
+        .ReadSettings => .Some(try { .SettingsRead { choices: load_choices(settings_path)?, likes: load_likes_choices(settings_path)? } } catch { BadSettings { problem } => .Trouble(problem.clone()) })
         .Remember { choice } => try { remember(settings_path, choice)?; .None } catch {
             BadSettings { problem } => .Some(.Trouble("Your choice was not saved for the next time. $problem"))
         }
+        .RememberLikes { choice } => try { remember_likes(settings_path, choice)?; .None } catch {
+            BadSettings { problem } => .Some(.Trouble("Your choice was not saved for the next time. $problem"))
+        }
+        .PickPath { what } => {
+            let path = Desk.pick_path(what) catch { DeskFailed {} => return .Some(.Trouble("Windows could not show the dialog.")) }
+            path.map { move path => .Likes(.Chosen(if what is .CookieFile { .CookieFile { path } } else { .Folder { path } })) }
+        }
         .PickLists => .Some(try { .ListsPicked(Desk.pick()?) } catch { DeskFailed {} => .Trouble("Windows could not show the dialog.") })
         .ReadLists { paths } => .Some(read_lists(paths))
-        .Open { image } => try { Desk.open(image)?; .None } catch { DeskFailed {} => .Some(.Trouble("Windows could not open ${image.path()}.")) }
-        .ShowInFolder { image } => show_file(image.path())
+        .Open { media } => try { Desk.open(media)?; .None } catch { DeskFailed {} => .Some(.Trouble("Windows could not open ${media.path()}.")) }
+        .ShowInFolder { media } => show_file(media.path())
         .ShowPage { folder, page } => if page_file(folder, page) is .Some(path) { show_file(path) } else { .Some(.Scraper(.PageLost { link: page.link.clone() })) }
         .ReadPage { folder, page } => {
             let .Some(path) = page_file(folder, page) else { return .Some(.Scraper(.PageLost { link: page.link.clone() })) }
@@ -320,10 +386,10 @@ priv fn read_list(path: str) -> Option<str> needs { std.sys.Fs } {
 priv fn make_pictures(pictures: std.sync.Channel<Ask>, notes: std.sync.Channel<Note>) needs { Pictures } {
     loop {
         let ask = pictures.recv() catch { std.sync.ChannelClosed {} => break }
-        if ask is .LoadThumb { file, image, size } {
-            let path = image.path().to_owned()
-            let note: Note = try { .Small { file, size, pixels: Pictures.small(path, size)? } } catch {
-                NoPicture {} => .Say { msg: .ThumbUnreadable { file } }
+        if ask is .LoadThumb { tool, file, media, size } {
+            let path = media.path().to_owned()
+            let note: Note = try { .Small { tool, file, size, pixels: Pictures.small(path, size)? } } catch {
+                NoPicture {} => .Say { msg: .Files { tool, msg: .ThumbUnreadable { file } } }
             }
             let _ = notes.send(move note)
         }

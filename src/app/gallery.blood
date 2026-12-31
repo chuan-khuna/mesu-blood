@@ -1,0 +1,387 @@
+/// The files of one tool: those that download now, those that a run saved, and those that failed. The image tool and
+/// the X tool have one each.
+namespace utils
+
+/// A file that downloads now.
+@derive(Eq)
+pub struct Transfer {
+    /// Tells the files of a run apart.
+    pub key: str
+    pub name: str
+    pub received: u64 = 0
+    pub total: Option<u64> = .None
+    /// Set while it waits for another try.
+    pub retry: Option<Retry> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Thumb {
+    /// Not in memory. The picture is loaded when its tile is near the visible area.
+    Unloaded
+    Loading
+    Shown { image: ui.ImageId }
+    /// The file is saved, but Windows cannot show it.
+    Unreadable
+}
+
+@derive(Eq)
+pub struct SavedFile {
+    pub name: str
+    /// Absent when the file is not one that may be opened.
+    pub media: Option<SavedMedia>
+    /// The line under the name, such as the size of the file.
+    pub note: str
+    /// `Photo`, `Video` or `GIF`, when the tool tells them apart.
+    pub kind: str = ""
+    /// What the file is and who made it, such as "Photo by @ada_l".
+    pub about: str = ""
+    pub thumb: Thumb = .Unloaded
+}
+
+/// A file that a run could not save.
+@derive(Eq)
+pub struct FailedLine {
+    /// Its name or its link.
+    pub name: str
+    /// Like `SavedFile.about`.
+    pub about: str = ""
+    pub reason: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tab {
+    Saved
+    Failed
+}
+
+pub struct Gallery {
+    pub tool: Tool
+    /// Whether its tool is on the screen. See `Gallery.set_open`.
+    pub is_open: bool = false
+    /// One place for each file that downloads at the same time. A file keeps its place, and the next one takes it
+    /// over, so the list does not jump.
+    pub transfers: Vec<Option<Transfer>> = []
+    pub saved: Vec<SavedFile> = []
+    pub failed: Vec<FailedLine> = []
+    /// The number of `saved[0]`. Numbers are never used again, so a late answer about a file of an earlier run
+    /// finds nothing.
+    pub first_file: u64 = 0
+    pub tab: Tab = .Saved
+    /// How many of `saved` the pages count. While the person looks at older files, or is about to click one, new
+    /// files wait outside the pages, so that nothing moves away. See `Gallery.follows_newest`.
+    pub listed: u64 = 0
+    /// The open page of saved files. Page 0 holds the newest ones.
+    pub page: u64 = 0
+    /// The open page.
+    pub grid: Pane = Pane {}
+    /// Seconds for which the grid still holds new files back, because the pointer moved over it.
+    pub hold_s: u64 = 0
+    /// The tile that has the keyboard focus.
+    pub focused_file: Option<u64> = .None
+    pub failures: Pane = Pane { row_h: FAILURE_ROW_H }
+    /// The pointer holds the scroll bar.
+    pub is_dragging: bool = false
+    /// Numbers of the files whose pictures are in memory.
+    pub shown_thumbs: Vec<u64> = []
+    pub loading_thumbs: u64 = 0
+}
+
+pub enum GalleryMsg {
+    TabChosen { tab: Tab }
+    /// To the newest files, those that waited included.
+    NewestAsked
+    NewerAsked
+    OlderAsked
+    OpenAsked { file: u64 }
+    ShowAsked { file: u64 }
+    /// Shows the newest file in the folder of the run.
+    FolderAsked
+    /// Moves the open tab's list.
+    Scrolled { by: ScrollMove }
+    /// A key moved the keyboard focus from one tile to another.
+    Moved { file: u64, step: Step }
+    /// A tile got the keyboard focus, or lost it.
+    Focused { file: u64 }
+    Blurred { file: u64 }
+    /// The pointer moved over the saved files.
+    PointerMoved
+    ThumbReady { file: u64, image: ui.ImageId }
+    ThumbUnreadable { file: u64 }
+    /// Where drawing placed the open tab's list.
+    Placed { w: f32, h: f32 }
+}
+
+/// Blood's `ui` package gives 24 points for a notch of the wheel, and a row of tiles is eight times that.
+priv const WHEEL_GAIN: f32 = 3.0
+/// Pictures that background tasks load at the same time.
+priv const MAX_LOADING: u64 = 4
+/// How long the grid stays as it is after the pointer moved over it.
+pub const HOLD_S: u64 = 3
+/// Saved files on a page.
+pub const PAGE_FILES: u64 = 100
+
+pub fn Gallery.saved_file(g: Gallery, file: u64) -> Option<view SavedFile> {
+    if file < g.first_file { .None } else { g.saved.get_view(file - g.first_file) }
+}
+
+/// Files that this run is done with, one way or the other.
+pub fn Gallery.done(g: Gallery) -> u64 { g.saved.len() + g.failed.len() }
+
+pub fn Gallery.pages(g: Gallery) -> u64 { std.num.max((g.listed + PAGE_FILES - 1) / PAGE_FILES, 1) }
+
+/// New files that wait outside the pages.
+pub fn Gallery.unseen(g: Gallery) -> u64 { g.saved.len() - g.listed }
+
+/// The numbers of the files on the open page. The last one is the newest, and the grid starts with it.
+pub fn Gallery.page_files(g: Gallery) -> Rows {
+    let end = g.listed - g.page * PAGE_FILES
+    Rows { first: g.first_file + end.saturating_sub(PAGE_FILES), end: g.first_file + end }
+}
+
+/// The file at a place of the grid, which counts from the top left.
+pub fn Gallery.file_at(g: Gallery, place: u64) -> Option<u64> {
+    let files = g.page_files()
+    if place < files.end - files.first { .Some(files.end - 1 - place) } else { .None }
+}
+
+/// The place of a file that is on the open page.
+pub fn Gallery.place_of_file(g: Gallery, file: u64) -> u64 { g.page_files().end - 1 - file }
+
+/// The numbers of the files in `rows` of the grid.
+pub fn Gallery.files_in(g: Gallery, rows: Rows) -> Rows {
+    let files = g.page_files()
+    let n = files.end - files.first
+    Rows { first: files.end - std.num.min(rows.end * COLUMNS, n), end: files.end - std.num.min(rows.first * COLUMNS, n) }
+}
+
+/// Whether the grid shows each new file at once. It does at the top of the newest page, unless the person uses
+/// the pointer or the keyboard there.
+priv fn Gallery.follows_newest(g: Gallery) -> bool {
+    g.page == 0 && g.grid.offset == 0.0 && g.hold_s == 0 && g.focused_file.is_none()
+}
+
+/// Opens a page at its top.
+priv fn Gallery.open_page(mut g: Gallery, page: u64) {
+    g.page = page
+    // The tiles go, and one that is not on the screen cannot tell that it lost the focus.
+    g.focused_file = .None
+    let files = g.page_files()
+    g.grid.set_rows(rows_for(files.end - files.first))
+    g.grid.scroll_to(0.0)
+}
+
+priv fn rows_for(files: u64) -> u64 { (files + COLUMNS - 1) / COLUMNS }
+
+/// Shows the gallery with its tool, or hides it. A hidden one keeps no pictures in memory, because Windows takes
+/// only so many for the whole window.
+pub fn Gallery.set_open(mut g: Gallery, is_open: bool, mut asks: Vec<Ask>) {
+    g.is_open = is_open
+    if is_open { return }
+    g.free_thumbs(mut asks)
+    g.focused_file = .None
+    g.is_dragging = false
+}
+
+priv fn Gallery.free_thumbs(mut g: Gallery, mut asks: Vec<Ask>) {
+    for file in g.shown_thumbs {
+        if g.saved[file - g.first_file].thumb is .Shown { image } { asks.push(.Release { image }) }
+        g.saved[file - g.first_file].thumb = .Unloaded
+    }
+    g.shown_thumbs.clear()
+}
+
+/// Makes room for the files of a new run.
+pub fn Gallery.begin(mut g: Gallery, mut asks: Vec<Ask>) {
+    g.free_thumbs(mut asks)
+    g.first_file += g.saved.len()
+    g.saved.clear()
+    g.failed.clear()
+    g.transfers.clear()
+    g.listed = 0
+    g.open_page(0)
+    g.failures.set_rows(0)
+    g.tab = .Saved
+}
+
+/// Clears the failed files, because the run tries them again.
+pub fn Gallery.begin_retry(mut g: Gallery) {
+    g.failed.clear()
+    g.failures.set_rows(0)
+    g.tab = .Saved
+}
+
+priv fn Gallery.place_of(g: Gallery, key: str) -> Option<u64> {
+    for i in 0..g.transfers.len() {
+        if g.transfers[i] is .Some(t) && t.key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Gallery.free_place(g: Gallery) -> Option<u64> {
+    for i in 0..g.transfers.len() { if g.transfers[i].is_none() { return .Some(i) } }
+    .None
+}
+
+/// Shows a transfer where its file was before, or in a free place.
+pub fn Gallery.put(mut g: Gallery, move t: Transfer) {
+    let place = g.place_of(t.key) ?? (g.free_place() ?? g.transfers.len())
+    if place < g.transfers.len() { g.transfers[place] = .Some(t) } else { g.transfers.push(.Some(t)) }
+}
+
+pub fn Gallery.progress(mut g: Gallery, key: str, received: u64, total: Option<u64>) {
+    if g.place_of(key) is .Some(place) && g.transfers[place] is .Some(t) {
+        g.transfers[place] = .Some(Transfer { key: t.key.clone(), name: t.name.clone(), received, total })
+    }
+}
+
+priv fn Gallery.clear_place(mut g: Gallery, key: str) {
+    if g.place_of(key) is .Some(place) { g.transfers[place] = .None }
+}
+
+pub fn Gallery.add(mut g: Gallery, key: str, move file: SavedFile) {
+    g.clear_place(key)
+    g.saved.push(file)
+}
+
+pub fn Gallery.add_failed(mut g: Gallery, key: str, move file: FailedLine) {
+    g.clear_place(key)
+    g.failed.push(file)
+    g.failures.set_rows(g.failed.len())
+}
+
+pub fn Gallery.update(mut g: Gallery, move msg: GalleryMsg, mut asks: Vec<Ask>, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .TabChosen { tab } => { g.tab = tab }
+        .NewestAsked => {
+            g.listed = g.saved.len()
+            g.open_page(0)
+        }
+        .NewerAsked => { if g.page > 0 { g.open_page(g.page - 1) } }
+        .OlderAsked => { if g.page + 1 < g.pages() { g.open_page(g.page + 1) } }
+        .OpenAsked { file } => {
+            // The arrow keys go on from the file that was clicked.
+            if g.page_files().contains(file) { cmds.focus(tile_id(g, file)) }
+            if g.saved_file(file) is .Some(f) && f.media is .Some(media) {
+                asks.push(if media.is_plain() { .Open(media.clone()) } else { .ShowInFolder(media.clone()) })
+            }
+        }
+        .ShowAsked { file } => g.show_in_folder(file, mut asks)
+        .FolderAsked => { if !g.saved.is_empty() { g.show_in_folder(g.first_file + g.saved.len() - 1, mut asks) } }
+        .Scrolled { by } => match by {
+            .By { dy } => g.pane({ mut p => p.scroll_by(dy * WHEEL_GAIN) })
+            .Step { step } => g.pane({ mut p => p.scroll_step(step) })
+            .To { offset } => {
+                g.is_dragging = true
+                g.pane({ mut p => p.scroll_to(offset) })
+            }
+            .End => { g.is_dragging = false }
+        }
+        .Moved { file, step } => g.move_focus(file, step, mut cmds)
+        .Focused { file } => {
+            // The tile may belong to the last run.
+            if !g.page_files().contains(file) { return }
+            g.focused_file = .Some(file)
+            let row = g.place_of_file(file) / COLUMNS
+            if !g.grid.visible().contains(row) { g.grid.reveal(row) }
+        }
+        .Blurred { file } => { if g.focused_file == .Some(file) { g.focused_file = .None } }
+        .PointerMoved => { g.hold_s = HOLD_S }
+        .ThumbReady { file, image } => {
+            g.loading_thumbs -= 1
+            let is_here = g.saved_file(file).is_some()
+            if is_here { g.saved[file - g.first_file].thumb = if g.is_open { .Shown { image } } else { .Unloaded } }
+            if is_here && g.is_open { g.shown_thumbs.push(file) } else { asks.push(.Release { image }) }
+        }
+        .ThumbUnreadable { file } => {
+            g.loading_thumbs -= 1
+            if g.saved_file(file).is_some() { g.saved[file - g.first_file].thumb = .Unreadable }
+        }
+        // Fits both lists, and keeps the first visible row.
+        .Placed { w, h } => {
+            g.failures.resize(w, h, FAILURE_ROW_H)
+            g.grid.resize(w, h, picture_h(tile_w(w)) + CAPTION_H + TILE_GAP)
+        }
+    }
+}
+
+/// Changes the open tab's list.
+priv fn Gallery.pane(mut g: Gallery, change: |mut Pane| -> ()) {
+    if g.tab is .Saved { change(mut g.grid) } else { change(mut g.failures) }
+}
+
+priv fn Gallery.show_in_folder(g: Gallery, file: u64, mut asks: Vec<Ask>) {
+    if g.saved_file(file) is .Some(f) && f.media is .Some(media) { asks.push(.ShowInFolder(media.clone())) }
+}
+
+priv fn Gallery.move_focus(mut g: Gallery, file: u64, step: Step, mut cmds: ui.Cmds<Msg>) {
+    let files = g.page_files()
+    if !files.contains(file) { return }
+    let last = files.end - files.first - 1
+    let at = g.place_of_file(file)
+    let page = std.num.max((g.grid.h / g.grid.row_h).to_u64(), 1) * COLUMNS
+    let to = match step {
+        .Left => at.saturating_sub(1)
+        .Right => at + 1
+        .Up => if at >= COLUMNS { at - COLUMNS } else { at }
+        .Down => at + COLUMNS
+        .PageUp => if at >= page { at - page } else { at % COLUMNS }
+        .PageDown => at + page
+        .First => 0
+        .Last => last
+    }
+    let to = std.num.min(to, last)
+    g.grid.reveal(to / COLUMNS)
+    if g.file_at(to) is .Some(next) { cmds.focus(tile_id(g, next)) }
+}
+
+/// Comes after each message: shows new files, and asks for the pictures that are missing. `scale` is the pixels for
+/// each point.
+pub fn Gallery.settle(mut g: Gallery, scale: f32, mut asks: Vec<Ask>) {
+    if g.unseen() > 0 && g.follows_newest() {
+        g.listed = g.saved.len()
+        g.open_page(0)
+    }
+    g.load_thumbs(PixelSize.of_tile(tile_w(g.grid.w), scale), mut asks)
+}
+
+/// Asks for the pictures that the grid needs now, those in view first, and frees others for them.
+priv fn Gallery.load_thumbs(mut g: Gallery, size: PixelSize, mut asks: Vec<Ask>) {
+    if !g.is_open || !(g.tab is .Saved) { return }
+    let near = g.files_in(g.grid.built())
+    for files in [g.files_in(g.grid.visible()), near] {
+        for i in 0..files.end - files.first {
+            if g.loading_thumbs >= MAX_LOADING { return }
+            let file = files.end - 1 - i
+            let f: view SavedFile = g.saved[file - g.first_file]
+            if f.thumb is .Unloaded && f.media is .Some(media) && !media.is_video() {
+                let media = media.clone()
+                if !g.make_room(near, size, mut asks) { return }
+                g.saved[file - g.first_file].thumb = .Loading
+                g.loading_thumbs += 1
+                asks.push(.LoadThumb { tool: g.tool, file, media, size })
+            }
+        }
+    }
+}
+
+/// Makes room in memory for one more picture. Frees the picture that is farthest from `near`, and answers false
+/// when only near ones are left.
+priv fn Gallery.make_room(mut g: Gallery, near: Rows, size: PixelSize, mut asks: Vec<Ask>) -> bool {
+    if g.shown_thumbs.len() + g.loading_thumbs < size.most_in_memory() { return true }
+    let far: Option<u64> = .None
+    let distance: u64 = 0
+    for i in 0..g.shown_thumbs.len() {
+        let file = g.shown_thumbs[i]
+        let d = if file < near.first { near.first - file } else if file >= near.end { file - near.end + 1 } else { 0 }
+        if d > distance {
+            distance = d
+            far = .Some(i)
+        }
+    }
+    let .Some(i) = far else { return false }
+    let file = g.shown_thumbs[i]
+    g.shown_thumbs.retain { f => f != file }
+    if g.saved[file - g.first_file].thumb is .Shown { image } { asks.push(.Release { image }) }
+    g.saved[file - g.first_file].thumb = .Unloaded
+    true
+}

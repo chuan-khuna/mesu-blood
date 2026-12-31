@@ -10,11 +10,6 @@ priv const SCROLL_KEYS: [(ui.KeyIn, Step); 8] = [
 /// The ids of the controls that the keyboard focus is sent to.
 pub fn sheet_id() -> ui.Id { tool_id().child("setup").child("sheet") }
 pub fn folder_id() -> ui.Id { tool_id().child("setup").child("folder").child("name") }
-pub fn list_id() -> ui.Id { tool_id().child("files").child("list") }
-pub fn tile_id(s: State, file: u64) -> ui.Id {
-    list_id().child("part").child("rows").child("row").index(s.place_of_file(file) / COLUMNS).child("tile").index(file).child("picture").child("open")
-}
-
 pub fn generator_button_id() -> ui.Id { tool_id().child("setup").child("buttons").child("generate") }
 pub fn example_id() -> ui.Id { panel_id().child("example").child("link") }
 pub fn settings_button_id() -> ui.Id { window_id().child("title").child("settings").child("press") }
@@ -51,7 +46,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.col("window", ui.Box { style: page, w: .Fill, h: .Fill }) { mut v =>
             for (key, step) in [(ui.KeyIn.PageUp, Step.PageUp), (.PageDown, .PageDown)] {
-                v.key(key, ui.Mods {}, scrolled(if s.tool is .Pages { .Reader } else { .Files }, .Step { step }))
+                v.key(key, ui.Mods {}, scrolled(if s.tool is .Pages { .Reader } else { .Files { tool: s.tool } }, .Step { step }))
             }
             draw_title(p, mut v)
             v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -61,17 +56,21 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                         .Images => {
                             draw_setup(s, p, mut v)
                             draw_run(s, p, mut v)
-                            draw_tabs(s, p, mut v)
-                            draw_list(s, p, mut v)
+                            draw_gallery(s.files, p, mut v, IMAGE_FILES, s.phase.is_active(), s.phase is .Ended, .RetryAsked)
                         }
                         .Pages => draw_scraper(s, p, mut v)
+                        .Likes => draw_likes(s, p, mut v)
                     }
                 }
             }
         }
         match s.dialog {
             .None => {}
-            .Settings => if s.tool is .Pages { draw_scraper_settings(s, p, mut v) } else { draw_settings(s, p, mut v) }
+            .Settings => match s.tool {
+                .Images => draw_settings(s, p, mut v)
+                .Pages => draw_scraper_settings(s, p, mut v)
+                .Likes => draw_likes_settings(s, p, mut v)
+            }
             .Generator => draw_generator(s, p, mut v)
         }
     }
@@ -135,11 +134,11 @@ priv fn draw_generator(s: State, p: Palette, mut v: ui.View<Msg>) {
             })
         }
         setting(p, mut v, "range", "Numbers", "From and to, both included") { mut v =>
-            let first = field_spec(mut v, p, "first", NUMBER_W, s.first, whole_number(s.first).is_none())
+            let first = field_spec(mut v, p, NUMBER_W, s.first, whole_number(s.first).is_none())
             v.field("first", "First number", s.first, first) { move text => .FirstEdited { text } }
             let word = v.style(ui.Style { font: ui.Font.aligned(13.0, TEXT, .Center), color: .Some(p.muted) })
             v.text_box("to", "to", .Fixed { pt: 20.0 }, .Fixed { pt: 18.9 }, word)
-            let last = field_spec(mut v, p, "last", NUMBER_W, s.last, whole_number(s.last).is_none())
+            let last = field_spec(mut v, p, NUMBER_W, s.last, whole_number(s.last).is_none())
             v.field("last", "Last number", s.last, last) { move text => .LastEdited { text } }
         }
         setting(p, mut v, "zeros", "Leading zeros", "Fill up short numbers") { mut v =>
@@ -252,35 +251,43 @@ priv fn draw_title(p: Palette, mut v: ui.View<Msg>) {
 }
 
 /// The tools of the app, in the order of the list at the left.
-priv const TOOLS: [(str, str, Tool); 2] = [("images", "Images", .Images), ("pages", "Firecrawl", .Pages)]
-priv const NAV_ROW_H: f32 = 40.0
+priv const TOOLS: [(str, str, Tool); 3] = [("images", "Images", .Images), ("pages", "Firecrawl", .Pages), ("likes", "X likes", .Likes)]
+priv const NAV_ROW_H: f32 = 74.0
+/// Two points for each pixel of an icon, so that its pixels are all of one size.
+priv const NAV_ICON: f32 = 32.0
 
 /// The width that the open tool has.
 pub fn State.tool_w(s: State) -> f32 { std.num.max(s.window.w - NAV_W, 1.0) }
 
-/// The list of the tools. The open one lies on a block with a line in front, like an open page. A small square marks a
-/// tool that is working, so that the person sees it from the other one too.
+/// The list of the tools, each with its icon over its name. The open one lies on a block with a line in front, like an
+/// open page. A small square marks a tool that is working, so that the person sees it from the other one too.
 priv fn draw_nav(s: State, p: Palette, mut v: ui.View<Msg>) {
     let area = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 0.0 } })
     v.col("nav", ui.Box { style: area, w: .Fixed { pt: NAV_W - 1.0 }, h: .Fill, gap: 2.0 }) { mut v =>
         for (key, label, tool) in TOOLS {
             let is_open = s.tool == tool
-            let is_working = match tool { .Images => s.phase.is_active(), .Pages => s.scraper.phase.is_active() }
+            let is_working = match tool { .Images => s.phase.is_active(), .Pages => s.scraper.phase.is_active(), .Likes => s.likes.phase.is_active() }
             v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: NAV_ROW_H } }) { mut v =>
                 let bg = if is_open { p.panel } else { p.page }
                 let ground = v.style(ui.Style { font: HIDDEN, bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(bg, p.text, 0.08)) })
                 v.button_box("open", label, .Fill, .Fill, ground, .ToolChosen { tool })
                 v.describe(ui.SELECTABLE | (if is_open { ui.SELECTED } else { 0u8 }), if is_working { "Working" } else { "" })
-                let face = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 14.0, bottom: 0.0 } })
-                v.row("face", ui.Box { style: face, w: .Fill, h: .Fill, align: .Center }) { mut v =>
-                    v.decorative()
-                    let mark = v.style(ui.Style { bg: .Some(if is_open { p.blue } else { p.page }) })
+                if is_open {
+                    let mark = v.style(ui.Style { bg: .Some(p.blue) })
                     v.rect("mark", ui.Box { style: mark, w: .Fixed { pt: 3.0 }, h: .Fill })
-                    v.spacer("gap", .Fixed { pt: MARGIN - 3.0 }, .Fixed { pt: 1.0 })
-                    line(mut v, "name", label, 13.0, if is_open { STRONG } else { TEXT }, if is_open { p.text } else { p.muted })
-                    if is_working {
+                }
+                v.col("face", ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Center, justify: .Center }) { mut v =>
+                    v.decorative()
+                    tool_icon(mut v, p, "icon", tool, NAV_ICON, is_open)
+                    let name = v.style(ui.Style { font: ui.Font.aligned(12.0, if is_open { STRONG } else { TEXT }, .Center), color: .Some(if is_open { p.text } else { p.muted }) })
+                    v.text_box("name", label, .Fill, .Fixed { pt: 17.4 }, name)
+                }
+                if is_working {
+                    let corner = v.style(ui.Style { pad: ui.Insets.all(8.0) })
+                    v.row("working", ui.Box { style: corner, w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                        v.decorative()
                         let square = v.style(ui.Style { bg: .Some(p.cyan) })
-                        v.rect("working", ui.Box { style: square, w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 } })
+                        v.rect("square", ui.Box { style: square, w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 } })
                     }
                 }
             }
@@ -340,7 +347,7 @@ priv fn draw_choices(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
     v.row("folder", ui.Box { gap: 20.0, align: .Center }) { mut v =>
         side_word(mut v, p, "save to")
-        let spec = field_spec(mut v, p, "name", FOLDER_W, s.folder_name, !s.is_folder_ok())
+        let spec = field_spec(mut v, p, FOLDER_W, s.folder_name, !s.is_folder_ok())
         v.field("name", "yyyy-mm-dd-hhmm", s.folder_name, spec) { move text => .FolderNamed { text } }
         v.describe_label("Folder name. Leave it empty for the date and time.")
         line(mut v, "path", "in ${s.downloads}", 13.0, TEXT, p.muted)
@@ -409,7 +416,7 @@ priv struct EditorLook {
 priv fn draw_editor(p: Palette, mut v: ui.View<Msg>, sheet: Sheet, drag: Drag, look: EditorLook) {
     let pane = sheet.pane
     let letter_w = std.num.max(v.measure_text("0", SHEET_FONT), 1.0)
-    let frame = v.style(ui.Style { bg: .Some(p.panel), border_w: 1.0, border: .Some(look.border), pad: ui.Insets.xy(SHEET_PAD_X, SHEET_PAD_Y), focus_for: look.id })
+    let frame = v.style(ui.Style { bg: .Some(if sheet.has_focus { p.active() } else { p.panel }), border_w: 1.0, border: .Some(look.border), pad: ui.Insets.xy(SHEET_PAD_X, SHEET_PAD_Y) })
     v.row(look.key, ui.Box { style: frame, w: .Fill, h: .Fixed { pt: look.h } }) { mut v =>
         draw_rows(pane, mut v, "lines", ui.Insets {}) { mut v, i => draw_sheet_line(sheet, look, p, mut v, i, letter_w) }
         draw_track(pane, p, mut v)
@@ -507,6 +514,15 @@ priv fn mark_at(mut v: ui.View<Msg>, key: str, x: f32, w: f32, color: ui.Color) 
     }
 }
 
+/// What the list says about the files of this tool.
+priv const IMAGE_FILES: GalleryWords = GalleryWords {
+    coming: "Images appear here as soon as they are saved."
+    none_saved: "Images that a run saves appear here."
+    none_failed: "No image failed."
+    failed_list: "List of failed images"
+    retry: "Retry failed images"
+}
+
 /// How the run goes: a title, totals, a bar and the images that download now.
 priv fn draw_run(s: State, p: Palette, mut v: ui.View<Msg>) {
     let area = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 10.0) })
@@ -519,23 +535,23 @@ priv fn draw_run(s: State, p: Palette, mut v: ui.View<Msg>) {
                 if s.not_converted > 0 { v.text_box("not_converted", not_converted_words(s.not_converted), .Fill, .Hug, detail) }
                 if !s.folder.is_empty() { line(mut v, "folder", "${if s.phase.is_active() { "Saving to" } else { "Saved to" }} ${s.folder}", 13.0, TEXT, p.muted) }
             }
-            draw_total(p, mut v, "saved", "saved", s.saved.len(), p.blue)
+            draw_total(p, mut v, "saved", "saved", s.files.saved.len(), p.blue)
             draw_total(p, mut v, "skipped", "skipped", s.skipped, p.text)
-            draw_total(p, mut v, "failed", "failed", s.failed.len(), if s.failed.is_empty() { p.text } else { p.danger })
+            draw_total(p, mut v, "failed", "failed", s.files.failed.len(), if s.files.failed.is_empty() { p.text } else { p.danger })
         }
         if s.phase.is_active() {
             let size = ui.Size { w: std.num.max(s.tool_w() - 2.0 * MARGIN, 1.0), h: 14.0 }
-            bar(mut v, p, "bar", if s.total == 0 { 0.0 } else { s.done().to_f32() / s.total.to_f32() }, size, s.scale)
-            v.describe_range(s.done().to_f32(), 0.0, std.num.max(s.total, 1).to_f32())
+            bar(mut v, p, "bar", if s.total == 0 { 0.0 } else { s.files.done().to_f32() / s.total.to_f32() }, size, s.scale)
+            v.describe_range(s.files.done().to_f32(), 0.0, std.num.max(s.total, 1).to_f32())
         }
-        draw_transfers(s, p, mut v)
+        draw_transfers(s.files, p, mut v, s.tool_w() - 2.0 * MARGIN, s.scale)
     }
 }
 
 priv fn title_color(s: State, p: Palette) -> ui.Color {
     if s.outcome is .Some(o) {
         match o {
-            .Finished => if s.failed.is_empty() { p.blue } else { p.warning }
+            .Finished => if s.files.failed.is_empty() { p.blue } else { p.warning }
             .Stopped => p.cyan
             .Broken { .. } => p.danger
         }
@@ -551,72 +567,6 @@ priv fn draw_total(p: Palette, mut v: ui.View<Msg>, key: str, label: str, n: u64
         let word = v.style(ui.Style { font: ui.Font.aligned(12.0, TEXT, .Right), color: .Some(p.muted) })
         v.text_box("word", label, .Fill, .Fixed { pt: 17.0 }, word)
     }
-}
-
-/// The images that download now, in rows like those of the saved files.
-priv fn draw_transfers(s: State, p: Palette, mut v: ui.View<Msg>) {
-    if s.transfers.is_empty() { return }
-    let w = tile_w(s.tool_w() - 2.0 * MARGIN)
-    for row in 0..(s.transfers.len() + COLUMNS - 1) / COLUMNS {
-        v.row_at("transfers", row, ui.Box { gap: TILE_GAP }) { mut v =>
-            for i in row * COLUMNS..(row + 1) * COLUMNS {
-                v.col_at("transfer", i, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 50.0 }, gap: 4.0 }) { mut v =>
-                    if i < s.transfers.len() && s.transfers[i] is .Some(t) { draw_transfer(p, mut v, w, t, s.scale) }
-                }
-            }
-        }
-    }
-}
-
-priv fn draw_transfer(p: Palette, mut v: ui.View<Msg>, w: f32, t: Transfer, scale: f32) {
-    line(mut v, "name", t.item.title, 12.0, TEXT, p.text)
-    let part = if t.total is .Some(total) && total > 0 { t.received.to_f32() / total.to_f32() } else { 0.0 }
-    bar(mut v, p, "bar", part, ui.Size { w, h: 8.0 }, scale)
-    v.describe_range(part * 100.0, 0.0, 100.0)
-    line(mut v, "size", transfer_words(t), 12.0, TEXT, p.muted)
-}
-
-priv fn draw_tabs(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let area = v.style(ui.Style { pad: ui.Insets { left: MARGIN, top: 4.0, right: MARGIN, bottom: 0.0 } })
-    v.row("tabs", ui.Box { style: area, gap: 20.0, align: .Center, h: .Fixed { pt: 42.0 } }) { mut v =>
-        choice(mut v, p, "saved", "Saved files", .Tab, s.tab is .Saved, .TabChosen { tab: .Saved })
-        choice(mut v, p, "failed", if s.failed.is_empty() { "Failed" } else { "Failed (${s.failed.len()})" }, .Tab, s.tab is .Failed, .TabChosen { tab: .Failed })
-        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
-        match s.tab {
-            .Saved => {
-                draw_pager(s, p, mut v)
-                if !s.saved.is_empty() { button(mut v, p, "folder", "Open folder", .Plain, true, .FolderAsked) }
-            }
-            .Failed => if !s.failed.is_empty() { button(mut v, p, "retry", "Retry failed images", .Primary, s.phase is .Ended, .RetryAsked) }
-        }
-    }
-}
-
-/// Moves between the pages of saved files, and tells about new files that the open page does not show.
-priv fn draw_pager(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let unseen = s.unseen()
-    if s.pages() == 1 && unseen == 0 { return }
-    v.row("pager", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
-        button(mut v, p, "newest", if unseen > 0 { "$unseen new" } else { "Newest" }, if unseen > 0 { .Primary } else { .Quiet }, true, .NewestAsked)
-        button(mut v, p, "newer", "Newer", .Quiet, s.page > 0, .NewerAsked)
-        let words = v.style(ui.Style { font: ui.Font.aligned(13.0, TEXT, .Center), color: .Some(p.muted) })
-        v.text_box("range", page_words(s), .Hug, .Fixed { pt: 18.9 }, words)
-        button(mut v, p, "older", "Older", .Quiet, s.page + 1 < s.pages(), .OlderAsked)
-    }
-}
-
-/// The open tab's list. Only the rows near the visible area are drawn.
-priv fn draw_list(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let pane = if s.tab is .Saved { s.grid } else { s.failures }
-    v.row("files", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        if pane.built().end == 0 { draw_empty(s, p, mut v) } else {
-            draw_rows(pane, mut v, "list", ui.Insets { left: MARGIN, top: 0.0, right: MARGIN - TRACK_W, bottom: 0.0 }) { mut v, row =>
-                if s.tab is .Saved { draw_tiles(s, p, mut v, row) } else { draw_failure(p, mut v, row, s.failed[row].item.link, s.failed[row].reason) }
-            }
-        }
-        draw_track(pane, p, mut v)
-    }
-    if pane.slider().is_some() { draw_scrolling(mut v, .Files, pane, s.drag is .ListBar, if s.tab is .Saved { "List of saved files" } else { "List of failed images" }) }
 }
 
 /// Lets the wheel, the scroll bar and the keys move what `place` names. This makes it one more stop of the Tab key, so
@@ -636,13 +586,7 @@ priv fn draw_scrolling(mut v: ui.View<Msg>, place: Scroll, pane: Pane, is_draggi
 }
 
 priv fn scrolled(place: Scroll, by: ScrollMove) -> Msg {
-    if !(place is .Files) { return .Scraper(.Scrolled { place, by }) }
-    match by {
-        .By { dy } => .Scrolled { dy }
-        .To { offset } => .Dragged { to: offset }
-        .Step { step } => .Paged { step }
-        .End => .DragEnded
-    }
+    if place is .Files { tool } { .Files { tool, msg: .Scrolled { by } } } else { .Scraper(.Scrolled { place, by }) }
 }
 
 /// The built rows of a list, moved up as far as it is scrolled.
@@ -673,86 +617,5 @@ priv fn draw_track(pane: Pane, p: Palette, mut v: ui.View<Msg>) {
         v.spacer("above", .Fill, .Fixed { pt: slider.top })
         let style = v.style(ui.Style { focus_for: list, bg: .Some(ui.Color.over_srgb(p.page, p.blue, 0.5)) })
         v.rect("slider", ui.Box { style, w: .Fixed { pt: 5.0 }, h: .Fixed { pt: slider.h } })
-    }
-}
-
-/// Takes the list's place and id, so that the window knows the size before the first file arrives.
-priv fn draw_empty(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let text = match s.tab {
-        .Saved => if s.phase.is_active() { "Images appear here as soon as they are saved." } else { "Images that a run saves appear here." }
-        .Failed => "No image failed."
-    }
-    v.col("list", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        let style = v.style(ui.Style { font: ui.Font.aligned(13.0, TEXT, .Center), color: .Some(p.muted) })
-        if s.grid.h >= 40.0 { v.text_box("empty", text, .Hug, .Hug, style) }
-    }
-}
-
-/// One row of the grid.
-priv fn draw_tiles(s: State, p: Palette, mut v: ui.View<Msg>, row: u64) {
-    v.row_at("row", row, ui.Box { h: .Fixed { pt: s.grid.row_h }, gap: TILE_GAP, pad: ui.Insets { left: 0.0, top: TILE_GAP, right: 0.0, bottom: 0.0 } }) { mut v =>
-        for i in 0..COLUMNS {
-            if s.file_at(row * COLUMNS + i) is .Some(file) {
-                v.col_at("tile", file, ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v => draw_tile(s, p, mut v, file, s.saved[file - s.first_file]) }
-            } else {
-                v.col_at("gap", i, ui.Box { w: .Fill }) { mut _v => }
-            }
-        }
-    }
-}
-
-priv fn draw_tile(s: State, p: Palette, mut v: ui.View<Msg>, file: u64, f: SavedFile) {
-    let name = f.name
-    let h = s.grid.row_h - CAPTION_H - TILE_GAP
-    // The frame carries the focus ring, because it would cut the button's own.
-    let frame = v.style(ui.Style { focus_for: tile_id(s, file), clip_children: true })
-    v.stack("picture", ui.Box { style: frame, w: .Fill, h: .Fixed { pt: h } }) { mut v =>
-        let ground = v.style(ui.Style { font: HIDDEN, bg: .Some(p.panel), hover_bg: .Some(ui.Color.over_srgb(p.panel, p.text, 0.08)) })
-        v.button_box("open", "Open $name", .Fill, .Fill, ground, .OpenAsked { file })
-        if f.thumb is .Unreadable { v.describe(0, "No preview") }
-        for (key, step) in SCROLL_KEYS { v.on_key(key, ui.Mods {}, .Moved { file, step }) }
-        // The wheel stops at the innermost handler, so the tile passes it to the list itself.
-        v.on_input { move e =>
-            match e.kind {
-                .Focus => .Send(.Focused { file })
-                .Blur => .Send(.Blurred { file })
-                .Move => if s.hold_s < HOLD_S { .Send(.PointerMoved) } else { .Pass }
-                .Wheel { dy, .. } => .Send(.Scrolled { dy })
-                _ => .Pass
-            }
-        }
-        draw_face(p, mut v, ui.Size { w: h / 0.75, h }, f)
-    }
-    v.row("caption", ui.Box { gap: 4.0, align: .Center }) { mut v =>
-        v.col("words", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
-            line(mut v, "name", name, 12.0, TEXT, p.text)
-            line(mut v, "size", size_words(f.bytes), 12.0, TEXT, p.muted)
-        }
-        symbol_button(mut v, p, "show", "Show $name in its folder", "\u{e838}", .ShowAsked { file })
-    }
-}
-
-/// What a tile shows of its file: the picture, or that there is no preview.
-priv fn draw_face(p: Palette, mut v: ui.View<Msg>, size: ui.Size, f: SavedFile) {
-    match f.thumb {
-        .Shown { image } => {
-            v.image("image", size, image)
-            v.decorative()
-        }
-        .Unreadable => centered(mut v, "face") { mut v =>
-            symbol(mut v, "sign", "\u{e91b}", 24.0, p.muted)
-            let word = ink(mut v, 12.0, TEXT, p.muted)
-            v.text("words", "No preview", word)
-        }
-        .Unloaded | .Loading => {}
-    }
-}
-
-priv fn draw_failure(p: Palette, mut v: ui.View<Msg>, row: u64, link: str, reason: str) {
-    v.row_at("failure", row, ui.Box { h: .Fixed { pt: FAILURE_ROW_H }, gap: 12.0, align: .Center }) { mut v =>
-        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-            line(mut v, "link", link, 13.0, TEXT, p.text)
-            line(mut v, "reason", reason, 13.0, TEXT, p.danger)
-        }
     }
 }

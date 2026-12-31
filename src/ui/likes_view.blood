@@ -1,0 +1,171 @@
+/// Draws the X tool: the login and the choices, the run, and the files that it saves.
+namespace utils
+
+pub fn likes_link_id() -> ui.Id { tool_id().child("setup").child("go").child("link") }
+pub fn cookie_button_id() -> ui.Id { tool_id().child("setup").child("cookies").child("choose") }
+/// The choice for `n` files at the same time, or the first one when the settings do not offer `n`.
+pub fn likes_at_once_id(n: u64) -> ui.Id {
+    let at: u64 = 0
+    for i in 0..LIKES_AT_ONCE.len() { if LIKES_AT_ONCE[i] == n { at = i } }
+    panel_id().child("at_once").child("choices").child("choice").index(at).child("press")
+}
+
+/// What the settings offer. The settings file takes other numbers too, and then none of these is on.
+priv const LIKES_AT_ONCE: [u64; 5] = [1, 3, 5, 10, 16]
+priv const LIKES_LIMITS: [u64; 4] = [50, 100, 500, 1_000]
+priv const EXTRAS: [(str, Extra); 3] = [("Retweets", .Retweets), ("Quotes", .Quotes), ("Replies", .Replies)]
+
+priv const LIKES_FILES: GalleryWords = GalleryWords {
+    coming: "Files appear here as soon as they are saved."
+    none_saved: "Files that a run saves appear here."
+    none_failed: "No file failed."
+    failed_list: "List of failed files"
+    retry: "Retry failed files"
+}
+
+priv fn draw_likes(s: State, p: Palette, mut v: ui.View<Msg>) {
+    draw_likes_setup(s, p, mut v)
+    draw_likes_run(s, p, mut v)
+    draw_gallery(s.likes.files, p, mut v, LIKES_FILES, s.likes.phase.is_active(), s.likes.phase is .Ended, .Likes(.RetryAsked))
+}
+
+/// The id, the buttons for the run and the choices. A run hides the choices, because it no longer reads them, and
+/// leaves their room to the files.
+priv fn draw_likes_setup(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let l: view Likes = s.likes
+    let is_active = l.phase.is_active()
+    let area = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 10.0) })
+    v.col("setup", ui.Box { style: area, gap: 10.0 }) { mut v =>
+        v.row("go", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            if is_active {
+                line(mut v, "asked", "@${l.user}", 13.0, TEXT, p.text)
+                if l.phase is .Pausing | .Paused {
+                    button(mut v, p, "continue", "Continue", .Primary, !s.is_closing, .Likes(.ContinueAsked))
+                } else {
+                    button(mut v, p, "pause", "Pause", .Plain, l.phase is .Running, .Likes(.PauseAsked))
+                }
+                button(mut v, p, "stop", "Stop", .Plain, !(l.phase is .Stopping), .Likes(.StopAsked))
+            } else {
+                let spec = field_spec(mut v, p, 0.0, l.link, l.link_problem.is_some())
+                spec.w = .Fill
+                v.field("link", "Your X id, or the link to your likes", l.link, spec) { move text => .Likes(.LinkEdited { text }) }
+                v.on_key(.Enter, ui.Mods {}, .Likes(.StartAsked))
+                button(mut v, p, "start", "Start", .Primary, !s.is_closing, .Likes(.StartAsked))
+            }
+        }
+        if l.link_problem is .Some(problem) { draw_problem(p, mut v, "link_problem", problem) }
+        if !is_active { draw_likes_choices(l, p, mut v) }
+        draw_notice(s, p, mut v)
+    }
+}
+
+priv fn draw_likes_choices(l: Likes, p: Palette, mut v: ui.View<Msg>) {
+    let only_new = l.choices.only_new
+    v.row("scope", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        side_word(mut v, p, "likes")
+        choice(mut v, p, "full", "All", .Setting, !only_new, .Likes(.Chosen(.OnlyNew { is_on: false })))
+        choice(mut v, p, "only_new", "Only new", .Setting, only_new, .Likes(.Chosen(.OnlyNew { is_on: true })))
+        line(mut v, "meaning", scope_words(only_new), 13.0, TEXT, p.muted)
+    }
+    let file = l.choices.cookie_file
+    let (words, color) = if !file.is_empty() { (file.clone(), p.text) } else if l.needs_cookie_file { ("Choose the file first.", p.danger) } else { ("Not chosen yet. It holds your X login.", p.muted) }
+    draw_path(p, mut v, "cookies", "login", words, color, "Choose cookie file", .CookieFile)
+    draw_path(p, mut v, "folder", "save to", l.next_folder(), p.text, "Choose folder", .Folder)
+}
+
+/// One line for a path: what it is for, the path, and the button to choose another one.
+priv fn draw_path(p: Palette, mut v: ui.View<Msg>, key: str, title: str, path: str, color: ui.Color, label: str, what: LikesPath) {
+    v.row(key, ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        side_word(mut v, p, title)
+        line(mut v, "path", path, 13.0, TEXT, color)
+        button(mut v, p, "choose", label, .Plain, true, .Likes(.PickAsked { what }))
+    }
+}
+
+/// How the run goes: a title, totals, a bar and the files that download now.
+priv fn draw_likes_run(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let l: view Likes = s.likes
+    let w = std.num.max(s.tool_w() - 2.0 * MARGIN, 1.0)
+    let is_waiting = l.wait_left(s.now).is_some()
+    let area = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 10.0) })
+    v.col("run", ui.Box { style: area, gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { gap: 20.0, align: .Start }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                stamp(mut v, p, "title", likes_title(s), likes_color(l, is_waiting, p))
+                let detail = ink(mut v, 13.0, TEXT, p.muted)
+                v.text_box("detail", likes_detail(s), .Fill, .Hug, detail)
+                let reasons = skip_reasons(l)
+                if !reasons.is_empty() { line(mut v, "skips", "Skipped: $reasons", 13.0, TEXT, p.muted) }
+                if l.phase.is_active() || !l.files.saved.is_empty() { line(mut v, "folder", "${if l.phase.is_active() { "Saving to" } else { "Saved to" }} ${l.folder}", 13.0, TEXT, p.muted) }
+            }
+            draw_total(p, mut v, "saved", "saved", l.files.saved.len(), p.blue)
+            draw_total(p, mut v, "skipped", "skipped", l.skipped_total(), p.text)
+            draw_total(p, mut v, "failed", "failed", l.files.failed.len(), if l.files.failed.is_empty() { p.text } else { p.danger })
+        }
+        if l.phase.is_active() {
+            bar(mut v, p, "bar", if l.found == 0 { 0.0 } else { l.files.done().to_f32() / l.found.to_f32() }, ui.Size { w, h: 14.0 }, s.scale)
+            v.describe_range(l.files.done().to_f32(), 0.0, std.num.max(l.found, 1).to_f32())
+        }
+        // The places stay while files follow each other, and go when nothing will take them soon.
+        let is_resting = is_waiting || l.phase is .Paused
+        if !is_resting || l.files.transfers.any({ t => t.is_some() }) { draw_transfers(l.files, p, mut v, w, s.scale) }
+        if l.outcome is .Some(.Login { .. }) { draw_login_steps(p, mut v) }
+    }
+}
+
+priv fn likes_color(l: Likes, is_waiting: bool, p: Palette) -> ui.Color {
+    match l.outcome {
+        .Some(.Finished) => if l.files.failed.is_empty() { p.blue } else { p.warning }
+        .Some(.Stopped) => p.cyan
+        .Some(_) => p.danger
+        .None => if is_waiting || l.phase is .Paused { p.warning } else { p.blue }
+    }
+}
+
+/// What to do about a login that does not work.
+priv fn draw_login_steps(p: Palette, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { bg: .Some(p.panel), pad: ui.Insets.xy(16.0, 14.0) })
+    v.col("login", ui.Box { style: card, gap: 6.0 }) { mut v =>
+        let plain = ink(mut v, 13.0, TEXT, p.muted)
+        for i in 0..LOGIN_STEPS.len() {
+            v.row_at("step", i, ui.Box {}) { mut v =>
+                v.text_box("number", "${i + 1}.", .Fixed { pt: 24.0 }, .Hug, plain)
+                v.text_box("text", LOGIN_STEPS[i], .Fill, .Hug, plain)
+            }
+        }
+    }
+}
+
+/// The settings of this tool. Each choice counts at once.
+priv fn draw_likes_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let c: view LikesChoices = s.likes.choices
+    dialog(s, p, mut v, "X SETTINGS") { mut v =>
+        setting(p, mut v, "at_once", "Files at the same time", "Default: 5") { mut v =>
+            segments(mut v, p, "choices") { mut v =>
+                for i in 0..LIKES_AT_ONCE.len() { segment(mut v, p, i, "${LIKES_AT_ONCE[i]}", c.at_once == LIKES_AT_ONCE[i], .Likes(.Chosen(.AtOnce { n: LIKES_AT_ONCE[i] }))) }
+            }
+        }
+        setting(p, mut v, "limit", "New files in one run", "Default: no limit") { mut v =>
+            segments(mut v, p, "choices") { mut v =>
+                segment(mut v, p, 0, "No limit", c.most.is_none(), .Likes(.Chosen(.Most { n: .None })))
+                for i in 0..LIKES_LIMITS.len() { segment(mut v, p, i + 1, "${LIKES_LIMITS[i]}", c.most == .Some(LIKES_LIMITS[i]), .Likes(.Chosen(.Most { n: .Some(LIKES_LIMITS[i]) }))) }
+            }
+        }
+        setting(p, mut v, "naming", "Name files by", "Default: media id") { mut v =>
+            segments(mut v, p, "choices") { mut v =>
+                segment(mut v, p, 0, "Media id", c.naming is .MediaId, .Likes(.Chosen(.Naming { naming: .MediaId })))
+                segment(mut v, p, 1, "Tweet id", c.naming is .TweetId, .Likes(.Chosen(.Naming { naming: .TweetId })))
+            }
+        }
+        for (label, extra) in EXTRAS {
+            let is_on = match extra { .Retweets => c.include.retweets, .Quotes => c.include.quotes, .Replies => c.include.replies }
+            setting(p, mut v, label, "Save from liked ${std.text.ascii_lower_str(label)}", "Default: off") { mut v =>
+                segments(mut v, p, "choices") { mut v =>
+                    segment(mut v, p, 0, "Off", !is_on, .Likes(.Chosen(.Extra { extra, is_on: false })))
+                    segment(mut v, p, 1, "On", is_on, .Likes(.Chosen(.Extra { extra, is_on: true })))
+                }
+            }
+        }
+        line(mut v, "when", "Changes are saved at once and count from the next run.", 12.0, TEXT, p.muted)
+    }
+}

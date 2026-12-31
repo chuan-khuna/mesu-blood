@@ -1,0 +1,247 @@
+/// The X tool, as one value inside `State`: what the person chose, the run, and what came of it. It saves the photos
+/// and videos of the tweets that a person liked.
+namespace utils
+
+@derive(Copy, Eq, Show)
+pub enum LikesPhase {
+    /// No run. `Likes.outcome` tells how the last one went.
+    Idle
+    /// The run checks the login, or the last run makes room for this one.
+    Starting
+    Running
+    /// The run knows that it should pause, and has not paused yet.
+    Pausing
+    Paused
+    /// The run knows that it should stop, and has not ended yet.
+    Stopping
+    /// The run ended, and its task goes on: with failed files it waits for a retry.
+    Ended
+}
+
+/// Whether a run can still change files.
+pub fn LikesPhase.is_active(p: LikesPhase) -> bool { !(p is .Idle | .Ended) }
+
+/// What a run needs to start.
+@derive(Eq)
+pub struct LikesJob {
+    pub link: utils.x.LikesLink
+    pub settings: utils.x.Settings
+}
+
+/// A path that the person chooses in a dialog of Windows.
+@derive(Copy, Eq, Show)
+pub enum LikesPath {
+    CookieFile
+    Folder
+}
+
+pub struct Likes {
+    /// The X id or the link as it was typed.
+    pub link: str = ""
+    /// A sentence for the field, when Start cannot use what is in it.
+    pub link_problem: Option<str> = .None
+    pub choices: LikesChoices = LikesChoices {}
+    /// The folder `likes` beside the program.
+    pub usual_folder: str
+    /// Start was asked without a cookie file.
+    pub needs_cookie_file: bool = false
+
+    pub phase: LikesPhase = .Idle
+    /// The run to start when the last one's task has returned.
+    pub next_job: Option<LikesJob> = .None
+    pub outcome: Option<utils.x.Outcome> = .None
+    /// Whose likes the run saves.
+    pub user: str = ""
+    /// Where the run saves them.
+    pub folder: str = ""
+    /// When X accepts requests again. Seconds since 1970, UTC, like `State.now`.
+    pub waiting_until: Option<i64> = .None
+    pub found: u64 = 0
+    pub skipped: Vec<utils.x.SkipCount> = []
+    pub files: Gallery = Gallery { tool: .Likes }
+}
+
+pub enum LikesMsg {
+    // From the person.
+    LinkEdited { text: str }
+    Chosen { choice: LikesChoice }
+    PickAsked { what: LikesPath }
+    StartAsked
+    PauseAsked
+    ContinueAsked
+    StopAsked
+    RetryAsked
+
+    /// From the run. `utc_offset` is that of the local time on the day of the tweet, in seconds.
+    Run { event: utils.x.Event, utc_offset: i64 }
+    /// The run's task returned. It comes after the last `Run`.
+    RunReturned
+}
+
+/// Where the next run saves files.
+pub fn Likes.next_folder(l: Likes) -> str { if l.choices.folder.is_empty() { l.usual_folder.clone() } else { l.choices.folder.clone() } }
+
+pub fn Likes.skipped_total(l: Likes) -> u64 {
+    let total: u64 = 0
+    for c in l.skipped { total += c.count }
+    total
+}
+
+/// Seconds until X accepts requests again.
+pub fn Likes.wait_left(l: Likes, now: i64) -> Option<u64> {
+    if l.waiting_until is .Some(until) && until > now { .Some((until - now).to_u64()) } else { .None }
+}
+
+/// Takes in the settings file. What the person did before it was read stays.
+pub fn Likes.take_choices(mut l: Likes, move choices: LikesChoices) {
+    if l.link.is_empty() { l.link = choices.link.clone() }
+    l.choices = choices
+}
+
+pub fn State.update_likes(mut s: State, move msg: LikesMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .LinkEdited { text } => {
+            s.likes.link = text
+            s.likes.link_problem = .None
+        }
+        .Chosen { choice } => {
+            if choice is .CookieFile(_) { s.likes.needs_cookie_file = false }
+            s.likes.choices.take(choice)
+            s.asks.push(.RememberLikes { choice })
+        }
+        .PickAsked { what } => s.asks.push(.PickPath { what })
+        .StartAsked => s.start_likes(mut cmds)
+        .PauseAsked => {
+            if s.likes.phase is .Running {
+                s.likes.phase = .Pausing
+                s.asks.push(.TellLikes(.Pause))
+            }
+        }
+        .ContinueAsked => {
+            if s.likes.phase is .Pausing | .Paused {
+                s.likes.phase = .Running
+                s.asks.push(.TellLikes(.Continue))
+            }
+        }
+        .StopAsked => s.stop_likes()
+        .RetryAsked => {
+            if !(s.likes.phase is .Ended) || s.likes.files.failed.is_empty() { return }
+            s.likes.files.begin_retry()
+            s.likes.outcome = .None
+            s.likes.phase = .Running
+            s.asks.push(.TellLikes(.RetryFailed))
+        }
+        .Run { event, utc_offset } => {
+            // A run that makes room for the next one has nothing more to say.
+            if s.likes.next_job.is_none() { s.hear_likes(event, utc_offset, mut cmds) }
+        }
+        .RunReturned => {
+            s.likes.phase = .Idle
+            if s.is_closing { s.quit_when_over(mut cmds) } else if std.mem.take(mut s.likes.next_job) is .Some(job) { s.begin_likes(job) }
+        }
+    }
+}
+
+priv fn State.start_likes(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.likes.phase.is_active() || s.is_closing { return }
+    s.notice = .None
+    let c = s.likes.choices.clone()
+    s.likes.needs_cookie_file = c.cookie_file.is_empty()
+    let typed = s.likes.link.trim().clone()
+    let link = utils.x.LikesLink.parse(typed) catch {
+        e => {
+            s.likes.link_problem = .Some(if typed.is_empty() { "Type your X id, such as ada_l, or paste the link to your likes." } else { "$e" })
+            cmds.focus(likes_link_id())
+            return
+        }
+    }
+    s.likes.link_problem = .None
+    if s.likes.needs_cookie_file {
+        cmds.focus(cookie_button_id())
+        return
+    }
+    if c.link != typed {
+        s.likes.choices.link = typed.clone()
+        s.asks.push(.RememberLikes { choice: .Link { link: typed } })
+    }
+    let job = LikesJob {
+        link
+        settings: utils.x.Settings {
+            output_dir: s.likes.next_folder()
+            cookie_file: c.cookie_file
+            naming: c.naming
+            include: c.include
+            only_new: c.only_new
+            item_limit: c.most
+            max_downloads: c.at_once
+            query_ids: c.query_ids
+        }
+    }
+    if s.likes.phase is .Ended {
+        // The run still waits for a retry of its failed files.
+        s.asks.push(.TellLikes(.Stop))
+        s.likes.phase = .Starting
+        s.likes.next_job = .Some(job)
+    } else {
+        s.begin_likes(job)
+    }
+}
+
+priv fn State.begin_likes(mut s: State, move job: LikesJob) {
+    s.likes.files.begin(mut s.asks)
+    s.likes.skipped.clear()
+    s.likes.found = 0
+    s.likes.outcome = .None
+    s.likes.waiting_until = .None
+    s.likes.user = job.link.user().to_owned()
+    s.likes.folder = job.settings.output_dir.clone()
+    s.likes.phase = .Starting
+    s.asks.push(.StartLikes { job })
+}
+
+pub fn State.stop_likes(mut s: State) {
+    if s.likes.phase is .Idle | .Ended | .Stopping { return }
+    s.likes.phase = .Stopping
+    // Without a next run, the last one has `Command.Stop` already.
+    if s.likes.next_job.is_some() { s.likes.next_job = .None } else { s.asks.push(.TellLikes(.Stop)) }
+}
+
+/// Takes in what the run reports.
+priv fn State.hear_likes(mut s: State, event: utils.x.Event, utc_offset: i64, mut cmds: ui.Cmds<Msg>) {
+    if s.likes.phase is .Starting && !(event is .RunEnded(_)) { s.likes.phase = .Running }
+    match event {
+        .LoginChecked => {}
+        .ItemFound(_) => {
+            s.likes.found += 1
+            s.likes.waiting_until = .None
+        }
+        .ItemSkipped { reason, .. } => {
+            s.likes.waiting_until = .None
+            for c in mut s.likes.skipped { if c.reason == reason { c.count += 1; return } }
+            s.likes.skipped.push(utils.x.SkipCount { reason, count: 1 })
+        }
+        .FileStarted { item, received, total } => s.likes.files.put(Transfer { key: item.media_id.clone(), name: item.file_name.clone(), received, total })
+        .BytesReceived { media_id, received, total } => s.likes.files.progress(media_id, received, total)
+        .FileFinished { item, path, .. } => s.likes.files.add(item.media_id, SavedFile {
+            name: item.file_name.clone()
+            media: SavedMedia.check(path)
+            note: day_words(item.tweet_date, utc_offset)
+            kind: kind_word(item.kind)
+            about: about_words(item)
+        })
+        .FileFailed { failed } => s.likes.files.add_failed(failed.item.media_id, FailedLine {
+            name: failed.item.file_name.clone()
+            about: about_words(failed.item)
+            reason: failed.reason.clone()
+        })
+        .Waiting { until } => { s.likes.waiting_until = .Some(until) }
+        .Paused => { if s.likes.phase is .Pausing { s.likes.phase = .Paused } }
+        .RunEnded { summary } => {
+            s.likes.outcome = .Some(summary.outcome.clone())
+            s.likes.waiting_until = .None
+            s.likes.files.transfers.clear()
+            s.likes.phase = .Ended
+            s.quit_when_over(mut cmds)
+        }
+    }
+}

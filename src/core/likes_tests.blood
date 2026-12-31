@@ -1,0 +1,44 @@
+namespace utils
+
+test "the choices of the X tool have a table of their own, and the rest of the file stays" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("D:\\app")?
+        let path = settings_beside("D:\\app\\utils.exe")
+        assert load_likes_choices(path)? == LikesChoices {}
+        std.sys.Fs.write(path, std.bytes.of_str("# mine\nretries = 5\n"))?
+        let choices = [
+            LikesChoice.Link { link: "ada_l" }, .CookieFile { path: "D:\\private\\cookies \"1\".txt" }, .Folder { path: "D:\\liked" }, .OnlyNew { is_on: true },
+            .Naming { naming: .TweetId }, .Extra { extra: .Quotes, is_on: true }, .AtOnce { n: 16 }, .Most { n: .Some(100) },
+        ]
+        let wanted = LikesChoices {}
+        for choice in choices {
+            remember_likes(path, choice)?
+            wanted.take(choice)
+        }
+        assert load_likes_choices(path)? == wanted && wanted.include.quotes && !wanted.include.retweets
+        assert load_choices(path)?.retries == 5 && std.sys.Fs.read_text(path)?.starts_with("# mine\n")
+        remember_likes(path, .Most { n: .None })?
+        remember_likes(path, .Most { n: .None })?
+        assert load_likes_choices(path)?.most.is_none()
+    }
+}
+
+test "a path in the file starts from the folder of the file, and an empty one chooses nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("D:\\app")?
+        std.sys.Fs.write("D:\\app\\settings.toml", std.bytes.of_str("[x_likes]\ncookie_file = \"login.txt\"\noutput_dir = \"\"\n[x_likes.query_ids]\nLikes = \"abc\"\n"))?
+        let c = load_likes_choices("D:\\app\\settings.toml")?
+        assert c.cookie_file == "D:\\app\\login.txt" && c.folder.is_empty()
+        assert c.query_ids == [utils.x.QueryId { operation: "Likes", id: "abc" }]
+    }
+}
+
+test "a mistake in the table of the X tool is explained" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("D:\\app")?
+        for bad in ["x_likes = 1", "[x_likes]\nlink = 5", "[x_likes]\nnaming = \"name\"", "[x_likes]\nmax_downloads = 17", "[x_likes]\nitem_limit = 0", "[x_likes]\nonly_new = 1", "[x_likes]\nquery_ids = 1"] {
+            std.sys.Fs.write("D:\\app\\settings.toml", std.bytes.of_str(bad))?
+            assert (try load_likes_choices("D:\\app\\settings.toml")).is_err()
+        }
+    }
+}

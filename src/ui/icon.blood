@@ -1,50 +1,53 @@
-/// The icon of the app: a picture that falls apart into loose pixels. This is its only drawing. The title strip
-/// shows it, and `tools/icon.py` makes `assets/utils.ico` from it, for Explorer.
+/// The icon of the app: a tile for each tool, and one that falls into loose pixels. This is its only drawing. The
+/// title strip shows it, and `tools/icon.py` makes `assets/utils.ico` from it, for Explorer.
 namespace utils
 
 /// Sixteen rows of sixteen pixels. A letter is one of `ICON_COLORS`, and a dot is clear.
 pub const ICON: [str; 16] = [
     ".kkkkkkkkkkkkkk.",
     "kkkkkkkkkkkkkkkk",
-    "kkmmmmmmmmmmmmkk",
-    "kkmkkkkkkkkkkmkk",
-    "kkmkaakkkkkkkmkk",
-    "kkmkaakkkkhkkmkk",
-    "kkmkkkkkkhmhkmkk",
-    "kkmkkhkkhmmmhmkk",
-    "kkmkhmhhmmmmmmkk",
-    "kkmhmmmmmmmmmmkk",
-    "kkmmmlmmlmmlmmkk",
-    "kkmlmmlmkmmkmlkk",
-    "kklkmkmkklkmkkkk",
-    "kkkakkkkakkkkakk",
-    "kkkkkkakkkkakkkk",
+    "kkhhhhkhhhhhhhkk",
+    "kkmmmmkmmmmmmmkk",
+    "kkmmmmkmmmmmmmkk",
+    "kkmmmmkmmmmmmmkk",
+    "kkmmmmkkkkkkkkkk",
+    "kkmmmmkaaaaaaakk",
+    "kkmmmmkaaaaakakk",
+    "kkmmmmkaaakakakk",
+    "kkmmmmkaakakakkk",
+    "kkmmmmkakakakkkk",
+    "kkmmmmkakkkkkkak",
+    "kkllllkkkakkakkk",
+    "kkkkkkkkkkkkkkkk",
     ".kkkkkkkkkkkkkk.",
 ]
 
-/// The ground, the picture, its lit and its dark parts, and the loose pixels.
+/// The ground, the tiles, their lit and their dark edges, and the tile that falls apart.
 priv const ICON_COLORS: [(str, u32); 5] = [("k", 0x0b121c), ("m", 0x6ea8fe), ("h", 0xb8d4ff), ("l", 0x3f74c9), ("a", 0x5fd4e6)]
 
 /// The colour of a letter of `ICON`.
-priv fn icon_color(letter: u8) -> Option<u32> {
-    for (name, hex) in ICON_COLORS { if name.byte(0) == letter { return .Some(hex) } }
+priv fn icon_color(letter: u8) -> Option<ui.Color> {
+    for (name, hex) in ICON_COLORS { if name.byte(0) == letter { return .Some(rgb(hex)) } }
     .None
 }
 
 /// Draws the icon, `side` points wide. It says nothing to a screen reader.
-pub fn icon(mut v: ui.View<Msg>, key: str, side: f32) {
-    let dot = side / ICON.len().to_f32()
+pub fn icon(mut v: ui.View<Msg>, key: str, side: f32) { pixels(mut v, key, ICON, side) { letter => icon_color(letter) } }
+
+/// Draws rows of square pixels, `side` points wide. `color` gives nothing for a clear pixel.
+pub fn pixels(mut v: ui.View<Msg>, key: str, rows: [str], side: f32, color: |u8| -> Option<ui.Color>) {
+    let dot = side / rows.len().to_f32()
     v.canvas_static(key, ui.Size { w: side, h: side }) { mut c =>
-        for y in 0..ICON.len() {
-            let row = ICON[y]
+        for y in 0..rows.len() {
+            let row = rows[y]
             let middle = (y.to_f32() + 0.5) * dot
             let x: u64 = 0
             while x < row.len() {
                 // One line for neighbours of one colour, so that no seam shows between them.
                 let from = x
                 while x < row.len() && row.byte(x) == row.byte(from) { x += 1 }
-                if icon_color(row.byte(from)) is .Some(hex) {
-                    c.line(ui.canvas.Pt.new(from.to_f32() * dot, middle), ui.canvas.Pt.new(x.to_f32() * dot, middle), ui.canvas.StrokeStyle { width: dot, ink: rgb(hex) })
+                if color(row.byte(from)) is .Some(ink) {
+                    c.line(ui.canvas.Pt.new(from.to_f32() * dot, middle), ui.canvas.Pt.new(x.to_f32() * dot, middle), ui.canvas.StrokeStyle { width: dot, ink })
                 }
             }
         }
