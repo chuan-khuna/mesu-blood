@@ -1,0 +1,68 @@
+namespace utils.x
+
+/// The likes of one user. Only `LikesLink.parse` makes one, so a run never starts from a bad link.
+@derive(Eq)
+pub struct LikesLink {
+    priv user: str
+}
+
+/// Shows as a sentence that lists the supported forms.
+@derive(Eq)
+pub struct BadLink {
+    pub link: str
+}
+
+pub const SUPPORTED_LINKS: str = "https://x.com/<user>/likes or https://twitter.com/<user>/likes"
+
+priv const HOSTS: [str; 6] = ["x.com", "www.x.com", "mobile.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"]
+
+/// X's limit for a screen name.
+priv const MAX_USER_LEN: u64 = 15
+
+impl std.Show for BadLink {
+    fn show(e: BadLink, mut s: str) {
+        s.push("\"${e.link}\" is not an X id or a likes link. Use an id, such as ada_l, or $SUPPORTED_LINKS.")
+    }
+}
+
+/// The user's id: the name after the @, which X calls a screen name.
+pub fn LikesLink.user(link: LikesLink) -> view str { link.user }
+
+/// Reads what a person typed or pasted: an id, with or without its @, or a link. The scheme of a link may
+/// be absent, and a query is ignored.
+pub fn LikesLink.parse(text: str) -> LikesLink fails { BadLink } {
+    let link = text.trim()
+    let id: str = if link.starts_with("@") { link[1..].clone() } else { link.clone() }
+    if is_user(id) { return LikesLink { user: id } }
+    let rest = if link.starts_with("https://") {
+        link[8..]
+    } else if link.starts_with("http://") {
+        link[7..]
+    } else {
+        link[..]
+    }
+    let end = rest.find("?") ?? (rest.find("#") ?? rest.len())
+    let path: str = rest[..end].clone()
+    let parts = path.split("/")
+    let has_extra = parts.len() > 3 && !(parts.len() == 4 && parts[3].is_empty())
+    if parts.len() < 3 || has_extra || !is_host(parts[0]) || parts[2] != "likes" || !is_user(parts[1]) {
+        fail BadLink { link: link.clone() }
+    }
+    LikesLink { user: parts[1].clone() }
+}
+
+priv fn is_host(name: str) -> bool {
+    for h in HOSTS { if h == name { return true } }
+    false
+}
+
+/// `i` is the start of X's own pages, not a user.
+priv fn is_user(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_USER_LEN || name == "i" { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    true
+}

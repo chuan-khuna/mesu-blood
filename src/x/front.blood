@@ -1,0 +1,97 @@
+/// The front-end's side of a run: the commands it sends and the events it receives.
+namespace utils.x
+
+/// What the front-end wants the run to do now.
+@derive(Copy, Eq)
+priv enum Mode {
+    Going
+    Pausing
+    Stopping
+}
+
+@derive(Copy)
+priv struct Orders {
+    mode: Mode = .Going
+    /// `Command.RetryFailed` arrived and nothing has acted on it yet.
+    retry: bool = false
+}
+
+/// The end of a run that cannot go on.
+@derive(Eq)
+priv struct Halt {
+    outcome: Outcome
+}
+
+priv shareable service Front {
+    fn report(move event: Event);
+    /// Reports a number that a later report replaces, so it is dropped when the front-end is busy.
+    fn report_progress(move event: Event);
+    /// Reads the commands that arrived. After `Pause` it leaves the rest for `resume`.
+    fn mode() -> Mode;
+    /// Waits for the end of a pause. When no command can come any more, the run stops.
+    fn resume() -> Mode;
+    /// Whether to try the failed files again. Answers `true` once for each request.
+    fn takes_retry() -> bool;
+    /// Waits for `Command.RetryFailed`. Answers `false` when it cannot come any more.
+    fn waits_for_retry() -> bool;
+}
+
+priv layer LiveFront(commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>): Front {
+    let orders: std.sync.Shared<std.sync.Mutex<Orders>> = std.sync.Shared.new_mutex<Orders>(Orders {})
+
+    fn report(move event: Event) { let _ = events.send(move event) }
+    fn report_progress(move event: Event) { let _ = events.try_send(move event) }
+    fn mode() -> Mode {
+        std.sync.Shared.with_mutex(orders) { mut o =>
+            while o.mode == .Going && commands.try_recv() is .Ok(c) { o.follow(c) }
+            if std.tasks.scope_cancelled() { o.mode = .Stopping }
+            o.mode
+        }
+    }
+    fn resume() -> Mode {
+        loop {
+            let command = commands.recv() ?? .Stop
+            let mode = std.sync.Shared.with_mutex(orders) { mut o =>
+                o.follow(command)
+                o.mode
+            }
+            if mode != .Pausing { break mode }
+        }
+    }
+    fn takes_retry() -> bool {
+        std.sync.Shared.with_mutex(orders) { mut o => std.mem.replace(mut o.retry, false) }
+    }
+    fn waits_for_retry() -> bool {
+        while true {
+            let (mode, retry) = std.sync.Shared.with_mutex(orders) { mut o => (o.mode, std.mem.replace(mut o.retry, false)) }
+            if mode == .Stopping { return false }
+            if retry { return true }
+            let command = commands.recv() ?? .Stop
+            std.sync.Shared.with_mutex(orders) { mut o =>
+                o.follow(command)
+                // A pause that came too late for the run must not hold up the retry.
+                if command is .RetryFailed && o.mode == .Pausing { o.mode = .Going }
+            }
+        }
+        false
+    }
+}
+
+priv fn Orders.follow(mut o: Orders, command: Command) {
+    match command {
+        .Pause => o.mode = .Pausing
+        .Continue => o.mode = .Going
+        .Stop => o.mode = .Stopping
+        .RetryFailed => o.retry = true
+    }
+}
+
+/// Goes on at once, after a pause, or not at all, as the front-end wants. Call it when nothing downloads.
+priv fn checkpoint() needs { Front } fails { Halt } {
+    let mode = Front.mode()
+    if mode == .Pausing {
+        Front.report(.Paused)
+        mode = Front.resume()
+    }
+    if mode == .Stopping { fail Halt { outcome: .Stopped } }
+}

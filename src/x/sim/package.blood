@@ -1,0 +1,7 @@
+/// A made-up X for tests, so that no test needs a network or a login.
+Package {
+    name: "utils.x.sim"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

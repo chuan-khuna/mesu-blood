@@ -1,0 +1,225 @@
+/// The login, the cookies and the signature.
+namespace utils.x
+
+priv fn a_photo() -> utils.x.sim.Site { utils.x.sim.Site { likes: [[one_photo("1790000000000000001", "pic")]] } }
+
+test "without a login in the cookie file there is no request" {
+    provide { Machine, utils.x.sim.Web(a_photo()) } {
+        set_up()?
+        std.sys.Fs.remove(COOKIES)?
+        assert go_once(settings())?.summary.outcome == .Login(.Missing)
+        put(COOKIES, "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tFALSE\t0\tauth_token\tmade-up-login\n")?
+        assert go_once(settings())?.summary.outcome == .Login(.Missing)
+        put(COOKIES, cookie_text("made-up-login", START - 1))?
+        assert go_once(settings())?.summary.outcome == .Login(.Expired)
+        assert utils.x.sim.Control.seen().is_empty()
+    }
+}
+
+test "a login that X no longer knows stops the run at the first API request" {
+    provide { Machine, utils.x.sim.Web(a_photo()) } {
+        set_up()?
+        put(COOKIES, cookie_text("an-old-login", 0))?
+        let told = go_once(settings())?
+        assert told.events == [.RunEnded(RunSummary { outcome: .Login(.Rejected) })]
+        assert utils.x.sim.Control.seen().len() == 3
+    }
+}
+
+test "a rejected login and a locked account stop the run at once" {
+    let to_lock_page: utils.x.sim.Answer = .Status { code: 302, headers: [("location", "https://x.com/account/access")], body: "" }
+    let to_login: utils.x.sim.Answer = .Status { code: 302, headers: [("location", "https://x.com/i/flow/login")], body: "" }
+    // The API comes third, after the signing page and the script.
+    let cases: Vec<(str, utils.x.sim.Answer, LoginProblem, u64)> = [
+        ("x.com/i/jf/", utils.x.sim.status(403), .Rejected, 1)
+        ("x.com/i/jf/", to_lock_page, .AccountLocked, 1)
+        ("x.com/i/jf/", to_login, .Expired, 1)
+        ("/UserByScreenName?", utils.x.sim.rejected_login(), .Rejected, 3)
+        ("/UserByScreenName?", utils.x.sim.locked_account(), .AccountLocked, 3)
+    ]
+    for (url, answer, problem, requests) in cases {
+        provide { Machine, utils.x.sim.Web(utils.x.sim.Site { rules: [utils.x.sim.always(url, answer.clone())], ..a_photo() }) } {
+            set_up()?
+            assert go_once(settings())?.events == [.RunEnded(RunSummary { outcome: .Login(problem) })]
+            assert utils.x.sim.Control.seen().len() == requests
+        }
+    }
+}
+
+test "a signing page that X has moved is not taken for a login problem" {
+    let moved: utils.x.sim.Answer = .Status { code: 307, headers: [("location", "https://x.com/home")], body: "" }
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { rules: [utils.x.sim.always("x.com/i/jf/", moved)], ..a_photo() }) } {
+        set_up()?
+        assert go_once(settings())?.summary.outcome == .Broken {
+            step: "opening X's signing page"
+            detail: "X sent the request to another page. X may have changed its site."
+        }
+    }
+}
+
+test "an account that is locked between two pages gets no further request" {
+    let rules: Vec<utils.x.sim.Rule> = [utils.x.sim.Rule { url: "/Likes?", skip: 1, times: 9, answer: utils.x.sim.locked_account() }]
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { rules, ..a_photo() }) } {
+        set_up()?
+        let told = go_once(settings())?
+        assert told.summary.outcome == .Login(.AccountLocked)
+        assert told.summary.saved == 1
+        assert requests("/Likes?").len() == 2
+        let seen = utils.x.sim.Control.seen()
+        assert seen[seen.len() - 1].url.contains("/Likes?")
+    }
+}
+
+test "cookies go to x.com only" {
+    let site = utils.x.sim.Site { likes: two_pages() }
+    provide { Machine, utils.x.sim.Web(site) } {
+        set_up()?
+        let _ = go_once(settings())?
+        let others: u64 = 0
+        for s in utils.x.sim.Control.seen() {
+            // The client cannot unpack a compressed reply.
+            assert !s.headers.contains("accept-encoding")
+            if s.url.starts_with("https://x.com/") {
+                assert s.headers.get("cookie") == .Some("auth_token=made-up-login; ct0=made-up-csrf; lang=en")
+                continue
+            }
+            others += 1
+            assert s.url.starts_with("https://abs.twimg.com/") || s.url.starts_with("https://pbs.twimg.com/") || s.url.starts_with("https://video.twimg.com/")
+            for h in s.headers.entries() {
+                let value = std.text.from_utf8_lossy(h.value)
+                assert !std.text.eq_ignore_ascii_case(h.name, "cookie")
+                assert !value.contains("made-up")
+            }
+        }
+        assert others == 5
+    }
+}
+
+test "refreshed cookies are used and saved, and the rest of the file stays as it was" {
+    let fresh: utils.x.sim.Answer = .Headers { headers: [
+        ("set-cookie", "ct0=fresh-csrf; Max-Age=600; Expires=Thu, 28 May 2026 20:36:40 GMT; Path=/; Domain=.x.com; Secure; SameSite=Lax")
+        ("set-cookie", "guest_id=not-in-the-file; Path=/; Domain=.x.com; Secure")
+        ("set-cookie", "lang=; Max-Age=0; Path=/; Domain=.x.com")
+    ] }
+    let rules: Vec<utils.x.sim.Rule> = [utils.x.sim.always("x.com/i/jf/", fresh)]
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { rules, ..a_photo() }) } {
+        set_up()?
+        assert go_once(settings())?.summary.saved == 1
+        for s in requests("/graphql/") {
+            assert s.headers.get("x-csrf-token") == .Some("fresh-csrf")
+            assert s.headers.get("cookie") == .Some("auth_token=made-up-login; ct0=fresh-csrf; lang=en")
+        }
+        let old_line = "${START + 1_000_000}\tct0\tmade-up-csrf\r\n"
+        let new_line = "${START + 600}\tct0\tfresh-csrf\r\n"
+        assert std.sys.Fs.read_text(COOKIES)? == cookie_text("made-up-login", START + 1_000_000).replace(old_line, new_line)
+    }
+}
+
+test "requests are signed as gallery-dl and XClientTransaction sign them" {
+    for c in signature_cases() {
+        let site = utils.x.sim.Site { key: c.key.clone(), positions: c.indices.clone(), ..a_photo() }
+        provide { Machine, utils.x.sim.Web(site) } {
+            std.sys.Clock.Test.advance(std.time.seconds(c.now))
+            std.sys.Fs.make_dir_all("D:/me")?
+            put(COOKIES, cookie_text("made-up-login", 0))?
+            // The expected signatures are for this path.
+            let query_ids: Vec<QueryId> = [QueryId { operation: "UserByScreenName", id: "ck5KkZ8t5cOmoLssopN99Q" }]
+            assert go_once(Settings { query_ids, ..settings() })?.summary.saved == 1
+            let asked = requests("/i/api/graphql/ck5KkZ8t5cOmoLssopN99Q/UserByScreenName?")
+            assert asked[0].headers.get("x-client-transaction-id") == .Some(c.expected.clone())
+        }
+    }
+}
+
+test "signing data is used for up to 3 hours" {
+    // The second page waits 2 hours for X, and the third one 2 hours more.
+    let two_hours = START + 2 * 3600
+    let rules: Vec<utils.x.sim.Rule> = [
+        utils.x.sim.Rule { url: "page-2", answer: utils.x.sim.too_many_requests(.Some(two_hours)) }
+        utils.x.sim.Rule { url: "page-3", answer: utils.x.sim.too_many_requests(.Some(two_hours + 2 * 3600)) }
+    ]
+    let likes: Vec<Vec<str>> = [many_photos("a", 1), many_photos("b", 1), many_photos("c", 1)]
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes, rules }) } {
+        set_up()?
+        assert go_once(settings())?.summary.saved == 3
+        let homes = requests("x.com/i/jf/")
+        assert homes.len() == 2
+        assert homes[1].at > two_hours + 3600
+    }
+}
+
+test "settings replace an outdated query id" {
+    provide { Machine, utils.x.sim.Web(a_photo()) } {
+        set_up()?
+        let query_ids: Vec<QueryId> = [QueryId { operation: "Likes", id: "new-id_1" }]
+        assert go_once(Settings { query_ids, ..settings() })?.summary.saved == 1
+        assert requests("/i/api/graphql/new-id_1/Likes?").len() == 2
+        assert requests("/i/api/graphql/${user_operation().query_id}/UserByScreenName?").len() == 1
+    }
+}
+
+/// Every text in the messages of a run.
+priv fn all_text(told: Told) -> str {
+    let out = ""
+    for e in told.events {
+        match e {
+            .ItemFound { item } | .FileStarted { item, .. } => push_item(mut out, item)
+            .FileFinished { item, path, .. } => {
+                push_item(mut out, item)
+                out.push(path)
+            }
+            .ItemSkipped { tweet_id, item, .. } => {
+                out.push(tweet_id)
+                if item is .Some(i) { push_item(mut out, i) }
+            }
+            .BytesReceived { media_id, .. } => out.push(media_id)
+            .FileFailed { failed } => push_failure(mut out, failed)
+            .RunEnded { summary } => {
+                for f in summary.failed { push_failure(mut out, f) }
+                if summary.outcome is .Broken { step, detail } { out.push("$step $detail") }
+            }
+            .LoginChecked | .Waiting | .Paused => ()
+        }
+    }
+    out
+}
+
+priv fn push_item(mut out: str, i: Item) { out.push("${i.media_id} ${i.tweet_id} ${i.author} ${i.file_name}\n") }
+
+priv fn push_failure(mut out: str, f: FailedFile) {
+    push_item(mut out, f.item)
+    out.push(f.reason)
+}
+
+test "no cookie value reaches a message or another file" {
+    let fresh: utils.x.sim.Answer = .Headers { headers: [("set-cookie", "ct0=fresh-csrf; Path=/; Domain=.x.com; Secure")] }
+    // A server that repeats the request in its answer is the worst case.
+    let echo: utils.x.sim.Answer = .Status { code: 404, headers: [("content-type", "text/plain")], body: "auth_token=made-up-login; ct0=fresh-csrf" }
+    let api_echo = utils.x.sim.json(400, r#"{"errors":[{"code":1,"message":"auth_token=made-up-login; ct0=fresh-csrf"}]}"#)
+    let rules: Vec<utils.x.sim.Rule> = [
+        utils.x.sim.always("x.com/i/jf/", fresh)
+        utils.x.sim.always("/media/GbBb2", echo)
+        utils.x.sim.always("page-2", api_echo)
+    ]
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: two_pages(), rules }) } {
+        set_up()?
+        let told = go_once(settings())?
+        assert told.summary.outcome is .Broken
+        assert told.summary.failed.len() == 1
+        let text = all_text(told)
+        assert text.contains("GbBb2") && text.contains("HTTP 404") && text.contains("HTTP 400")
+        for e in std.sys.Fs.list(OUT)? { text.push(std.text.from_utf8_lossy(std.sys.Fs.read("$OUT/${e.name}")?)) }
+        assert text.contains("page-2")
+        for secret in ["made-up-login", "made-up-csrf", "fresh-csrf", "dark-theme-value", "long-gone"] { assert !text.contains(secret) }
+        assert std.sys.Fs.list("D:/me")?.len() == 1
+    }
+}
+
+test "an empty value from X does not wipe the login in the file" {
+    let rules: Vec<utils.x.sim.Rule> = [utils.x.sim.always("/Likes?", .Headers { headers: [("set-cookie", "auth_token=; Path=/; Domain=.x.com; Secure")] })]
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [[one_photo("1790000000000000001", "pic")]], rules }) } {
+        set_up()?
+        assert go_once(settings())?.summary.saved == 1
+        assert std.sys.Fs.read_text(COOKIES)? == cookie_text("made-up-login", START + 1_000_000)
+    }
+}

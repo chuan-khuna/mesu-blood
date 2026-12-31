@@ -1,0 +1,285 @@
+namespace utils.x
+
+/// Downloads the media of the likes at `link`, and answers how it went.
+///
+/// Reports every step on `events`, ending with `Event.RunEnded`. The caller must keep receiving, because
+/// a full channel makes the run wait. Close `commands` when there is nothing left to ask.
+pub fn run(
+    link: LikesLink,
+    settings: Settings,
+    commands: std.sync.Channel<Command>,
+    events: std.sync.Channel<Event>,
+) -> RunSummary needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let user = link.user().to_owned()
+    provide { LiveFront(commands, events) } {
+        // A dry run changes nothing, so it can go beside another run.
+        if settings.dry_run { return go(user, settings) }
+        match move lock_folder(settings.output_dir) {
+            .Ok(lock) => {
+                let summary = go(user, settings)
+                lock.release()
+                summary
+            }
+            .Err(halt) => {
+                let summary = RunSummary { outcome: halt.outcome.clone() }
+                Front.report(.RunEnded(summary.clone()))
+                summary
+            }
+        }
+    }
+}
+
+/// What a run knows and has done so far.
+priv struct Run {
+    user: str
+    settings: Settings
+    folder: Folder
+    /// The media ids that this run downloaded or tried to.
+    handled: Set<str> = Set.new()
+    saved: u64 = 0
+    skipped: Vec<SkipCount> = []
+    failed: Vec<Failure> = []
+    known_in_a_row: u64 = 0
+    /// How many of `handled` failed in an earlier run. The item limit does not count these.
+    tried_before: u64 = 0
+}
+
+priv struct Failure {
+    wanted: Wanted
+    reason: str
+}
+
+/// The new items of one page, and whether they are the last ones for this run.
+priv struct Choice {
+    wanted: Vec<Wanted> = []
+    end: Option<EarlyEnd> = .None
+}
+
+/// Why a run is finished before the end of the likes.
+@derive(Copy, Eq)
+priv enum EarlyEnd {
+    KnownItems
+    ItemLimit
+}
+
+priv fn lock_folder(path: str) -> Result<std.sys.Fs.Lock, Halt> needs { std.sys.Fs } {
+    let step = "locking the output folder"
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        match move std.sys.Fs.try_lock_path(in_folder(path, LOCK_NAME))? {
+            .Some(lock) => .Ok(lock)
+            .None => .Err(broken(step, "Another run is using this folder."))
+        }
+    } catch {
+        e => .Err(broken(step, "The folder could not be opened for writing: ${e.kind.message()}."))
+    }
+}
+
+/// The whole run, with the wait for `Command.RetryFailed` after it.
+priv fn go(user: str, settings: Settings) -> RunSummary needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Front } {
+    let run = Run { user: user.clone(), settings: settings.clone(), folder: Folder { path: "", names: Set.new(), history: read_history("") } }
+    let outcome: Outcome = try {
+        follow_likes(mut run)?
+        .Finished
+    } catch { Halt { outcome } => outcome.clone() }
+    loop {
+        let summary = RunSummary {
+            outcome: outcome.clone()
+            saved: run.saved
+            skipped: run.skipped.clone()
+            failed: [FailedFile { item: f.wanted.item.clone(), reason: f.reason.clone() } for f in run.failed]
+        }
+        Front.report(.RunEnded(summary.clone()))
+        if run.failed.is_empty() || outcome == .Stopped || !Front.waits_for_retry() { return summary }
+        try { retry_failures(mut run)? } catch { Halt { outcome: end } => outcome = end.clone() }
+    }
+}
+
+priv fn follow_likes(mut run: Run) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Front } fails { Halt } {
+    let session = open_session(run.settings)?
+    let found = ask(mut session, user_operation(), user_variables(run.user), { body => try read_user_id(body) })?
+    Front.report(.LoginChecked)
+    let user_id = found ?? fail broken("finding the user", "X shows no user with the name `${run.user}`.")
+    run.folder = read_folder(run.settings.output_dir)?
+    if !run.settings.dry_run { mend_history(run.folder) ?? fail unsaved_history() }
+
+    let earlier = choose_failures(mut run)?
+    run.tried_before = run.handled.len()
+    download_all(mut run, earlier)?
+
+    let last = read_position(run.folder.path, run.user)
+    // Known items say little on the page where the last run stopped, because that run saved them.
+    let continues = last.is_some()
+    let cursor: Option<str> = if last is .Some(p) { p.cursor.clone() } else { .None }
+    loop {
+        // The file names the page in progress, so it exists until a run reaches the end.
+        if !run.settings.dry_run { save_position(run.folder.path, run.user, Position { cursor: cursor.clone() })? }
+        let page = try { ask(mut session, likes_operation(), likes_variables(user_id, cursor), { body => try read_likes(body) })? } catch {
+            Halt { outcome } => {
+                // X may no longer accept an old place, but the same likes are still there from the top.
+                if !(outcome is .Broken { .. }) || !continues || cursor.is_none() { fail Halt { outcome: outcome.clone() } }
+                cursor = .None
+                continue
+            }
+        }
+        let choice = choose_from(mut run, page, !continues)?
+        download_all(mut run, choice.wanted)?
+        if Front.takes_retry() { retry_failures(mut run)? }
+
+        if choice.end == .Some(.ItemLimit) { return }
+        if choice.end == .Some(.KnownItems) || page.likes.is_empty() || page.next.is_none() || page.next == cursor { break }
+        cursor = page.next.clone()
+        continues = false
+    }
+    if !run.settings.dry_run { clear_position(run.folder.path, run.user)? }
+}
+
+/// Picks the items that an earlier run recorded as failed.
+priv fn choose_failures(mut run: Run) -> Vec<Wanted> needs { std.sys.Fs, Front } fails { Halt } {
+    let choice = Choice {}
+    for w in earlier_failures(run.folder.history, run.settings.naming) {
+        consider(mut run, mut choice, w.item, .Some(w.address.clone()), false)?
+    }
+    choice.wanted
+}
+
+/// Picks the new items of a page and reports the others. `counts_known` lets known items end the run.
+priv fn choose_from(mut run: Run, page: LikesPage, counts_known: bool) -> Choice needs { std.sys.Fs, Front } fails { Halt } {
+    let choice = Choice {}
+    for like in page.likes {
+        match like {
+            .Unusable { tweet_id, reason } => skip(mut run, reason, tweet_id, .None)
+            .Post { post } => {
+                if post.media.is_empty() { continue }
+                if left_out(post, run.settings.include) is .Some(reason) {
+                    skip(mut run, reason, post.tweet_id, .None)
+                    continue
+                }
+                for m in post.media {
+                    consider(mut run, mut choice, item_of(post, m, run.settings.naming), m.address, counts_known)?
+                    if run.settings.item_limit == .Some(run.handled.len() - run.tried_before) { choice.end = .Some(.ItemLimit) }
+                    if choice.end.is_some() { return choice }
+                }
+            }
+        }
+    }
+    choice
+}
+
+/// Adds one item to `choice` if it is new, and reports what it is.
+priv fn consider(
+    mut run: Run,
+    mut choice: Choice,
+    item: Item,
+    address: Option<str>,
+    counts_known: bool,
+) needs { std.sys.Fs, Front } fails { Halt } {
+    // The same video can be in several tweets, and one file is enough.
+    if run.handled.contains(item.media_id) { return }
+    if is_known(run, item, address)? {
+        skip(mut run, .AlreadySaved, item.tweet_id, .Some(item.clone()))
+        if counts_known { run.known_in_a_row += 1 }
+        if run.settings.only_new && run.known_in_a_row >= KNOWN_ITEMS_LIMIT { choice.end = .Some(.KnownItems) }
+        return
+    }
+    let best = address ?? {
+        skip(mut run, .UnavailableMedia, item.tweet_id, .Some(item.clone()))
+        return
+    }
+    run.known_in_a_row = 0
+    run.handled.insert(item.media_id.clone())
+    Front.report(.ItemFound(item.clone()))
+    choice.wanted.push(Wanted { item: item.clone(), address: best.clone() })
+}
+
+/// A file counts under either of its names, and gets a history record, so that it may move away later.
+priv fn is_known(run: Run, item: Item, address: Option<str>) -> bool needs { std.sys.Fs } fails { Halt } {
+    if has_file(run.folder.history, item.media_id) { return true }
+    for name in possible_names(item) {
+        if !run.folder.names.contains(name) { continue }
+        if !run.settings.dry_run {
+            let found = Wanted { item: item.clone(), address: address.clone() ?? "" }
+            found.item.file_name = name.clone()
+            append_record(run.folder.path, record_of(found, .Found)) ?? fail unsaved_history()
+        }
+        return true
+    }
+    false
+}
+
+priv fn skip(mut run: Run, reason: SkipReason, tweet_id: str, move item: Option<Item>) needs { Front } {
+    if run.skipped.find_index({ s => s.reason == reason }) is .Some(i) {
+        run.skipped[i].count += 1
+    } else {
+        run.skipped.push(SkipCount { reason, count: 1 })
+    }
+    Front.report(.ItemSkipped { reason, tweet_id: tweet_id.clone(), item })
+}
+
+priv fn retry_failures(mut run: Run) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Front } fails { Halt } {
+    download_all(mut run, [f.wanted.clone() for f in run.failed])?
+}
+
+/// Downloads several files at a time until all are saved or failed. After a pause it goes on with the
+/// unfinished ones.
+priv fn download_all(mut run: Run, wanted: Vec<Wanted>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Front } fails { Halt } {
+    if run.settings.dry_run { return }
+    let left = wanted.clone()
+    while !left.is_empty() {
+        checkpoint()?
+        let folder = run.folder.path.clone()
+        // Two records at once could mix in the file.
+        let history = std.sync.Mutex.new(())
+        defer { let _ = std.sync.Mutex.into_inner(move history) }
+        let endings = std.tasks.for_n_bounded(left.len(), run.settings.max_downloads, { i =>
+            let ending = download(folder, left[i])
+            let is_recorded = history.with { _ => record_ending(folder, left[i], ending) }
+            if is_recorded { report_ending(folder, left[i], ending) }
+            (ending, is_recorded)
+        })
+        let unfinished: Vec<Wanted> = []
+        let all_recorded = true
+        for i in 0..endings.len() {
+            run.settle(left[i], endings[i].0, mut unfinished)
+            if !endings[i].1 { all_recorded = false }
+        }
+        if !all_recorded { fail unsaved_history() }
+        left = unfinished
+    }
+}
+
+priv fn Run.settle(mut run: Run, wanted: Wanted, ending: Ending, mut unfinished: Vec<Wanted>) {
+    if ending is .Interrupted {
+        unfinished.push(wanted.clone())
+        return
+    }
+    // The item may be here for the second time, after `Command.RetryFailed`.
+    run.failed.retain({ f => f.wanted.item.media_id != wanted.item.media_id })
+    match ending {
+        .Failed { reason } => run.failed.push(Failure { wanted: wanted.clone(), reason: reason.clone() })
+        _ => run.saved += 1
+    }
+}
+
+/// Answers `false` when the history file cannot be written.
+priv fn record_ending(folder: str, wanted: Wanted, ending: Ending) -> bool needs { std.sys.Fs } {
+    let fate: Fate = match ending {
+        .Saved => .Saved
+        .Failed { reason } => .Failed(reason.clone())
+        .Interrupted => return true
+    }
+    (try append_record(folder, record_of(wanted, fate))).is_ok()
+}
+
+priv fn report_ending(folder: str, wanted: Wanted, ending: Ending) needs { Front } {
+    let item = wanted.item.clone()
+    match ending {
+        .Saved { bytes } => Front.report(.FileFinished { item, path: in_folder(folder, wanted.item.file_name), bytes })
+        .Failed { reason } => Front.report(.FileFailed(FailedFile { item, reason: reason.clone() }))
+        .Interrupted => ()
+    }
+}
+
+priv fn unsaved_history() -> Halt {
+    broken("saving the history", "The file $HISTORY_FILE could not be written. Check the free space and the permissions of the folder.")
+}

@@ -1,0 +1,252 @@
+/// The `x-client-transaction-id` header, which X expects on every API request.
+///
+/// Based on XClientTransaction 1.0.3 by Sarabjit Dhiman (MIT, see `NOTICE.md`).
+namespace utils.x
+
+/// Something that the program needs is not where X used to put it.
+@derive(Eq)
+priv struct MissingField {
+    field: str
+}
+
+/// What X's signing page and its `ondemand.s` script give for signing.
+priv struct Signer {
+    key: Vec<u8>
+    animation: str
+    /// Seconds since 1970, UTC.
+    made_at: i64
+}
+
+/// X counts the seconds in a signature from here.
+priv const SIGNING_EPOCH: i64 = 1_682_924_400
+priv const SIGNING_WORD: str = "obfiowerehiring"
+priv const SIGNING_END: u8 = 3
+/// The length of the page's loading animation, in milliseconds.
+priv const ANIMATION_TIME: f64 = 4096.0
+
+/// The address of the script that says which key bytes to use. The signing page holds one map from number
+/// to script name and one from number to script hash. Older pages map the name to the hash.
+priv fn signing_script(home: str) -> str fails { MissingField } {
+    let missing = MissingField { field: "ondemand.s script" }
+    let name = home.find("ondemand.s\"") ?? fail missing.clone()
+    let after = name + "ondemand.s\"".len()
+    let hash = if after < home.len() && home.byte(after) == ':' {
+        hex_text(home, after + 2)
+    } else {
+        // `...,20113:"ondemand.s"`: the number stands before the colon and the quote.
+        let end = if name >= 2 { name - 2 } else { 0 }
+        let start = end
+        while start > 0 && is_digit(home.byte(start - 1)) { start -= 1 }
+        let entry = "${home[start..end]}:\""
+        hash_of_chunk(home, entry)
+    }
+    if hash.is_empty() { fail missing }
+    "https://abs.twimg.com/responsive-web/client-web/ondemand.s.${hash}a.js"
+}
+
+/// The first value of the map entry `entry` that is a hash, because the same number also has a name.
+priv fn hash_of_chunk(home: str, entry: str) -> str {
+    let at: u64 = 0
+    while (try home.find_from(entry, at)).ok() is .Some(found) {
+        at = found + entry.len()
+        let hash = hex_text(home, at)
+        let end = at + hash.len()
+        let whole = found == 0 || !is_digit(home.byte(found - 1))
+        if whole && !hash.is_empty() && end < home.len() && home.byte(end) == '"' { return hash }
+    }
+    ""
+}
+
+/// Reads the key, the animations and the key positions, and computes the animation key from them.
+priv fn read_signer(home: str, script: str, now: i64) -> Signer fails { MissingField } {
+    let key = site_key(home)?
+    let positions = key_positions(script)
+    // The page uses about 4 positions. More than 16 could overflow the product.
+    if positions.len() < 2 || positions.len() > 16 || key.len() < 6 || positions.any({ p => p >= key.len() }) {
+        fail MissingField { field: "key positions" }
+    }
+    let row = (key[positions[0]] % 16).to_u64()
+    let product: u64 = 1
+    for p in positions.view_of()[1..] { product *= (key[p] % 16).to_u64() }
+    // The page rounds the time to 10 milliseconds, and rounds halves up.
+    let time = ((product + 5) / 10 * 10).to_f64() / ANIMATION_TIME
+    let numbers = animation_row(home, (key[5] % 4).to_u64(), row)?
+    Signer { animation: animation_key(numbers, time), key, made_at: now }
+}
+
+/// The header for one request. `mask` is a random byte.
+priv fn sign(signer: Signer, method: str, path: str, now: i64, mask: u8) -> str {
+    let seconds = (now - SIGNING_EPOCH).to_u32()
+    let hash = std.crypto.Sha256.new()
+    hash.update("$method!$path!$seconds$SIGNING_WORD${signer.animation}")
+    let digest = hash.finish()
+    let plain = std.bytes.Bytes.new()
+    plain.push_byte(0)
+    plain.push_bytes(signer.key)
+    plain.push_u32_le(seconds)
+    plain.push_bytes(digest[..16])
+    plain.push_byte(SIGNING_END)
+    let masked: Vec<u8> = [b ^ mask for b in plain.view_of()]
+    std.enc.base64_str(masked, .StandardNoPad)
+}
+
+/// `<meta name="twitter-site-verification" content="...">`, decoded.
+priv fn site_key(home: str) -> Vec<u8> fails { MissingField } {
+    let missing = MissingField { field: "twitter-site-verification" }
+    let name = home.find("twitter-site-verification") ?? fail missing.clone()
+    let open = name
+    while open > 0 && home.byte(open) != '<' { open -= 1 }
+    let close = home.find_from(">", name) ?? home.len()
+    let text = attribute(home[open..close], "content") ?? fail missing.clone()
+    std.enc.base64_decode_vec_with(text, .Standard, .Lenient) ?? fail missing
+}
+
+/// Every `n` of the script's `(x[n], 16)`, in order.
+priv fn key_positions(script: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let at: u64 = 0
+    while (try script.find_from("[", at)).ok() is .Some(open) {
+        at = open + 1
+        let end = at
+        while end < script.len() && is_digit(script.byte(end)) { end += 1 }
+        if end == at || end > at + 2 || open < 2 || script.byte(open - 2) != '(' { continue }
+        if !script[end..].starts_with("],") { continue }
+        let base = end + 2
+        while base < script.len() && script.byte(base) == ' ' { base += 1 }
+        if script[base..].starts_with("16)") { found.push(std.num.parse_u64(script[at..end]) ?? 0) }
+    }
+    found
+}
+
+/// The numbers of one row of animation `index`: a colour, a colour, a rotation and an easing curve.
+priv fn animation_row(home: str, index: u64, row: u64) -> Vec<f64> fails { MissingField } {
+    let missing = MissingField { field: "loading-x-anim-$index" }
+    let start = home.find("id=\"loading-x-anim-$index\"") ?? fail missing.clone()
+    let end = home.find_from("</svg>", start) ?? fail missing.clone()
+    let drawing: str = home[start..end].clone()
+    let paths = drawing.split("<path")
+    if paths.len() < 3 { fail missing }
+    let shape = attribute(paths[2], "d") ?? fail missing.clone()
+    // The first `C` ends the start point, and each following one ends a row.
+    let rows = shape.split("C")
+    if row + 1 >= rows.len() { fail missing }
+    let numbers = numbers_in(rows[row + 1])
+    if numbers.len() < 11 { fail missing }
+    numbers
+}
+
+/// Plays the animation until `time`, a share of its length, and writes the colour and rotation of that
+/// moment as hexadecimal digits.
+priv fn animation_key(numbers: Vec<f64>, time: f64) -> str {
+    let curve: Vec<f64> = []
+    for i in 7..numbers.len() {
+        let low: f64 = if i % 2 == 0 { -1.0 } else { 0.0 }
+        curve.push(two_decimals(numbers[i] * (1.0 - low) / 255.0 + low))
+    }
+    let progress = ease(curve, time)
+    let out = ""
+    for i in 0..3 {
+        let shade = between(numbers[i], numbers[i + 3], progress).clamp(0.0, 255.0).round_ties_even()
+        push_hex_number(mut out, shade)
+    }
+    let turn = (numbers[6] * 300.0 / 255.0 + 60.0).floor()
+    let angle = between(0.0, turn, progress) * (std.f64.PI / 180.0)
+    for x in [angle.cos(), angle.sin(), angle.sin(), angle.cos()] { push_hex_number(mut out, two_decimals(x).abs()) }
+    out.push("00")
+    out
+}
+
+priv fn between(from: f64, to: f64, share: f64) -> f64 { from * (1.0 - share) + to * share }
+
+/// Python's `round(x, 2)`, except when `x` is within about 1e-16 of the middle between two steps, where
+/// the multiplication can round first. No easing value, which is a whole number divided by 255, is there.
+priv fn two_decimals(x: f64) -> f64 { (x * 100.0).round_ties_even() / 100.0 }
+
+/// How far a CSS `cubic-bezier` animation is at `time`. X's page searches for the point in this way, so
+/// the result has the same small error.
+priv fn ease(curve: Vec<f64>, time: f64) -> f64 {
+    let (x1, y1, x2, y2) = (curve[0], curve[1], curve[2], curve[3])
+    if time <= 0.0 {
+        let slope = if x1 > 0.0 {
+            y1 / x1
+        } else if y1 == 0.0 && x2 > 0.0 {
+            y2 / x2
+        } else {
+            0.0
+        }
+        return slope * time
+    }
+    if time >= 1.0 {
+        let slope = if x2 < 1.0 {
+            (y2 - 1.0) / (x2 - 1.0)
+        } else if x2 == 1.0 && x1 < 1.0 {
+            (y1 - 1.0) / (x1 - 1.0)
+        } else {
+            0.0
+        }
+        return 1.0 + slope * (time - 1.0)
+    }
+    let start: f64 = 0.0
+    let end: f64 = 1.0
+    let middle: f64 = 0.0
+    while start < end {
+        middle = (start + end) / 2.0
+        let x = bezier(x1, x2, middle)
+        if (time - x).abs() < 0.00001 { break }
+        if x < time { start = middle } else { end = middle }
+    }
+    bezier(y1, y2, middle)
+}
+
+priv fn bezier(a: f64, b: f64, m: f64) -> f64 {
+    3.0 * a * (1.0 - m) * (1.0 - m) * m + 3.0 * b * (1.0 - m) * m * m + m * m * m
+}
+
+/// Appends `x` in hexadecimal without its point, as in JavaScript's `x.toString(16)`.
+priv fn push_hex_number(mut out: str, x: f64) {
+    let whole = x.floor()
+    let rest = x - whole
+    let digits: Vec<u8> = []
+    let left = whole.to_u64()
+    while left > 0 {
+        digits.push(std.enc.hex_digit_lower(left % 16))
+        left /= 16
+    }
+    if digits.is_empty() { digits.push('0') }
+    digits.reverse()
+    while rest > 0.0 {
+        rest *= 16.0
+        digits.push(std.enc.hex_digit_lower(rest.to_u64()))
+        rest -= rest.floor()
+    }
+    out.push(std.text.from_utf8_lossy(digits))
+}
+
+/// The value of `name="..."` in an HTML tag.
+priv fn attribute(tag: str, name: str) -> Option<str> {
+    let start = tag.find(" $name=\"") ?? return .None
+    let from = start + name.len() + 3
+    let end = tag.find_from("\"", from) ?? return .None
+    .Some(tag[from..end].clone())
+}
+
+/// Every run of digits. A sign is not part of a number here, as in X's page.
+priv fn numbers_in(text: str) -> Vec<f64> {
+    let found: Vec<f64> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at
+        while end < text.len() && is_digit(text.byte(end)) { end += 1 }
+        if end > at { found.push(std.num.parse_f64(text[at..end]) ?? 0.0) }
+        at = end + 1
+    }
+    found
+}
+
+priv fn hex_text(text: str, from: u64) -> str {
+    let end = from
+    while end < text.len() && std.enc.hex_nibble(text.byte(end)).is_some() { end += 1 }
+    if end > from { text[from..end].clone() } else { "" }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }

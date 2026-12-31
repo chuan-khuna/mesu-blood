@@ -1,0 +1,260 @@
+/// X's replies, read into the few facts that the program needs. Everything else in them is ignored, so
+/// only a change to one of these fields can break a run.
+namespace utils.x
+
+/// One page of the likes, from the newest like to the oldest.
+priv struct LikesPage {
+    likes: Vec<Like>
+    /// The position of the next page.
+    next: Option<str>
+    /// The field that the first unreadable tweet lacks.
+    lacks: Option<str> = .None
+}
+
+priv enum Like {
+    Post { post: Post }
+    /// An ad, or a tweet that is no longer there or cannot be read.
+    Unusable { tweet_id: str, reason: SkipReason }
+}
+
+/// The media of one author's tweet. A tweet that quotes another one gives two of these.
+priv struct Post {
+    tweet_id: str
+    author: str
+    /// What stands between the author's own tweet and this one. The run needs all of these to be included.
+    relations: Vec<SkipReason>
+    media: Vec<Media>
+}
+
+priv struct Media {
+    id: str
+    number: u64
+    kind: MediaKind
+    extension: str
+    /// Where to download the best copy. `None` when X no longer has it.
+    address: Option<str>
+}
+
+/// X can send errors with any status, and also next to usable data.
+priv struct ApiError {
+    code: i64
+    message: str
+}
+
+priv fn read_errors(body: str) -> Vec<ApiError> fails { std.json.Bad } {
+    let found: Vec<ApiError> = []
+    let list = std.json.Cursor.new(body).opt_field("errors")? ?? return found
+    while list.next_elem()? is .Some(e) {
+        found.push(ApiError { code: e.i64_or("code", 0)?, message: e.str_or("message", "")? })
+    }
+    found
+}
+
+priv fn has_data(body: str) -> bool fails { std.json.Bad } {
+    let data = std.json.Cursor.new(body).opt_field("data")? ?? return false
+    data.next_field()?.is_some()
+}
+
+/// The user's id in a `UserByScreenName` reply. `None` when X knows no such user.
+priv fn read_user_id(body: str) -> Option<str> fails { MissingField } {
+    try {
+        let user = dig(std.json.Cursor.new(body), ["data", "user", "result"])? ?? return .None
+        if user.str_or("__typename", "")? == "UserUnavailable" { return .None }
+        .Some(required(user, "rest_id")?)
+    } catch {
+        std.json.Bad { .. } => fail MissingField { field: "valid JSON" }
+        MissingField { field } => fail MissingField { field }
+    }
+}
+
+priv fn read_likes(body: str) -> LikesPage fails { MissingField } {
+    try { read_instructions(std.json.Cursor.new(body))? } catch {
+        std.json.Bad { .. } => fail MissingField { field: "valid JSON" }
+        MissingField { field } => fail MissingField { field }
+    }
+}
+
+priv fn read_instructions(reply: std.json.Cursor) -> LikesPage fails { MissingField, std.json.Bad } {
+    let page = LikesPage { likes: [], next: .None }
+    let instructions = dig(reply, ["data", "user", "result", "timeline", "timeline", "instructions"])?
+        ?? fail MissingField { field: "timeline.instructions" }
+    while instructions.next_elem()? is .Some(instruction) {
+        if instruction.opt_field("entries")? is .Some(list) {
+            let entries = list
+            while entries.next_elem()? is .Some(e) { read_entry(mut page, e)? }
+        }
+        if instruction.opt_field("moduleItems")? is .Some(list) {
+            let items = list
+            while items.next_elem()? is .Some(i) { read_item(mut page, required(i, "entryId")?, i.opt_field("item")?) }
+        }
+    }
+    // One odd tweet is not worth a run. When no tweet can be read, X has changed its site.
+    let has_post = page.likes.any { like => like is .Post(_) }
+    if page.lacks is .Some(field) && !has_post { fail MissingField { field: field.clone() } }
+    page
+}
+
+/// The start of `entryId` tells what an entry holds. An unknown one, such as a list of users to follow,
+/// has no liked tweet.
+priv fn read_entry(mut page: LikesPage, entry: std.json.Cursor) fails { MissingField, std.json.Bad } {
+    let id = required(entry, "entryId")?
+    let content = entry.opt_field("content")?
+    if id.starts_with("cursor-bottom-") {
+        let c = content ?? fail MissingField { field: "content" }
+        page.next = .Some(required(c, "value")?)
+    } else if id.starts_with("tombstone-") {
+        page.likes.push(.Unusable { tweet_id: after_last(id, "-"), reason: .RemovedTweet })
+    } else if id.starts_with("tweet-") {
+        read_item(mut page, id, content)
+    } else if id.starts_with("profile-grid-") || id.starts_with("profile-conversation-") {
+        let c = content ?? fail MissingField { field: "content" }
+        let items = c.opt_field("items")? ?? fail MissingField { field: "content.items" }
+        while items.next_elem()? is .Some(i) { read_item(mut page, required(i, "entryId")?, i.opt_field("item")?) }
+    }
+}
+
+/// `holder` is the object around `itemContent`.
+priv fn read_item(mut page: LikesPage, entry_id: str, holder: Option<std.json.Cursor>) {
+    let lacks = try {
+        read_content(mut page, entry_id, holder)?
+        return
+    } catch {
+        std.json.Bad { .. } => "valid JSON"
+        MissingField { field } => field.clone()
+    }
+    if page.lacks.is_none() { page.lacks = .Some(lacks) }
+    page.likes.push(.Unusable { tweet_id: after_last(entry_id, "-"), reason: .UnreadableTweet })
+}
+
+priv fn read_content(mut page: LikesPage, entry_id: str, holder: Option<std.json.Cursor>) fails { MissingField, std.json.Bad } {
+    let around = holder ?? fail MissingField { field: "item" }
+    let content = around.opt_field("itemContent")? ?? fail MissingField { field: "itemContent" }
+    let tweet = dig(content, ["tweet_results", "result"])?
+    if content.opt_field("promotedMetadata")?.is_some() {
+        page.likes.push(.Unusable { tweet_id: tweet_id_of(tweet)? ?? after_last(entry_id, "-"), reason: .Ad })
+        return
+    }
+    if tweet is .Some(t) && read_tweet(mut page, t)? { return }
+    page.likes.push(.Unusable { tweet_id: after_last(entry_id, "-"), reason: .RemovedTweet })
+}
+
+priv fn tweet_id_of(tweet: Option<std.json.Cursor>) -> Option<str> fails { std.json.Bad } {
+    let t = tweet ?? return .None
+    t.opt_str("rest_id")?
+}
+
+/// Adds the posts of one tweet. Answers `false` when only a note about its removal is left.
+priv fn read_tweet(mut page: LikesPage, result: std.json.Cursor) -> bool fails { MissingField, std.json.Bad } {
+    let outer = present(result)? ?? return false
+    let id = required(outer, "rest_id")?
+    let outer_facts = outer.opt_field("legacy")? ?? fail MissingField { field: "legacy" }
+    // A retweet has no media itself. It holds the whole original tweet.
+    let original = dig(outer_facts, ["retweeted_status_result", "result"])?
+    let relations: Vec<SkipReason> = []
+    if original.is_some() || outer_facts.opt_str("retweeted_status_id_str")?.is_some() {
+        relations.push(.Retweet)
+    } else if outer_facts.opt_str("in_reply_to_user_id_str")?.is_some() {
+        relations.push(.Reply)
+    }
+    let tweet = present(original ?? outer)? ?? return false
+    page.likes.push(.Post { post: post_of(tweet, id, relations)? })
+    if dig(tweet, ["quoted_status_result", "result"])? is .Some(q) && present(q)? is .Some(quoted) {
+        relations.push(.Quote)
+        page.likes.push(.Post { post: post_of(quoted, required(quoted, "rest_id")?, relations)? })
+    }
+    true
+}
+
+/// The tweet inside `result`, which X wraps when it limits who may reply. `None` when it was removed.
+priv fn present(result: std.json.Cursor) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let kind = result.str_or("__typename", "Tweet")?
+    if kind == "TweetTombstone" || kind == "TweetUnavailable" { return .None }
+    .Some(result.opt_field("tweet")? ?? result)
+}
+
+priv fn post_of(tweet: std.json.Cursor, tweet_id: str, relations: Vec<SkipReason>) -> Post fails { MissingField, std.json.Bad } {
+    let legacy = tweet.opt_field("legacy")? ?? fail MissingField { field: "legacy" }
+    Post { tweet_id: tweet_id.clone(), author: author_of(tweet)?, relations: relations.clone(), media: read_media(legacy)? }
+}
+
+/// X is moving the user's fields from `legacy` to `core`.
+priv fn author_of(tweet: std.json.Cursor) -> str fails { MissingField, std.json.Bad } {
+    let user = dig(tweet, ["core", "user_results", "result"])? ?? fail MissingField { field: "core.user_results" }
+    for place in ["core", "legacy"] {
+        if user.opt_field(place)? is .Some(facts) && facts.opt_str("screen_name")? is .Some(name) { return name.clone() }
+    }
+    fail MissingField { field: "screen_name" }
+}
+
+priv fn read_media(legacy: std.json.Cursor) -> Vec<Media> fails { MissingField, std.json.Bad } {
+    let found: Vec<Media> = []
+    let list = dig(legacy, ["extended_entities", "media"])? ?? return found
+    while list.next_elem()? is .Some(m) {
+        let lost = dig(m, ["ext_media_availability", "status"])? is .Some(s) && s.as_str()? == "Unavailable"
+        let number = found.len() + 1
+        found.push(if m.opt_field("video_info")? is .Some(info) {
+            let kind: MediaKind = if m.str_or("type", "")? == "animated_gif" { .Gif } else { .Video }
+            let best = best_variant(info)?
+            // Without an MP4 there is still a name for the item, from its still image.
+            let named = best.clone() ?? required(m, "media_url_https")?
+            Media { id: stem_of(named), number, kind, extension: "mp4", address: if lost { .None } else { best } }
+        } else {
+            let url = required(m, "media_url_https")?
+            let extension = extension_of(url)
+            if extension.is_empty() { fail MissingField { field: "media_url_https" } }
+            let base = url[..url.len() - extension.len() - 1]
+            let address = "$base?format=$extension&name=$BEST_SIZE"
+            Media { id: stem_of(url), number, kind: .Photo, extension, address: if lost { .None } else { .Some(address) } }
+        })
+    }
+    found
+}
+
+/// The address of the MP4 with the highest bitrate. A GIF has one, with bitrate 0.
+priv fn best_variant(info: std.json.Cursor) -> Option<str> fails { MissingField, std.json.Bad } {
+    let best: Option<str> = .None
+    let best_rate: u64 = 0
+    let variants = info.opt_field("variants")? ?? fail MissingField { field: "video_info.variants" }
+    while variants.next_elem()? is .Some(v) {
+        if v.str_or("content_type", "")? != "video/mp4" { continue }
+        let rate = v.u64_or("bitrate", 0)?
+        if best.is_none() || rate > best_rate {
+            best = .Some(required(v, "url")?)
+            best_rate = rate
+        }
+    }
+    best
+}
+
+priv fn dig(from: std.json.Cursor, path: [str]) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if path.len() == 0 { return .Some(from) }
+    let next = from.opt_field(path[0])? ?? return .None
+    dig(next, path[1..])?
+}
+
+priv fn required(object: std.json.Cursor, field: str) -> str fails { MissingField, std.json.Bad } {
+    object.opt_str(field)? ?? fail MissingField { field: field.clone() }
+}
+
+/// The last name in the path of `url`, without its extension.
+priv fn stem_of(url: str) -> str {
+    let name = file_part(url)
+    name[..name.rfind(".") ?? name.len()].clone()
+}
+
+priv fn extension_of(url: str) -> str {
+    let name = file_part(url)
+    let dot = name.rfind(".") ?? return ""
+    name[dot + 1..].clone()
+}
+
+priv fn file_part(url: str) -> str {
+    let path: str = url[..url.find("?") ?? url.len()].clone()
+    after_last(path, "/")
+}
+
+/// What follows the last `mark`, or all of `text` without one.
+priv fn after_last(text: str, mark: str) -> str {
+    let at = text.rfind(mark) ?? return text.clone()
+    text[at + mark.len()..].clone()
+}

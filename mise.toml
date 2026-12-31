@@ -23,7 +23,7 @@ run = "blood build utils.main -o build/utils.exe"
 
 [tasks.test]
 description = "Run the tests of the app"
-run = "blood test src"
+run = "blood test src src/x"
 
 [tasks.test-firecrawl]
 description = "Run the tests of the Firecrawl copy in vendor/"

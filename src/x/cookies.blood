@@ -1,0 +1,97 @@
+/// The `cookies.txt` file that a browser exported. Its text stays as it is, except for the values that X
+/// refreshes. No cookie value may leave this file and the `cookie` and `x-csrf-token` headers.
+namespace utils.x
+
+/// Each cookie is one line with seven fields between tabs: domain, include subdomains, path, secure,
+/// expiry, name and value. `#HttpOnly_` may stand before the domain. Other `#` lines are comments.
+priv struct CookieFile {
+    text: str
+}
+
+priv const X_HOST: str = "x.com"
+priv const DOMAIN: u64 = 0
+priv const PATH: u64 = 2
+priv const EXPIRY: u64 = 4
+priv const NAME: u64 = 5
+priv const VALUE: u64 = 6
+
+/// The fields of a line, if it is a cookie that X's own hosts set and read.
+priv fn x_cookie(line: str) -> Option<Vec<str>> {
+    let end = if line.ends_with("\r") { line.len() - 1 } else { line.len() }
+    let start = if line.starts_with("#HttpOnly_") { "#HttpOnly_".len() } else { 0 }
+    if start == 0 && line.starts_with("#") { return .None }
+    let cookie: str = line[start..end].clone()
+    let fields = cookie.split("\t")
+    if fields.len() == 7 && bare_domain(fields[DOMAIN]) == X_HOST { .Some(move fields) } else { .None }
+}
+
+priv fn bare_domain(domain: str) -> str {
+    if domain.starts_with(".") { domain[1..].clone() } else { domain.clone() }
+}
+
+/// An expiry of 0 means that the cookie ends with the browser session, so it still counts.
+priv fn has_expired(fields: Vec<str>, now: i64) -> bool {
+    let at = std.num.parse_i64(fields[EXPIRY]) ?? 0
+    at > 0 && at <= now
+}
+
+/// Why this file cannot log in, as far as it shows without asking X.
+priv fn login_problem(file: CookieFile, now: i64) -> Option<LoginProblem> {
+    let proof: Option<LoginProblem> = .Some(.Missing)
+    let has_csrf = false
+    for line in file.text.split("\n") {
+        let .Some(fields) = x_cookie(line) else { continue }
+        if fields[VALUE].is_empty() { continue }
+        if fields[NAME] == "auth_token" { proof = if has_expired(fields, now) { .Some(.Expired) } else { .None } }
+        if fields[NAME] == "ct0" { has_csrf = true }
+    }
+    if proof.is_none() && !has_csrf { .Some(.Missing) } else { proof }
+}
+
+/// The `cookie` header for a request to `path` on X's own host.
+priv fn cookie_header(file: CookieFile, path: str, now: i64) -> str {
+    let out = ""
+    for line in file.text.split("\n") {
+        let .Some(fields) = x_cookie(line) else { continue }
+        if has_expired(fields, now) || !path.starts_with(fields[PATH]) { continue }
+        if !out.is_empty() { out.push("; ") }
+        out.push("${fields[NAME]}=${fields[VALUE]}")
+    }
+    out
+}
+
+/// The value that X expects again in the `x-csrf-token` header.
+priv fn csrf_token(file: CookieFile, now: i64) -> Option<str> {
+    for line in file.text.split("\n") {
+        if x_cookie(line) is .Some(fields) && fields[NAME] == "ct0" && !has_expired(fields, now) {
+            return .Some(fields[VALUE].clone())
+        }
+    }
+    .None
+}
+
+/// The file after a reply from X with these `Set-Cookie` headers. Only cookies that the file already has
+/// change. One that X deletes or empties stays, because the user may still need it.
+priv fn refreshed(file: CookieFile, set_cookies: Vec<str>, path: str, now: i64) -> CookieFile {
+    let lines = file.text.split("\n")
+    for header in set_cookies {
+        let jar = http.CookieJar.with_key(std.crypto.SipKey.from_bytes(b"0123456789abcdef"))
+        let _ = jar.store_set_cookie(X_HOST, path, true, header, now)
+        for new in jar.matching_cookies(X_HOST, path, true, now) {
+            for line in mut lines { if replaced(line, new) is .Some(changed) { line = changed } }
+        }
+    }
+    CookieFile { text: std.text.join(lines, "\n") }
+}
+
+/// `line` with the value and expiry of `new`, if both are the same cookie.
+priv fn replaced(line: str, new: http.StoredCookie) -> Option<str> {
+    let fields = x_cookie(line) ?? return .None
+    if fields[NAME] != new.name || fields[PATH] != new.path || new.value.is_empty() || new.value.contains("\t") { return .None }
+    // `x_cookie` drops what stands around the fields, so change the line itself.
+    let all = line.split("\t")
+    let end = if line.ends_with("\r") { "\r" } else { "" }
+    all[VALUE] = "${new.value}$end"
+    if new.expires_at is .Some(at) { all[EXPIRY] = "$at" }
+    .Some(std.text.join(all, "\t"))
+}

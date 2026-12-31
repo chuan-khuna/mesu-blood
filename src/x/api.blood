@@ -1,0 +1,162 @@
+/// The values that a window exchanges with a run. The app depends on this file, `link.blood` and `run`, and on
+/// nothing else in this package.
+namespace utils.x
+
+/// How finished files are named.
+@derive(Copy, Eq, Show)
+pub enum Naming {
+    /// `<media id>.<extension>`, as the existing files are.
+    MediaId
+    /// `<tweet id>_<number>.<extension>`.
+    TweetId
+}
+
+/// Which tweets to keep besides the author's own.
+@derive(Copy, Eq)
+pub struct Include {
+    pub retweets: bool = false
+    pub quotes: bool = false
+    pub replies: bool = false
+}
+
+/// Everything that decides which files a run saves, and where.
+@derive(Eq)
+pub struct Settings {
+    pub output_dir: str
+    pub cookie_file: str
+    pub naming: Naming = .MediaId
+    pub include: Include = Include {}
+    /// Stop after `KNOWN_ITEMS_LIMIT` known items in a row.
+    pub only_new: bool = false
+    /// The most items a run handles. Known and skipped items do not count.
+    pub item_limit: Option<u64> = .None
+    /// Read the timeline, but write no media, history or position.
+    pub dry_run: bool = false
+    pub max_downloads: u64 = USUAL_DOWNLOADS
+    /// Query ids that replace the built-in ones, by operation name.
+    pub query_ids: Vec<QueryId> = []
+}
+
+@derive(Eq)
+pub struct QueryId {
+    pub operation: str
+    pub id: str
+}
+
+pub const KNOWN_ITEMS_LIMIT: u64 = 50
+
+/// How many files a run downloads together when nothing chooses a number.
+pub const USUAL_DOWNLOADS: u64 = 5
+
+/// What a front-end asks of a run that has started.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Pause
+    Continue
+    /// Finish cleanly and keep unfinished files, so that the next run continues them.
+    Stop
+    /// Try every file in `RunSummary.failed` again. A run that ended with failed files waits for this
+    /// until it receives `Stop` or the command channel closes.
+    RetryFailed
+}
+
+@derive(Copy, Eq, Show)
+pub enum MediaKind {
+    Photo
+    Video
+    Gif
+}
+
+/// One photo or video of a tweet.
+@derive(Eq)
+pub struct Item {
+    pub media_id: str
+    pub tweet_id: str
+    /// Position in the tweet, from 1.
+    pub number: u64
+    /// Screen name. It comes from X, so escape it before showing it in a terminal.
+    pub author: str
+    /// Seconds since 1970, UTC.
+    pub tweet_date: i64
+    pub kind: MediaKind
+    pub file_name: str
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SkipReason {
+    AlreadySaved
+    Retweet
+    Quote
+    Reply
+    Ad
+    RemovedTweet
+    /// The tweet is there, but X no longer serves this photo or video.
+    UnavailableMedia
+    /// X sent the tweet without something that the program needs, such as its author.
+    UnreadableTweet
+}
+
+@derive(Copy, Eq)
+pub struct SkipCount {
+    pub reason: SkipReason
+    pub count: u64
+}
+
+@derive(Eq)
+pub struct FailedFile {
+    pub item: Item
+    /// One sentence for the user. It never holds a cookie value or part of a reply.
+    pub reason: str
+}
+
+/// Why the login cannot be used.
+@derive(Copy, Eq, Show)
+pub enum LoginProblem {
+    /// The cookie file does not exist, or holds no X session.
+    Missing
+    Expired
+    Rejected
+    AccountLocked
+}
+
+/// How a run ended.
+@derive(Eq)
+pub enum Outcome {
+    /// The run reached the end of the likes, the item limit, or enough known items.
+    Finished
+    /// `Command.Stop` arrived.
+    Stopped
+    Login { problem: LoginProblem }
+    /// The run cannot go on. `step` names what broke, such as "reading the likes timeline", and
+    /// `detail` says how, in one sentence.
+    Broken { step: str, detail: str }
+}
+
+@derive(Eq)
+pub struct RunSummary {
+    pub outcome: Outcome
+    pub saved: u64 = 0
+    /// One entry for each reason that occurred.
+    pub skipped: Vec<SkipCount> = []
+    pub failed: Vec<FailedFile> = []
+}
+
+/// What a run reports, in the order it happens. Files download together, so their messages mix;
+/// `media_id` tells them apart.
+@derive(Eq)
+pub enum Event {
+    LoginChecked
+    /// A new item to download. In a dry run, this is the result.
+    ItemFound { item: Item }
+    /// `item` is absent when the whole tweet was skipped.
+    ItemSkipped { reason: SkipReason, tweet_id: str, item: Option<Item> }
+    /// `received` is above 0 when an unfinished file continues.
+    FileStarted { item: Item, received: u64, total: Option<u64> }
+    BytesReceived { media_id: str, received: u64, total: Option<u64> }
+    FileFinished { item: Item, path: str, bytes: u64 }
+    FileFailed { failed: FailedFile }
+    /// X limits requests. The run goes on at `until`, in seconds since 1970, UTC.
+    Waiting { until: i64 }
+    Paused
+    RunEnded { summary: RunSummary }
+}

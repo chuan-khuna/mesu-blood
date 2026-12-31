@@ -1,0 +1,239 @@
+/// Which files a run saves, under which names, and what the next runs do with them.
+namespace utils.x
+
+priv fn two_pages() -> Vec<Vec<str>> {
+    [
+        [
+            liked("1790000000000000003", "bob_k", [utils.x.sim.photo("GaAa_1-x"), utils.x.sim.photo("GbBb2")])
+            liked("1790000000000000002", "cy", [utils.x.sim.video("vid1", [832_000, 2_176_000, 256_000])])
+        ]
+        [liked("1500000000000000001", "dee", [utils.x.sim.gif("gif1")])]
+    ]
+}
+
+test "first run saves every photo, video and GIF of all pages" {
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: two_pages() }) } {
+        set_up()?
+        let told = go_once(settings())?
+        assert told.summary == RunSummary { outcome: .Finished, saved: 4 }
+        assert told.events[0] == .LoginChecked
+        assert told.events[told.events.len() - 1] == .RunEnded(told.summary.clone())
+        assert reported(told, "found") == ["GaAa_1-x", "GbBb2", "vid1_2176000", "gif1"]
+        assert reported(told, "finished") == ["GaAa_1-x", "GbBb2", "vid1_2176000", "gif1"]
+
+        assert media_files()? == ["GaAa_1-x.jpg", "GbBb2.jpg", "gif1.mp4", "vid1_2176000.mp4"]
+        assert holds("GaAa_1-x.jpg", utils.x.sim.photo_url("GaAa_1-x", "orig"), utils.x.sim.DEFAULT_SIZE)?
+        assert holds("vid1_2176000.mp4", utils.x.sim.video_url("vid1", 2_176_000), utils.x.sim.DEFAULT_SIZE)?
+        assert holds("gif1.mp4", utils.x.sim.gif_url("gif1"), utils.x.sim.DEFAULT_SIZE)?
+        for name in media_files()? {
+            assert std.sys.Fs.stat("$OUT/$name")?.modified.ns == utils.x.sim.MODIFIED_SECONDS * 1_000_000_000
+        }
+    }
+}
+
+test "history records the source of each file" {
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: two_pages() }) } {
+        set_up()?
+        let _ = go_once(settings())?
+        let records = history()?
+        assert records.len() == 4
+        assert records[1] == Record {
+            media_id: "GbBb2"
+            tweet_id: "1790000000000000003"
+            number: 2
+            author: "bob_k"
+            tweet_date: "2024-05-13T12:43:51Z"
+            file: "GbBb2.jpg"
+            address: utils.x.sim.photo_url("GbBb2", "orig")
+            kind: "photo"
+            result: "saved"
+        }
+        assert records[2].kind == "video"
+        assert records[3].kind == "gif"
+    }
+}
+
+test "second run with nothing new downloads nothing" {
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: two_pages() }) } {
+        set_up()?
+        let _ = go_once(settings())?
+        utils.x.sim.Control.change(utils.x.sim.Site { likes: two_pages() })
+        let told = go_once(settings())?
+        assert told.summary == RunSummary { outcome: .Finished, skipped: [SkipCount { reason: .AlreadySaved, count: 4 }] }
+        assert requests("/Likes?").len() == 3
+        assert requests("twimg.com/media").is_empty() && requests("video.twimg.com").is_empty()
+        assert history()?.len() == 4
+    }
+}
+
+test "only new saves the newest likes and stops after 50 known items in a row" {
+    let old = many_photos("old", 60)
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [old.clone(), many_photos("older", 1)] }) } {
+        set_up()?
+        assert go_once(settings())?.summary.saved == 61
+
+        // A new like between known ones starts the count again.
+        let page: Vec<str> = [one_photo("1790000000000000101", "new1")]
+        for i in 0..60 {
+            if i == 9 { page.push(one_photo("1790000000000000100", "new2")) }
+            page.push(old[i].clone())
+        }
+        utils.x.sim.Control.change(utils.x.sim.Site { likes: [page.clone(), many_photos("older", 1)] })
+        let told = go_once(Settings { only_new: true, ..settings() })?
+        assert told.summary.outcome == .Finished
+        assert reported(told, "finished") == ["new1", "new2"]
+        assert skipped(told, .AlreadySaved) == 9 + 50
+        assert requests("/Likes?").len() == 1
+
+        // A full run still checks everything.
+        utils.x.sim.Control.change(utils.x.sim.Site { likes: [page, many_photos("older", 1)] })
+        assert skipped(go_once(settings())?, .AlreadySaved) == 63
+    }
+}
+
+test "only new reads on while fewer than 50 items in a row are known" {
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [many_photos("old", 49)] }) } {
+        set_up()?
+        let _ = go_once(settings())?
+        utils.x.sim.Control.change(utils.x.sim.Site { likes: [many_photos("old", 49), many_photos("older", 2)] })
+        assert reported(go_once(Settings { only_new: true, ..settings() })?, "finished") == ["older0", "older1"]
+    }
+}
+
+test "files are named by tweet id and number on request" {
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: two_pages() }) } {
+        set_up()?
+        assert go_once(Settings { naming: .TweetId, ..settings() })?.summary.saved == 4
+        assert media_files()? == [
+            "1500000000000000001_1.mp4", "1790000000000000002_1.mp4", "1790000000000000003_1.jpg", "1790000000000000003_2.jpg"
+        ]
+    }
+}
+
+test "changing the naming style gives no duplicates" {
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: two_pages() }) } {
+        set_up()?
+        let _ = go_once(settings())?
+        let before = media_files()?
+        let told = go_once(Settings { naming: .TweetId, ..settings() })?
+        assert told.summary.saved == 0
+        assert skipped(told, .AlreadySaved) == 4
+        assert media_files()? == before
+    }
+}
+
+test "files from an older program count under both names and enter the history" {
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: two_pages() }) } {
+        set_up()?
+        std.sys.Fs.make_dir_all(OUT)?
+        put("$OUT/GaAa_1-x.jpg", "saved long ago")?
+        put("$OUT/1790000000000000002_1.mp4", "saved long ago")?
+        let told = go_once(settings())?
+        assert reported(told, "finished") == ["GbBb2", "gif1"]
+        assert skipped(told, .AlreadySaved) == 2
+        assert std.sys.Fs.read_text("$OUT/GaAa_1-x.jpg")? == "saved long ago"
+
+        // The record is enough when the files are gone.
+        std.sys.Fs.rename("$OUT/GaAa_1-x.jpg", "$OUT/sunset.jpg")?
+        std.sys.Fs.remove("$OUT/1790000000000000002_1.mp4")?
+        assert go_once(settings())?.summary.saved == 0
+        let found = history()?.filter({ r => r.result == "found" })
+        assert found.map({ r => r.file.clone() }) == ["GaAa_1-x.jpg", "1790000000000000002_1.mp4"]
+    }
+}
+
+test "a renamed or moved file does not come back" {
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: two_pages() }) } {
+        set_up()?
+        let _ = go_once(settings())?
+        std.sys.Fs.rename("$OUT/GbBb2.jpg", "$OUT/my favourite.jpg")?
+        std.sys.Fs.rename("$OUT/gif1.mp4", "D:/me/gif1.mp4")?
+        let told = go_once(settings())?
+        assert told.summary.saved == 0
+        assert media_files()? == ["GaAa_1-x.jpg", "my favourite.jpg", "vid1_2176000.mp4"]
+    }
+}
+
+test "a dry run lists the new items and writes nothing" {
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: two_pages() }) } {
+        set_up()?
+        let told = go_once(Settings { dry_run: true, ..settings() })?
+        assert told.summary == RunSummary { outcome: .Finished }
+        assert reported(told, "found") == ["GaAa_1-x", "GbBb2", "vid1_2176000", "gif1"]
+        assert !std.sys.Fs.exists(OUT)?
+        assert requests("twimg.com/media").is_empty() && requests("video.twimg.com").is_empty()
+
+        // Also beside existing files, which it recognises without a history record.
+        std.sys.Fs.make_dir_all(OUT)?
+        put("$OUT/GbBb2.jpg", "saved long ago")?
+        assert skipped(go_once(Settings { dry_run: true, ..settings() })?, .AlreadySaved) == 1
+        assert std.sys.Fs.list(OUT)?.len() == 1
+    }
+}
+
+test "the item limit counts new items only, and the next run goes on from there" {
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: two_pages() }) } {
+        set_up()?
+        std.sys.Fs.make_dir_all(OUT)?
+        put("$OUT/GaAa_1-x.jpg", "saved long ago")?
+        let told = go_once(Settings { item_limit: .Some(1), ..settings() })?
+        assert told.summary.outcome == .Finished
+        assert reported(told, "finished") == ["GbBb2"]
+        assert requests("/Likes?").len() == 1
+        assert reported(go_once(Settings { only_new: true, ..settings() })?, "finished") == ["vid1_2176000", "gif1"]
+    }
+}
+
+test "the same video in two tweets is downloaded once" {
+    let page: Vec<str> = [
+        liked("1790000000000000003", "bob_k", [utils.x.sim.video("vid1", [832_000])])
+        liked("1790000000000000002", "cy", [utils.x.sim.video("vid1", [832_000])])
+    ]
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [page] }) } {
+        set_up()?
+        assert go_once(settings())?.summary.saved == 1
+        assert requests("vid1").len() == 1
+    }
+}
+
+test "a media id cannot lead out of the folder" {
+    let page: Vec<str> = [one_photo("1790000000000000003", "..\\\\..\\\\evil:x")]
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [page] }) } {
+        set_up()?
+        assert go_once(settings())?.summary.saved == 1
+        assert media_files()? == ["______evil_x.jpg"]
+    }
+}
+
+test "several files download together, up to the setting" {
+    let site = utils.x.sim.Site { likes: [many_photos("pic", 9)], gather: 3 }
+    provide { Machine, utils.x.sim.Web(site) } {
+        set_up()?
+        assert go_once(Settings { max_downloads: 3, ..settings() })?.summary.saved == 9
+        assert utils.x.sim.Control.most_open() == 3
+        assert media_files()?.len() == 9
+        assert history()?.len() == 9
+    }
+}
+
+test "files that failed before do not count for the item limit" {
+    let likes: Vec<Vec<str>> = [many_photos("dead", 3), many_photos("live", 5)]
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes, rules: [utils.x.sim.always("/media/dead", utils.x.sim.status(404))] }) } {
+        set_up()?
+        let limited = Settings { item_limit: .Some(3), ..settings() }
+        assert go_once(limited)?.summary.failed.len() == 3
+        assert reported(go_once(limited)?, "finished") == ["live0", "live1", "live2"]
+    }
+}
+
+test "a photo that has another extension on the disk than at X is recognised" {
+    for name in ["pic.png", "1790000000000000001_1.webp"] {
+        provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [[one_photo("1790000000000000001", "pic")]] }) } {
+            set_up()?
+            std.sys.Fs.make_dir_all(OUT)?
+            put("$OUT/$name", "saved long ago")?
+            assert go_once(settings())?.summary.saved == 0
+            assert history()?[0].file == name
+        }
+    }
+}

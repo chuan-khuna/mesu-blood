@@ -1,0 +1,125 @@
+/// Hand-written replies in the shape of X's API. Every name, id and text is invented.
+namespace utils.x.sim
+
+/// A photo of a tweet. `id` is also the name of its file.
+pub fn photo(id: str) -> str {
+    """
+    {"display_url":"pic.example/$id","id_str":"17$id","media_key":"3_17$id","type":"photo",
+     "media_url_https":"https://pbs.twimg.com/media/$id.jpg","ext_alt_text":null,
+     "ext_media_availability":{"status":"Available"},"original_info":{"height":1200,"width":900}}
+    """
+}
+
+/// A photo that its author or X removed.
+pub fn lost_photo(id: str) -> str { photo(id).replace("\"Available\"", "\"Unavailable\",\"reason\":\"Dmcaed\"") }
+
+/// A video with a playlist and a file for each bitrate. The file is `<id>_<bitrate>.mp4`.
+pub fn video(id: str, bitrates: Vec<u64>) -> str {
+    let variants = r#"{"content_type":"application/x-mpegURL","url":"https://video.twimg.com/ext_tw_video/17/pu/pl/list.m3u8?tag=12"}"#
+    for rate in bitrates {
+        variants.push(r#",{"bitrate":"#)
+        variants.push_u64(rate)
+        variants.push(r#","content_type":"video/mp4","url":""#)
+        variants.push(video_url(id, rate))
+        variants.push("\"}")
+    }
+    """
+    {"id_str":"18$id","media_key":"7_18$id","type":"video",
+     "media_url_https":"https://pbs.twimg.com/ext_tw_video_thumb/18/pu/img/$id.jpg",
+     "ext_media_availability":{"status":"Available"},
+     "video_info":{"aspect_ratio":[16,9],"duration_millis":9000,"variants":[$variants]}}
+    """
+}
+
+/// An animated GIF. X serves it as a video, and gives its bitrate as 0.
+pub fn gif(id: str) -> str {
+    """
+    {"id_str":"19$id","media_key":"16_19$id","type":"animated_gif",
+     "media_url_https":"https://pbs.twimg.com/tweet_video_thumb/$id.jpg",
+     "video_info":{"aspect_ratio":[1,1],"variants":[
+       {"bitrate":0,"content_type":"video/mp4","url":"${gif_url(id)}"}]}}
+    """
+}
+
+pub fn photo_url(id: str, size: str) -> str { "https://pbs.twimg.com/media/$id?format=jpg&name=$size" }
+pub fn video_url(id: str, bitrate: u64) -> str { "https://video.twimg.com/ext_tw_video/17/pu/vid/${id}_$bitrate.mp4?tag=12" }
+pub fn gif_url(id: str) -> str { "https://video.twimg.com/tweet_video/$id.mp4" }
+
+/// A tweet with `media`. `legacy` holds more fields for its `legacy` object, and `more` for the tweet
+/// itself. Both start with a comma.
+pub fn tweet(id: str, author: str, media: Vec<str>, legacy: str = "", more: str = "") -> str {
+    let extended = if media.is_empty() { "" } else { ",\"extended_entities\":{\"media\":[${std.text.join(media, ",")}]}" }
+    """
+    {"__typename":"Tweet","rest_id":"$id",
+     "core":{"user_results":{"result":{"__typename":"User","rest_id":"20$id","is_blue_verified":false,
+       "core":{"created_at":"Mon Jan 01 00:00:00 +0000 2018","name":"Name of $author","screen_name":"$author"},
+       "legacy":{"followers_count":3,"verified":false}}}},
+     "edit_control":{"edit_tweet_ids":["$id"],"is_edit_eligible":false},"views":{"count":"12","state":"EnabledWithCount"},
+     "legacy":{"bookmark_count":0,"created_at":"Tue May 14 10:00:00 +0000 2024","favorited":true,
+       "full_text":"Made-up text with \\"quotes\\" and \\ud83c\\udf08","id_str":"$id"$extended$legacy}$more}
+    """
+}
+
+pub fn reply(id: str, author: str, media: Vec<str>) -> str {
+    tweet(id, author, media, ",\"in_reply_to_screen_name\":\"bob_k\",\"in_reply_to_user_id_str\":\"77\",\"in_reply_to_status_id_str\":\"1700000000000000000\"")
+}
+
+/// `author` shows the tweet `original` again.
+pub fn retweet(id: str, author: str, original: str) -> str {
+    tweet(id, author, [], ",\"retweeted_status_result\":{\"result\":$original}")
+}
+
+/// A tweet that shows the tweet `quoted` below its own text and media.
+pub fn quote(id: str, author: str, media: Vec<str>, quoted: str) -> str {
+    tweet(id, author, media, "", ",\"quoted_status_result\":{\"result\":$quoted}")
+}
+
+/// X wraps some tweets, such as those with limited replies.
+pub fn limited(tweet: str) -> str { "{\"__typename\":\"TweetWithVisibilityResults\",\"tweet\":$tweet,\"limitedActionResults\":{\"limited_actions\":[]}}" }
+
+/// A timeline entry that shows the tweet `id`.
+pub fn entry(id: str, tweet: str) -> str {
+    """
+    {"entryId":"tweet-$id","sortIndex":"$id","content":{"entryType":"TimelineTimelineItem","__typename":"TimelineTimelineItem",
+      "itemContent":{"itemType":"TimelineTweet","__typename":"TimelineTweet","tweet_results":{"result":$tweet},"tweetDisplayType":"Tweet"}}}
+    """
+}
+
+/// An entry that shows several tweets together.
+pub fn conversation(tweets: Vec<str>) -> str {
+    let items = ""
+    for i in 0..tweets.len() {
+        if i > 0 { items.push(",") }
+        items.push("{\"entryId\":\"profile-conversation-5-tweet-$i\",\"item\":{\"itemContent\":{\"itemType\":\"TimelineTweet\",\"tweet_results\":{\"result\":${tweets[i]}}}}}")
+    }
+    "{\"entryId\":\"profile-conversation-5\",\"content\":{\"entryType\":\"TimelineTimelineModule\",\"items\":[$items]}}"
+}
+
+pub fn ad(id: str, tweet: str) -> str {
+    entry(id, tweet).replace("\"tweetDisplayType\"", "\"promotedMetadata\":{\"advertiser_results\":{}},\"tweetDisplayType\"")
+}
+
+/// What is left of a tweet that was deleted, or that this account may not see.
+pub fn removed(id: str) -> str { entry(id, "{\"__typename\":\"TweetTombstone\",\"tombstone\":{\"text\":{\"text\":\"This Post is unavailable.\"}}}") }
+
+/// The other form of `removed`.
+pub fn tombstone(id: str) -> str { "{\"entryId\":\"tombstone-$id\",\"content\":{\"entryType\":\"TimelineTimelineItem\",\"itemContent\":{\"itemType\":\"TimelineTombstone\"}}}" }
+
+/// One reply of the likes timeline. `next` is the position of the next page.
+pub fn likes_page(entries: Vec<str>, next: str) -> str {
+    let all: Vec<str> = ["{\"entryId\":\"cursor-top-9\",\"content\":{\"entryType\":\"TimelineTimelineCursor\",\"value\":\"top\",\"cursorType\":\"Top\"}}"]
+    for e in entries { all.push(e.clone()) }
+    all.push("{\"entryId\":\"cursor-bottom-1\",\"content\":{\"entryType\":\"TimelineTimelineCursor\",\"value\":\"$next\",\"cursorType\":\"Bottom\"}}")
+    """
+    {"data":{"user":{"result":{"__typename":"User","timeline":{"timeline":{"instructions":[
+      {"type":"TimelineClearCache"},{"type":"TimelineAddEntries","entries":[${std.text.join(all, ",")}]}],
+      "metadata":{"scribeConfig":{"page":"likes"}}}}}}}}
+    """
+}
+
+pub fn user_reply(id: str, name: str) -> str {
+    """
+    {"data":{"user":{"result":{"__typename":"User","id":"VXNlcjo$id","rest_id":"$id",
+      "core":{"name":"Name of $name","screen_name":"$name"},"legacy":{"favourites_count":9,"media_count":0}}}}}
+    """
+}

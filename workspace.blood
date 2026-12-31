@@ -1,5 +1,5 @@
 Workspace {
-    members: ["src", "vendor/firecrawl-blood", "vendor/firecrawl-blood/pkg/*"]
+    members: ["src", "src/x", "src/x/sim", "vendor/firecrawl-blood", "vendor/firecrawl-blood/pkg/*"]
     toolchain: "0.0.27"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

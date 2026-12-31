@@ -1,0 +1,275 @@
+/// The logged-in session with X. It signs and sends requests, repeats failed ones, waits when X limits
+/// them, and keeps the cookie file up to date. Only `x.com` ever gets a cookie.
+namespace utils.x
+
+priv struct Session {
+    cookie_path: str
+    cookies: CookieFile
+    /// The cookie file as this run last read or wrote it.
+    on_disk: str
+    query_ids: Vec<QueryId>
+    signer: Option<Signer> = .None
+    /// X allows no request before this time, in seconds since 1970.
+    blocked_until: i64 = 0
+}
+
+priv enum Call {
+    /// A page of X's web app that holds the signing data.
+    SigningPage
+    /// A script on X's file server, which gets no cookies.
+    Script { url: str }
+    Api { operation: Operation, variables: str }
+}
+
+/// What an answer means for the run.
+priv enum Verdict {
+    Useful { body: str }
+    Login { problem: LoginProblem }
+    /// The server could not answer now, but may do so later.
+    TryAgain { reason: str }
+    /// `Session.blocked_until` says until when.
+    Limited
+    Refused { reason: str }
+}
+
+/// X's home page no longer names the signing script, but this page of its older web app does. It opens with
+/// or without a login.
+priv const SIGNING_PAGE: str = "/i/jf/"
+/// Seconds for which the signing data stays good.
+priv const SIGNER_LIFE: i64 = 3 * 60 * 60
+/// Seconds to wait when X limits requests without saying until when.
+priv const DEFAULT_LIMIT_WAIT: i64 = 60
+/// A reset time later than this many seconds from now is not believed.
+priv const LONGEST_LIMIT_WAIT: i64 = 24 * 60 * 60
+/// How often to send a request again after the first try. The waits are 1, 2, 3 and 4 seconds.
+priv const MAX_RETRIES: u64 = 4
+priv const MAX_REPLY_BYTES: u64 = 32 * 1024 * 1024
+/// A stop waits for the current reply, so a silent server gets no longer than this.
+priv const REPLY_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 60_000, idle_ms: 30_000 }
+/// The longest time for which a command goes unread while the run waits.
+priv const NAP: std.time.Duration = std.time.millis(200)
+priv const SECOND: i64 = 1_000_000_000
+
+/// X serves its web app only to browsers it knows.
+priv const USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+
+/// Reads the cookie file. Fails when it holds no login that can still work.
+priv fn open_session(settings: Settings) -> Session needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let text = try { std.sys.Fs.read_text(settings.cookie_file)? } catch { _ => fail Halt { outcome: .Login(.Missing) } }
+    let cookies = CookieFile { text: text.clone() }
+    if login_problem(cookies, now_seconds()) is .Some(problem) { fail Halt { outcome: .Login(problem) } }
+    Session { cookie_path: settings.cookie_file.clone(), cookies, on_disk: text, query_ids: settings.query_ids.clone() }
+}
+
+/// Gets the signing data from a page of X's web app and one of its scripts. An old login shows only in the
+/// answer to the first API request.
+priv fn prepare_signer(mut s: Session) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, Front } fails { Halt } {
+    let home = send(mut s, .SigningPage, { page => .Ok(page.clone()) })?
+    let script_url = signing_script(home) ?? ""
+    if script_url.is_empty() { fail broken("preparing to sign requests", missing_text("ondemand.s script")) }
+    let script = send(mut s, .Script(script_url), { text => .Ok(text.clone()) })?
+    s.signer = try { .Some(read_signer(home, script, now_seconds())?) } catch {
+        MissingField { field } => fail broken("preparing to sign requests", missing_text(field))
+    }
+}
+
+/// Sends an API request, and gives what `read` finds in the reply.
+priv fn ask<T>(
+    mut s: Session,
+    operation: Operation,
+    variables: str,
+    read: str -> Result<T, MissingField>,
+) -> T needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, Front } fails { Halt } {
+    let made_at = if s.signer is .Some(signer) { signer.made_at } else { 0 }
+    if now_seconds() - made_at >= SIGNER_LIFE { prepare_signer(mut s)? }
+    send(mut s, .Api { operation: operation.clone(), variables: variables.clone() }, read)?
+}
+
+priv fn send<T>(
+    mut s: Session,
+    move call: Call,
+    read: str -> Result<T, MissingField>,
+) -> T needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, Front } fails { Halt } {
+    let step = step_of(call)
+    let retries: u64 = 0
+    loop {
+        checkpoint()?
+        wait_for_allowance(s.blocked_until)?
+        let reason = match send_once(mut s, call, step)? {
+            .Useful { body } => match move read(body) {
+                .Ok(found) => return found
+                .Err(missing) => missing_text(missing.field)
+            }
+            .Limited => continue
+            .TryAgain { reason } => reason.clone()
+            .Refused { reason } => fail broken(step, reason)
+            .Login { problem } => fail Halt { outcome: .Login(problem) }
+        }
+        // X sometimes leaves fields out of a reply, so an incomplete one is worth another try too.
+        if retries == MAX_RETRIES { fail broken(step, reason) }
+        retries += 1
+        nap_until(std.sys.Clock.wall().ns + retries.to_i64() * SECOND)
+    }
+}
+
+priv fn send_once(mut s: Session, call: Call, step: str) -> Verdict needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Halt } {
+    let request = try { request_for(s, call)? } catch {
+        _ => fail broken(step, "The cookie file holds a character that a request cannot carry.")
+    }
+    let response = try { http.Client.execute(request)? } catch {
+        e => return if e.is_retryable() { .TryAgain(network_problem(e)) } else { .Refused(network_problem(e)) }
+    }
+    if !(call is .Script) { keep_new_cookies(mut s, response.headers.get_all("set-cookie"), path_of(request.url)) }
+    if response.status >= 500 { return .TryAgain("The server answered HTTP ${response.status}.") }
+    let body = std.text.from_utf8_lossy(response.body)
+    let left = std.num.parse_i64(response.header("x-rate-limit-remaining") ?? "") ?? 2
+    if left <= 1 || response.status == 429 { s.blocked_until = end_of_limit(response, now_seconds()) }
+    if response.status == 429 { return .Limited }
+    match call {
+        .SigningPage => judge_page(response, body)
+        .Script => if response.status == 200 { .Useful(body) } else { .Refused("The server answered HTTP ${response.status}.") }
+        .Api => judge_api(response.status, body)
+    }
+}
+
+priv fn judge_page(response: http.ClientResponse, move body: str) -> Verdict {
+    match response.status {
+        200 => .Useful(body)
+        401 | 403 => .Login(.Rejected)
+        s if s >= 300 && s < 400 => {
+            let target = response.header("location") ?? ""
+            if target.contains("account/access") { return .Login(.AccountLocked) }
+            if target.contains("login") { return .Login(.Expired) }
+            .Refused("X sent the request to another page. X may have changed its site.")
+        }
+        _ => .Refused("X answered HTTP ${response.status}.")
+    }
+}
+
+priv fn judge_api(status: u16, move body: str) -> Verdict {
+    let errors = read_errors(body) ?? []
+    for e in errors {
+        if e.code == 326 || e.message.contains("temporarily locked") { return .Login(.AccountLocked) }
+        // 32 and 89 reject `auth_token`, and 353 rejects `ct0`.
+        if e.code == 32 || e.code == 89 || e.code == 353 || e.message.contains("Could not authenticate you") { return .Login(.Rejected) }
+    }
+    if status == 401 { return .Login(.Rejected) }
+    if status == 400 || status == 404 {
+        return .Refused("X answered HTTP $status. It did not accept the query id or the signature of the request. A new query id can go in the settings, under `query_ids`.")
+    }
+    if status != 200 { return .Refused("X answered HTTP $status.") }
+    if (has_data(body) ?? false) || errors.is_empty() { return .Useful(body) }
+    .TryAgain("X answered with error ${errors[0].code} and no data.")
+}
+
+/// Every request is made just before it is sent, because the signature holds the time, and an earlier
+/// answer may have changed the cookies.
+priv fn request_for(s: Session, call: Call) -> http.ClientRequest needs { std.sys.Clock, std.sys.Random } fails { http.InvalidHeader } {
+    let now = now_seconds()
+    let made: (str, Vec<(str, str)>) = match call {
+        .SigningPage => ("https://$X_HOST$SIGNING_PAGE", [
+            ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            ("Upgrade-Insecure-Requests", "1")
+            ("Sec-Fetch-Dest", "document")
+            ("Sec-Fetch-Mode", "navigate")
+            ("Sec-Fetch-Site", "none")
+            ("Cookie", cookie_header(s.cookies, SIGNING_PAGE, now))
+        ])
+        .Script { url } => (url.clone(), [
+            ("Accept", "*/*")
+            ("Referer", "https://x.com/")
+            ("Sec-Fetch-Dest", "script")
+            ("Sec-Fetch-Mode", "no-cors")
+            ("Sec-Fetch-Site", "cross-site")
+        ])
+        .Api { operation, variables } => {
+            let path = operation_path(operation, s.query_ids)
+            // The byte only hides the pattern, so any value will do without random numbers.
+            let random = std.sys.Random.bytes(1) ?? [0]
+            let signature = if s.signer is .Some(signer) { sign(signer, "GET", path, now, random[0]) } else { "" }
+            ("https://$X_HOST$path?${operation_query(operation, variables)}", [
+                ("Accept", "*/*")
+                ("Referer", "https://x.com/")
+                ("Content-Type", "application/json")
+                ("Authorization", "Bearer $WEB_APP_TOKEN")
+                ("X-Twitter-Auth-Type", "OAuth2Session")
+                ("X-Csrf-Token", csrf_token(s.cookies, now) ?? "")
+                ("X-Twitter-Client-Language", "en")
+                ("X-Twitter-Active-User", "yes")
+                ("X-Client-Transaction-Id", signature)
+                ("Sec-Fetch-Dest", "empty")
+                ("Sec-Fetch-Mode", "cors")
+                ("Sec-Fetch-Site", "same-origin")
+                ("Cookie", cookie_header(s.cookies, path, now))
+            ])
+        }
+    }
+    let request = http.ClientRequest.get(made.0).with_max_response_bytes(MAX_REPLY_BYTES).with_timeout(REPLY_TIMEOUT)
+        .with_header("User-Agent", USER_AGENT)?
+        .with_header("Accept-Language", "en-US,en;q=0.5")?
+    for h in made.1 { request = request.with_header(h.0, h.1)? }
+    request
+}
+
+/// Names the step for `Outcome.Broken`.
+priv fn step_of(call: Call) -> str {
+    match call {
+        .SigningPage => "opening X's signing page"
+        .Script { .. } => "loading X's signing script"
+        .Api { operation, .. } => if operation.name == "Likes" { "reading the likes timeline" } else { "finding the user" }
+    }
+}
+
+/// Uses the cookies that X refreshed, and saves them. When the file cannot be written, the run goes on,
+/// and tries again after the next reply.
+priv fn keep_new_cookies(mut s: Session, set_cookies: Vec<str>, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    s.cookies = refreshed(s.cookies, set_cookies, path, now_seconds())
+    if s.cookies.text == s.on_disk { return }
+    // A browser may have exported a newer file in the meantime. Leave that one alone.
+    let is_ours = (try std.sys.Fs.read_text(s.cookie_path)).ok() == .Some(s.on_disk.clone())
+    if is_ours && (try std.sys.Fs.write(s.cookie_path, std.bytes.of_str(s.cookies.text))).is_ok() { s.on_disk = s.cookies.text.clone() }
+}
+
+priv fn end_of_limit(response: http.ClientResponse, now: i64) -> i64 {
+    let reset = std.num.parse_i64(response.header("x-rate-limit-reset") ?? "") ?? 0
+    if reset > now && reset - now <= LONGEST_LIMIT_WAIT { reset + 1 } else { now + DEFAULT_LIMIT_WAIT }
+}
+
+priv fn wait_for_allowance(until: i64) needs { std.sys.Clock, Front } fails { Halt } {
+    while now_seconds() < until {
+        Front.report(.Waiting(until))
+        nap_until(until * SECOND)
+        checkpoint()?
+    }
+}
+
+/// Sleeps until this time in nanoseconds since 1970, or until the front-end wants the run to pause or stop.
+priv fn nap_until(until: i64) needs { std.sys.Clock, Front } {
+    while Front.mode() == .Going {
+        let left = until - std.sys.Clock.wall().ns
+        if left <= 0 { break }
+        std.sys.Clock.sleep(if left < NAP.ns { std.time.Duration { ns: left } } else { NAP })
+    }
+}
+
+priv fn now_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / SECOND }
+
+priv fn broken(step: str, detail: str) -> Halt { Halt { outcome: .Broken { step: step.clone(), detail: detail.clone() } } }
+
+priv fn missing_text(field: str) -> str { "The reply has no `$field`. X may have changed its site." }
+
+/// What went wrong with a connection, without the address, which can hold a user's id.
+priv fn network_problem(e: http.ClientError) -> str {
+    let .Request { kind, .. } = e else { return "The reply was too long or not valid HTTP." }
+    match kind {
+        .Dns | .Connect => "There was no connection to the server. Check the network."
+        .Timeout => "The server did not answer in time."
+        .Tls => "The server's certificate or encryption could not be accepted."
+        _ => "The connection was lost."
+    }
+}
+
+priv fn path_of(url: str) -> str {
+    let start = url.find_from("/", "https://".len()) ?? return "/"
+    url[start..url.find("?") ?? url.len()].clone()
+}

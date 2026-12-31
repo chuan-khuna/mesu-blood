@@ -1,0 +1,84 @@
+namespace utils.x.sim
+
+/// What the made-up X holds, and how it misbehaves.
+pub struct Site {
+    /// The only user that exists.
+    pub user: str = "ada_l"
+    pub user_id: str = "1001"
+    /// The `auth_token` of the only login that works. A request also needs its `ct0` cookie repeated in
+    /// `x-csrf-token`.
+    pub login: str = "made-up-login"
+    /// The key on the signing page.
+    pub key: str = "GaR+HnC8yVFa36SA/C+L8zvQBoOXx66lkP8o3EmS9POEaEYay6xV4iItKTmCFBLl"
+    /// The key positions in the `ondemand.s` script.
+    pub positions: Vec<u64> = [36, 35, 46, 31]
+    /// The timeline entries on each page of the likes, from `entry` and its siblings. A page after the
+    /// last one has none.
+    pub likes: Vec<Vec<str>> = []
+    /// The length of the media whose address contains the text. The first match counts.
+    pub sizes: Vec<(str, u64)> = []
+    /// The most bytes in one part of a body.
+    pub part_size: u64 = 4096
+    /// Media bodies start to arrive when this many are open together.
+    pub gather: u64 = 0
+    /// The first rule that fits a request decides the answer.
+    pub rules: Vec<Rule> = []
+}
+
+pub const DEFAULT_SIZE: u64 = 300
+/// The `Last-Modified` of all media, as text and in seconds since 1970.
+pub const MODIFIED: str = "Wed, 21 Oct 2015 07:28:00 GMT"
+pub const MODIFIED_SECONDS: i64 = 1_445_412_480
+
+/// Answers some requests in another way than usual.
+pub struct Rule {
+    /// The address contains this.
+    pub url: str
+    /// The number of such requests that get the usual answer first.
+    pub skip: u64 = 0
+    /// The number of requests to change after that.
+    pub times: u64 = 1
+    pub answer: Answer
+}
+
+pub enum Answer {
+    Status { code: u16, headers: Vec<(str, str)>, body: str }
+    /// The usual answer with more headers.
+    Headers { headers: Vec<(str, str)> }
+    NoConnection
+    /// The connection breaks after this many bytes of the body.
+    Drop { after: u64 }
+    /// The body ends without an error after this many bytes, although more were announced.
+    CutShort { after: u64 }
+    /// Sends the whole file, although the request asked for the rest of it.
+    WholeFile
+}
+
+/// Every request that contains `url` gets `answer`.
+pub fn always(url: str, move answer: Answer) -> Rule { Rule { url: url.clone(), times: std.u64.MAX, answer } }
+
+pub fn status(code: u16) -> Answer { .Status { code, headers: [], body: "" } }
+
+/// A web page where a file should be.
+pub fn web_page() -> Answer {
+    .Status { code: 200, headers: [("content-type", "text/html; charset=utf-8")], body: "<html>Something went wrong</html>" }
+}
+
+/// An answer to an API request with this JSON.
+pub fn json(code: u16, body: str) -> Answer {
+    .Status { code, headers: [("content-type", "application/json; charset=utf-8")], body: body.clone() }
+}
+
+/// The API's answer to a login that X no longer accepts.
+pub fn rejected_login() -> Answer { json(401, r#"{"errors":[{"code":32,"message":"Could not authenticate you."}]}"#) }
+
+pub fn locked_account() -> Answer {
+    json(403, r#"{"errors":[{"code":326,"message":"To protect our users from spam and other malicious activity, this account is temporarily locked. Please log in to https://x.com to unlock your account."}]}"#)
+}
+
+/// `reset` is in seconds since 1970.
+pub fn too_many_requests(reset: Option<i64>) -> Answer {
+    let headers: Vec<(str, str)> = [("x-rate-limit-remaining", "0")]
+    if reset is .Some(at) { headers.push(("x-rate-limit-reset", "$at")) }
+    .Status { code: 429, headers, body: "Rate limit exceeded" }
+}

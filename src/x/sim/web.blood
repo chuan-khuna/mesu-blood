@@ -1,0 +1,298 @@
+namespace utils.x.sim
+
+/// A request that arrived, in the form it was sent.
+pub struct Seen {
+    pub url: str
+    pub headers: http.ClientHeaders
+    /// When it arrived, in seconds since 1970.
+    pub at: i64
+}
+
+/// Looks at the made-up X, and changes it, while it runs.
+pub shareable service Control {
+    /// Every request since the start or the last `change`, in order.
+    fn seen() -> Vec<Seen>;
+    /// The most media bodies that were open together.
+    fn most_open() -> u64;
+    /// Replaces the site and forgets the requests.
+    fn change(move site: Site);
+}
+
+/// Serves `site` in place of X and its media servers. Nothing leaves the process.
+pub layer Web(move site: Site): http.Client, Control needs { std.sys.Clock } {
+    let gate: std.sync.Shared<std.sync.Latch> = gate_for(site)
+    let state: std.sync.Shared<std.sync.Mutex<State>> = store_of(move site)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let at = std.sys.Clock.wall().ns / 1_000_000_000
+        let answer = std.sync.Shared.with_mutex(state) { mut s => s.answer(req, at) }
+        let .Some(body) = answer.body else { fail lost(req.url) }
+        let slot = std.sync.Shared.with_mutex(state) { mut s => s.keep(move body) }
+        // Only now, because the others go on as soon as the last one has arrived.
+        if answer.media { arrive(gate) }
+        let cap = std.sync.Shared.with_mutex(state) { mut s => s.cap }
+        http.OpenedResponse.new(answer.status, answer.headers, http.BodyHandle.mint(cap, slot, 1))
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let cap = std.sync.Shared.with_mutex(state) { mut s => s.cap }
+        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else { fail lost("") }
+        let media = std.sync.Shared.with_mutex(state) { mut s => s.bodies[slot.to_u64()].media }
+        // A run that opens too few bodies goes on after this time, so that a test can fail.
+        if media { wait_for_all(gate) }
+        let part = std.sync.Shared.with_mutex(state) { mut s => s.next_part(slot.to_u64(), max_bytes) }
+        part ?? fail lost("")
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let cap = std.sync.Shared.with_mutex(state) { mut s => s.cap }
+        let .Some((slot, _)) = http.BodyHandle.unpack(cap, move handle) else { fail lost("") }
+        std.sync.Shared.with_mutex(state) { mut s => s.close(slot.to_u64()) }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        [.Err(lost(r.url)) for r in reqs]
+    }
+
+    fn seen() -> Vec<Seen> { std.sync.Shared.with_mutex(state) { mut s => s.seen.clone() } }
+    fn most_open() -> u64 { std.sync.Shared.with_mutex(state) { mut s => s.most_open } }
+    fn change(move site: Site) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.site = move site
+            s.seen = []
+            s.used = []
+        }
+    }
+}
+
+priv fn gate_for(site: Site) -> std.sync.Shared<std.sync.Latch> { std.sync.Shared.new(std.sync.Latch.new(site.gather)) }
+
+priv fn arrive(gate: std.sync.Shared<std.sync.Latch>) {
+    std.sync.Shared.with(gate) { g => if !g.try_wait() { g.count_down() } }
+}
+
+priv fn wait_for_all(gate: std.sync.Shared<std.sync.Latch>) {
+    let _ = std.sync.Shared.with(gate) { g => g.wait_timeout(std.time.seconds(5)) }
+}
+
+priv fn store_of(move site: Site) -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex<State>(State.new(move site))
+}
+
+/// A body on its way out.
+priv struct Body {
+    data: Vec<u8>
+    sent: u64 = 0
+    /// The connection breaks when this much was sent.
+    breaks_at: Option<u64> = .None
+    media: bool = false
+    open: bool = true
+}
+
+priv struct Reply {
+    status: u16
+    headers: http.ClientHeaders
+    /// Absent when there is no connection.
+    body: Option<Body>
+    media: bool = false
+}
+
+priv struct State {
+    site: Site
+    cap: http.BodyMintCap
+    seen: Vec<Seen>
+    /// How many requests each rule has seen.
+    used: Vec<u64>
+    bodies: Vec<Body>
+    most_open: u64
+}
+
+priv fn State.new(move site: Site) -> State {
+    State { site, cap: http.next_client_issuer(), seen: [], used: [], bodies: [], most_open: 0 }
+}
+
+priv fn State.keep(mut s: State, move body: Body) -> u32 {
+    s.bodies.push(move body)
+    let open: u64 = 0
+    for b in s.bodies { if b.media && b.open { open += 1 } }
+    s.most_open = std.num.max(s.most_open, open)
+    (s.bodies.len() - 1).to_u32()
+}
+
+priv fn State.close(mut s: State, slot: u64) {
+    s.bodies[slot].open = false
+    s.bodies[slot].data = []
+}
+
+/// The next part of a body, or `None` when its connection broke.
+priv fn State.next_part(mut s: State, slot: u64, max: u64) -> Option<http.ClientBodyChunk> {
+    let from = s.bodies[slot].sent
+    let all = s.bodies[slot].data.len()
+    let end = std.num.min(s.bodies[slot].breaks_at ?? all, all)
+    if from >= end && s.bodies[slot].breaks_at.is_some() { return .None }
+    let to = std.num.min(end, from + std.num.min(max, s.site.part_size))
+    s.bodies[slot].sent = to
+    .Some(http.ClientBodyChunk { data: s.bodies[slot].data.slice(from, to), done: to == all })
+}
+
+priv fn State.answer(mut s: State, req: http.ClientRequest, at: i64) -> Reply {
+    s.seen.push(Seen { url: req.url.clone(), headers: req.headers.clone(), at })
+    let rule = s.rule_for(req.url)
+    match rule {
+        .Some(.NoConnection) => Reply { status: 0, headers: http.ClientHeaders.new(), body: .None }
+        .Some(.Status { code, headers, body }) => {
+            let reply = text_reply(code, body)
+            add(mut reply.headers, headers)
+            reply
+        }
+        .Some(.Headers { headers }) => {
+            let reply = usual(s.site, req, false)
+            add(mut reply.headers, headers)
+            reply
+        }
+        .Some(.WholeFile) => usual(s.site, req, true)
+        .Some(.Drop { after }) => {
+            let reply = usual(s.site, req, false)
+            if reply.body is .Some(b) { reply.body = .Some(Body { data: b.data.clone(), breaks_at: .Some(after), media: b.media }) }
+            reply
+        }
+        .Some(.CutShort { after }) => {
+            let reply = usual(s.site, req, false)
+            if reply.body is .Some(b) { reply.body = .Some(Body { data: b.data.slice(0, std.num.min(after, b.data.len())), media: b.media }) }
+            reply
+        }
+        .None => usual(s.site, req, false)
+    }
+}
+
+priv fn State.rule_for(mut s: State, url: str) -> Option<Answer> {
+    while s.used.len() < s.site.rules.len() { s.used.push(0) }
+    for i in 0..s.site.rules.len() {
+        if !url.contains(s.site.rules[i].url) { continue }
+        let nth = s.used[i]
+        s.used[i] = nth + 1
+        let skip = s.site.rules[i].skip
+        if nth >= skip && nth - skip < s.site.rules[i].times { return .Some(s.site.rules[i].answer.clone()) }
+    }
+    .None
+}
+
+/// What a healthy X answers.
+priv fn usual(site: Site, req: http.ClientRequest, whole_file: bool) -> Reply {
+    let url = req.url
+    if url.starts_with("https://x.com/") {
+        let cookies = req.headers.get("cookie") ?? ""
+        let csrf = req.headers.get("x-csrf-token") ?? ""
+        let logged_in = cookies.contains("auth_token=${site.login}")
+        // X shows this page with or without a login.
+        if url == "https://x.com/i/jf/" { return text_reply(200, signing_page(site)) }
+        if !logged_in { return text_reply(401, r#"{"errors":[{"code":32,"message":"Could not authenticate you."}]}"#) }
+        if csrf.is_empty() || !cookies.contains("ct0=$csrf") || !req.headers.contains("x-client-transaction-id") {
+            return text_reply(403, r#"{"errors":[{"code":353,"message":"This request requires a matching csrf cookie and header."}]}"#)
+        }
+        let variables = variables_of(url)
+        if url.contains("/UserByScreenName?") {
+            if !variables.contains("\"screen_name\":\"${site.user}\"") { return text_reply(200, r#"{"data":{}}"#) }
+            return text_reply(200, user_reply(site.user_id, site.user))
+        }
+        if url.contains("/Likes?") && variables.contains("\"userId\":\"${site.user_id}\"") {
+            return text_reply(200, likes_after(site, cursor_in(variables)))
+        }
+        return text_reply(404, "")
+    }
+    if url.starts_with("https://abs.twimg.com/") && url.contains("/ondemand.s.c0ffee1a.js") {
+        return text_reply(200, script(site))
+    }
+    if url.starts_with("https://pbs.twimg.com/media/") || url.starts_with("https://video.twimg.com/") {
+        return media(site, url, if whole_file { "" } else { req.headers.get("range") ?? "" })
+    }
+    text_reply(404, "")
+}
+
+/// Page `n` has the cursor `page-n`. The first one has none.
+priv fn likes_after(site: Site, cursor: str) -> str {
+    let page: u64 = if cursor.is_empty() { 1 } else { std.num.parse_u64(cursor.replace("page-", "")) ?? 0 }
+    if page == 0 || page > site.likes.len() { return likes_page([], cursor) }
+    likes_page(site.likes[page - 1], "page-${page + 1}")
+}
+
+priv fn signing_page(site: Site) -> str {
+    let page = "<!DOCTYPE html><html><head><meta name=\"twitter-site-verification\" content=\"${site.key}\"/></head><body><div id=\"loading-x-anim-svgs\">"
+    for i in 0..4 {
+        page.push("<svg viewBox=\"0 0 24 24\" id=\"loading-x-anim-$i\"><g><path d=\"M1 2z\"></path><path d=\"${ANIMATIONS[i]}\"></path></g></svg>")
+    }
+    page.push("</div><script>")
+    page.push(r#"e=>e+"."+({7:"shared",20113:"ondemand.s"}[e]||e)+"."+{7:"beef01",20113:"c0ffee1"}[e]+"a.js""#)
+    page.push("</script></body></html>")
+    page
+}
+
+priv fn script(site: Site) -> str {
+    let js = "let a=[1,2];"
+    for p in site.positions { js.push("t+=(k[$p], 16);") }
+    js
+}
+
+/// The bytes that the made-up media server sends for `url`. They follow from the address and position,
+/// so that a file that mixes two addresses or loses a part is wrong.
+pub fn media_bytes(url: str, size: u64) -> Vec<u8> {
+    let seed: u64 = 7
+    for i in 0..url.len() { seed = (seed * 31 + url.byte(i).to_u64()) % 65_521 }
+    [((seed + i * 7 + i / 251) % 256).to_u8() for i in 0..size]
+}
+
+priv fn size_of_media(site: Site, url: str) -> u64 {
+    for s in site.sizes { if url.contains(s.0) { return s.1 } }
+    DEFAULT_SIZE
+}
+
+priv fn media(site: Site, url: str, range: str) -> Reply {
+    let data = media_bytes(url, size_of_media(site, url))
+    let kind = if url.contains(".mp4") { "video/mp4" } else { "image/jpeg" }
+    let headers: Vec<(str, str)> = [("content-type", kind), ("last-modified", MODIFIED), ("accept-ranges", "bytes")]
+    let from = (try std.num.parse_u64(range.replace("bytes=", "").replace("-", ""))).ok()
+    let status: u16 = 200
+    let all = data.len()
+    if from is .Some(start) {
+        if start >= all {
+            status = 416
+            data = []
+            headers.push(("content-range", "bytes */$all"))
+        } else {
+            status = 206
+            data = data.slice(start, all)
+            headers.push(("content-range", "bytes $start-${all - 1}/$all"))
+        }
+    }
+    headers.push(("content-length", "${data.len()}"))
+    let reply = Reply { status, headers: http.ClientHeaders.new(), body: .Some(Body { data, media: true }), media: true }
+    add(mut reply.headers, headers)
+    reply
+}
+
+priv fn text_reply(status: u16, body: str) -> Reply {
+    Reply { status, headers: http.ClientHeaders.new(), body: .Some(Body { data: std.bytes.of_str(body) }) }
+}
+
+priv fn add(mut to: http.ClientHeaders, more: Vec<(str, str)>) {
+    for h in more { to.append(h.0, h.1) ?? () }
+}
+
+/// The JSON text of the query parameter `variables`.
+priv fn variables_of(url: str) -> str {
+    let start = url.find("variables=") ?? return ""
+    let from = start + "variables=".len()
+    let end = url.find_from("&", from) ?? url.len()
+    let text = ""
+    std.enc.push_percent_decode_lossy(mut text, url[from..end])
+    text
+}
+
+priv fn cursor_in(variables: str) -> str {
+    std.json.Cursor.new(variables).str_or("cursor", "") ?? ""
+}
+
+priv fn lost(url: str) -> http.ClientError {
+    .Request { method: .Get, url: url.clone(), kind: .Transport { detail: "the made-up connection broke" } }
+}

@@ -1,0 +1,86 @@
+/// Which media to download, from where, and under which name.
+namespace utils.x
+
+/// An item with the address of its best copy.
+@derive(Eq)
+priv struct Wanted {
+    item: Item
+    address: str
+}
+
+priv const BEST_SIZE: str = "orig"
+/// What to try, in order, when X does not have the original photo any more.
+priv const SMALLER_SIZES: [str; 4] = ["4096x4096", "large", "medium", "small"]
+
+/// Milliseconds since 1970 at which X started to count its ids. The upper bits of an id hold its time.
+priv const ID_EPOCH_MS: i64 = 1_288_834_974_657
+
+/// Why `include` leaves this post out.
+priv fn left_out(post: Post, include: Include) -> Option<SkipReason> {
+    for r in post.relations {
+        let wanted = match r {
+            .Retweet => include.retweets
+            .Quote => include.quotes
+            .Reply => include.replies
+            _ => true
+        }
+        if !wanted { return .Some(r) }
+    }
+    .None
+}
+
+priv fn item_of(post: Post, media: Media, naming: Naming) -> Item {
+    Item {
+        media_id: media.id.clone()
+        tweet_id: post.tweet_id.clone()
+        number: media.number
+        author: post.author.clone()
+        tweet_date: date_of(post.tweet_id)
+        kind: media.kind
+        file_name: file_name(naming, media.id, post.tweet_id, media.number, media.extension)
+    }
+}
+
+/// Seconds since 1970, UTC. Ids from before 2010 hold no time and give 0.
+priv fn date_of(tweet_id: str) -> i64 {
+    let id = std.num.parse_i64(tweet_id) ?? 0
+    if id < 1 << 31 { 0 } else { ((id >> 22) + ID_EPOCH_MS) / 1000 }
+}
+
+priv fn file_name(naming: Naming, media_id: str, tweet_id: str, number: u64, extension: str) -> str {
+    let stem = match naming {
+        .MediaId => name_part(media_id)
+        .TweetId => "${name_part(tweet_id)}_$number"
+    }
+    "$stem.${name_part(extension)}"
+}
+
+/// The ids come from X, so replace whatever Windows does not allow in a file name. A full stop goes too,
+/// which keeps the files of the program itself, such as `.twdl-history.jsonl`, apart from media.
+priv fn name_part(id: str) -> str {
+    let safe = ""
+    for c in id.chars() { if std.text.is_alphanumeric(c) || c == '-' { safe.push_char(c) } else { safe.push("_") } }
+    safe
+}
+
+/// The names that a finished file of this item can have. A photo that gallery-dl saved is named after its
+/// content, which can differ from X's address.
+priv fn possible_names(item: Item) -> Vec<str> {
+    let extensions: Vec<str> = [extension_of(item.file_name)]
+    if item.kind == .Photo { for e in ["jpg", "png", "webp", "gif"] { extensions.push(e.clone()) } }
+    let names: Vec<str> = []
+    for e in extensions {
+        for n in [Naming.MediaId, .TweetId] { names.push(file_name(n, item.media_id, item.tweet_id, item.number, e)) }
+    }
+    names
+}
+
+/// Where to look for the file, the best copy first. Only photos come in other sizes.
+priv fn addresses(wanted: Wanted) -> Vec<str> {
+    let all = [wanted.address.clone()]
+    if wanted.item.kind == .Photo && wanted.address.ends_with("=$BEST_SIZE") {
+        let base = wanted.address[..wanted.address.len() - BEST_SIZE.len()]
+        for size in SMALLER_SIZES { all.push("$base$size") }
+    }
+    all
+}

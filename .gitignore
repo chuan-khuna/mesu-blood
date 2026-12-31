@@ -45,5 +45,8 @@ node_modules/
 .env.*
 !.env.example
 
+# A browser's cookie export holds a live login
+*cookies*.txt
+
 # Claude Code local settings
 .claude/settings.local.json

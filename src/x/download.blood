@@ -1,0 +1,188 @@
+/// Downloads one file. It arrives in a `.part` file, which gets its real name when it is complete.
+namespace utils.x
+
+/// How one download ended.
+priv enum Ending {
+    Saved { bytes: u64 }
+    Failed { reason: str }
+    /// The front-end asked to pause or stop. The `.part` file stays for later.
+    Interrupted
+}
+
+/// How one request for a file ended.
+priv enum Attempt {
+    /// The `.part` file holds everything.
+    Complete { bytes: u64, modified: Option<std.time.Timestamp> }
+    /// The same request may work later.
+    Lost { reason: str }
+    /// The server does not have this file. Another size may work.
+    Refused { reason: str }
+    Interrupted
+}
+
+/// The `.part` file cannot become the file that the server has.
+priv struct Unfit {
+    reason: str
+}
+
+/// The part of a file that is about to arrive.
+@derive(Copy)
+priv struct Delivery {
+    /// The place of its first byte in the file.
+    from: u64
+    /// Bytes that are in the `.part` file already.
+    kept: u64
+    /// The size of the whole file.
+    total: Option<u64>
+    modified: Option<std.time.Timestamp>
+}
+
+priv const CHUNK: u64 = 64 * 1024
+/// How many of the last bytes of an unfinished file to ask for again. After a power failure the end of the
+/// file can hold zeros, and the comparison shows it.
+priv const OVERLAP: u64 = 1024
+/// A large file may take any time, but a silent server may not, because a stop waits for it.
+priv const MEDIA_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 0, idle_ms: 30_000 }
+
+priv fn download(folder: str, wanted: Wanted) -> Ending needs { http.Client, std.sys.Fs, std.sys.Clock, Front } {
+    let reason = ""
+    for address in addresses(wanted) {
+        match fetch(folder, wanted, address) {
+            .Complete { bytes, modified } => {
+                try { finish(part_path(folder, wanted, address), in_folder(folder, wanted.item.file_name), modified)? } catch {
+                    e => return .Failed("The finished file could not be given its name: ${e.kind.message()}.")
+                }
+                return .Saved(bytes)
+            }
+            .Interrupted => return .Interrupted
+            // A smaller photo would take the place of a better one that the next run may still get.
+            .Lost { reason } => return .Failed(reason.clone())
+            .Refused { reason: why } => reason = why.clone()
+        }
+    }
+    .Failed(reason)
+}
+
+/// Each address has its own `.part` file, because another size is another file.
+priv fn part_path(folder: str, wanted: Wanted, address: str) -> str {
+    let extension = extension_of(wanted.item.file_name)
+    // A smaller photo has the address `...&name=<size>`.
+    let size: str = if address == wanted.address { "" } else { after_last(address, "=") }
+    let stem = name_part(wanted.item.media_id)
+    in_folder(folder, if size.is_empty() { "$stem.$extension.part" } else { "$stem.$size.$extension.part" })
+}
+
+priv fn finish(part: str, path: str, modified: Option<std.time.Timestamp>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if modified is .Some(value) { std.sys.Fs.set_times(part, .Now, .At { value })? }
+    std.sys.Fs.rename(part, path)?
+}
+
+/// Requests a file until it is complete, and goes on where the last request stopped.
+priv fn fetch(folder: str, wanted: Wanted, address: str) -> Attempt needs { http.Client, std.sys.Fs, std.sys.Clock, Front } {
+    let part = part_path(folder, wanted, address)
+    let retries: u64 = 0
+    loop {
+        if Front.mode() != .Going { return .Interrupted }
+        let attempt = fetch_once(part, wanted.item, address)
+        if !(attempt is .Lost) || retries == MAX_RETRIES { return attempt }
+        retries += 1
+        nap_until(std.sys.Clock.wall().ns + retries.to_i64() * SECOND)
+    }
+}
+
+priv fn fetch_once(part: str, item: Item, address: str) -> Attempt needs { http.Client, std.sys.Fs, Front } {
+    let kept: u64 = if (try std.sys.Fs.stat(part)).ok() is .Some(s) { s.len } else { 0 }
+    let from = kept.saturating_sub(OVERLAP)
+    let request = media_request(address, from) ?? return .Refused("The address of the file is not valid.")
+    let opened = try { http.Client.open(request)? } catch {
+        e => return if e.is_retryable() { .Lost(network_problem(e)) } else { .Refused(network_problem(e)) }
+    }
+    let (status, headers, body) = opened.into_parts()
+    defer body.close_quiet()
+    try {
+        match move judge_media(status, headers, from, kept)? {
+            .Ok(delivery) => receive(mut body, part, item, delivery)?
+            .Err(attempt) => attempt
+        }
+    } catch {
+        Unfit { reason } => {
+            // The next request starts again.
+            try { std.sys.Fs.remove(part)? } catch {
+                e => return .Refused("The unfinished file ${e.path} could not be removed: ${e.kind.message()}.")
+            }
+            .Lost(reason.clone())
+        }
+    }
+}
+
+/// Media servers get no cookies.
+priv fn media_request(address: str, from: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    let request = http.ClientRequest.get(address)
+        .with_timeout(MEDIA_TIMEOUT)
+        .with_max_response_bytes(std.u64.MAX)
+        .with_header("User-Agent", USER_AGENT)?
+        .with_header("Accept", "*/*")?
+        .with_header("Referer", "https://x.com/")?
+    if from == 0 { request } else { request.with_header("Range", "bytes=$from-")? }
+}
+
+/// Decides from the first lines of an answer whether its body belongs in the `.part` file.
+priv fn judge_media(status: u16, headers: http.ClientHeaders, from: u64, kept: u64) -> Result<Delivery, Attempt> fails { Unfit } {
+    let modified = http.parse_date(headers.get("last-modified") ?? "")
+    let range = headers.get("content-range") ?? ""
+    let whole = (try std.num.parse_u64(after_last(range, "/"))).ok()
+    let is_longer = whole is .Some(size) && kept > size
+    if status == 416 || status == 206 && is_longer { fail Unfit { reason: "The unfinished file was longer than the file on the server." } }
+    if status == 408 || status == 429 || status >= 500 { return .Err(.Lost("The server answered HTTP $status.")) }
+    if status != 200 && status != 206 { return .Err(.Refused("The server answered HTTP $status.")) }
+    if (headers.get("content-type") ?? "").starts_with("text/html") {
+        return .Err(.Refused("The server sent a web page instead of the file."))
+    }
+    if status == 206 {
+        if !range.starts_with("bytes $from-") { fail Unfit { reason: "The server sent another part of the file." } }
+        return .Ok(Delivery { from, kept, total: whole, modified })
+    }
+    // The server may ignore the request to continue. Then the whole file arrives.
+    .Ok(Delivery { from: 0, kept: 0, total: (try std.num.parse_u64(headers.get("content-length") ?? "")).ok(), modified })
+}
+
+priv fn receive(mut body: http.BodyHandle, part: str, item: Item, delivery: Delivery) -> Attempt needs { http.Client, std.sys.Fs, Front } fails { Unfit } {
+    let received = delivery.kept
+    let total = delivery.total
+    try {
+        // What the server sends again, and how much of it was the same so far.
+        let end = end_of(part, delivery)?
+        let same: u64 = 0
+        let file = std.sys.Fs.open(part, if received == 0 { .Truncate } else { .Append })?
+        defer std.sys.Fs.close_quiet(file)
+        Front.report(.FileStarted { item: item.clone(), received, total })
+        loop {
+            if Front.mode() != .Going { return .Interrupted }
+            let chunk = http.Client.read_body(mut body, CHUNK)?
+            let again = std.num.min(end.len() - same, chunk.data.len())
+            if chunk.data[..again] != end[same..same + again] { fail Unfit { reason: "The unfinished file was damaged." } }
+            same += again
+            std.sys.Fs.write_all(file, chunk.data[again..])?
+            received += chunk.data.len() - again
+            Front.report_progress(.BytesReceived { media_id: item.media_id.clone(), received, total })
+            if chunk.done { break }
+        }
+        if same < end.len() { return .Lost("The connection was lost.") }
+        std.sys.Fs.sync(file, .Stable)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Lost("The file could not be written: ${kind.message()}.")
+        Unfit { reason } => fail Unfit { reason: reason.clone() }
+        e => return .Lost(network_problem(e))
+    }
+    if received == 0 { return .Refused("The server sent an empty file.") }
+    if total is .Some(size) && received != size { return .Lost("The connection was lost.") }
+    .Complete { bytes: received, modified: delivery.modified }
+}
+
+/// The bytes of the `.part` file from the place where the delivery begins.
+priv fn end_of(part: str, delivery: Delivery) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if delivery.kept == 0 { return [] }
+    let file = std.sys.Fs.open(part, .Read)?
+    defer std.sys.Fs.close_quiet(file)
+    std.sys.Fs.read_exact_at(file, delivery.from, delivery.kept - delivery.from)?
+}

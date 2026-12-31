@@ -1,0 +1,115 @@
+/// Which tweets and media a run takes, and which copy.
+namespace utils.x
+
+/// One like of each sort, with one item in every tweet.
+priv fn mixed_page() -> Vec<str> {
+    let original = utils.x.sim.tweet("1600000000000000001", "ann", [utils.x.sim.photo("fromRetweet")])
+    let quoted = utils.x.sim.tweet("1600000000000000002", "ann", [utils.x.sim.photo("fromQuote")])
+    let promoted = utils.x.sim.tweet("1790000000000000004", "shop", [utils.x.sim.photo("fromAd")])
+    [
+        liked("1790000000000000009", "bob_k", [utils.x.sim.photo("own")])
+        utils.x.sim.entry("1790000000000000008", utils.x.sim.retweet("1790000000000000008", "bob_k", original))
+        utils.x.sim.entry("1790000000000000007", utils.x.sim.quote("1790000000000000007", "bob_k", [utils.x.sim.photo("besideQuote")], quoted))
+        utils.x.sim.entry("1790000000000000006", utils.x.sim.reply("1790000000000000006", "bob_k", [utils.x.sim.photo("fromReply")]))
+        utils.x.sim.ad("1790000000000000004", promoted)
+        utils.x.sim.removed("1790000000000000003")
+        utils.x.sim.tombstone("1790000000000000002")
+        liked("1790000000000000001", "bob_k", [utils.x.sim.lost_photo("lost"), utils.x.sim.photo("second")])
+        liked("1790000000000000000", "bob_k", [])
+    ]
+}
+
+test "each reason to skip is counted, and nothing else is missed" {
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [mixed_page()] }) } {
+        set_up()?
+        std.sys.Fs.make_dir_all(OUT)?
+        put("$OUT/own.jpg", "saved long ago")?
+        let told = go_once(settings())?
+        assert reported(told, "finished") == ["besideQuote", "second"]
+        assert told.summary.skipped == [
+            SkipCount { reason: .AlreadySaved, count: 1 }
+            SkipCount { reason: .Retweet, count: 1 }
+            SkipCount { reason: .Quote, count: 1 }
+            SkipCount { reason: .Reply, count: 1 }
+            SkipCount { reason: .Ad, count: 1 }
+            SkipCount { reason: .RemovedTweet, count: 2 }
+            SkipCount { reason: .UnavailableMedia, count: 1 }
+        ]
+        assert told.events.contains(.ItemSkipped { reason: .Ad, tweet_id: "1790000000000000004", item: .None })
+        assert told.events.contains(.ItemSkipped { reason: .RemovedTweet, tweet_id: "1790000000000000003", item: .None })
+    }
+}
+
+test "retweets, quoted tweets and replies are each included on request" {
+    let cases: Vec<(Include, Vec<str>)> = [
+        (Include {}, ["own", "besideQuote", "second"])
+        (Include { retweets: true }, ["own", "fromRetweet", "besideQuote", "second"])
+        (Include { quotes: true }, ["own", "besideQuote", "fromQuote", "second"])
+        (Include { replies: true }, ["own", "besideQuote", "fromReply", "second"])
+    ]
+    for (include, expected) in cases {
+        provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [mixed_page()] }) } {
+            set_up()?
+            assert reported(go_once(Settings { include, ..settings() })?, "finished") == expected
+        }
+    }
+}
+
+test "a retweet is recorded with its own id and the original author" {
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [mixed_page()] }) } {
+        set_up()?
+        let _ = go_once(Settings { include: Include { retweets: true, quotes: true }, ..settings() })?
+        let sources = ["${r.media_id} ${r.tweet_id} ${r.author}" for r in history()?]
+        assert sources.contains("fromRetweet 1790000000000000008 ann")
+        assert sources.contains("fromQuote 1600000000000000002 ann")
+    }
+}
+
+test "the number of an item is its place in the tweet, also after an unavailable one" {
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [mixed_page()] }) } {
+        set_up()?
+        let _ = go_once(Settings { naming: .TweetId, ..settings() })?
+        assert media_files()?.contains("1790000000000000001_2.jpg")
+    }
+}
+
+test "wrapped tweets and tweets in a conversation count too" {
+    let page: Vec<str> = [
+        utils.x.sim.entry("1790000000000000003", utils.x.sim.limited(utils.x.sim.tweet("1790000000000000003", "bob_k", [utils.x.sim.photo("limited")])))
+        utils.x.sim.conversation([
+            utils.x.sim.tweet("1790000000000000002", "bob_k", [utils.x.sim.photo("talk1")])
+            utils.x.sim.tweet("1790000000000000001", "bob_k", [utils.x.sim.photo("talk2")])
+        ])
+    ]
+    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [page] }) } {
+        set_up()?
+        assert reported(go_once(settings())?, "finished") == ["limited", "talk1", "talk2"]
+    }
+}
+
+test "a photo falls back to the next smaller size" {
+    let sizes: Vec<str> = ["orig", "4096x4096", "large", "medium", "small"]
+    for available in 1..sizes.len() {
+        let rules = [utils.x.sim.always("name=${sizes[i]}", utils.x.sim.status(404)) for i in 0..available]
+        provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [[one_photo("1790000000000000001", "pic")]], rules }) } {
+            set_up()?
+            assert go_once(settings())?.summary.saved == 1
+            assert holds("pic.jpg", utils.x.sim.photo_url("pic", sizes[available]), utils.x.sim.DEFAULT_SIZE)?
+            assert requests("/media/pic").len() == available + 1
+        }
+    }
+}
+
+test "a photo without any size fails once and does not stop the others" {
+    let site = utils.x.sim.Site { likes: [many_photos("pic", 3)], rules: [utils.x.sim.always("/media/pic1?", utils.x.sim.status(404))] }
+    provide { Machine, utils.x.sim.Web(site) } {
+        set_up()?
+        let told = go_once(settings())?
+        assert told.summary.outcome == .Finished
+        assert reported(told, "finished") == ["pic0", "pic2"]
+        assert told.summary.failed.len() == 1
+        assert told.summary.failed[0].item.media_id == "pic1"
+        assert told.summary.failed[0].reason == "The server answered HTTP 404."
+        assert requests("/media/pic1?").len() == 5
+    }
+}
