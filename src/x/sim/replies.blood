@@ -1,5 +1,5 @@
 /// Hand-written replies in the shape of X's API. Every name, id and text is invented.
-namespace utils.x.sim
+namespace mesu.x.sim
 
 /// A photo of a tweet. `id` is also the name of its file.
 pub fn photo(id: str) -> str {

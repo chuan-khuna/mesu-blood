@@ -1,5 +1,5 @@
 /// Tests of the X tool as a person meets it. No login and no network: the tests play the run's part.
-namespace utils
+namespace mesu
 
 priv const LIKED: str = "D:\\liked"
 priv const LOGIN: str = "D:\\keys\\cookies.txt"
@@ -24,7 +24,7 @@ priv fn liking(w: f32 = NEW_W, h: f32 = 760.0) -> Play {
     p
 }
 
-priv fn Play.liked(mut p: Play, move event: utils.x.Event) { p.tell(.Likes(.Run { event, utc_offset: 0 })) }
+priv fn Play.liked(mut p: Play, move event: mesu.x.Event) { p.tell(.Likes(.Run { event, utc_offset: 0 })) }
 
 priv fn Play.likes_jobs(p: Play) -> Vec<LikesJob> {
     let out: Vec<LikesJob> = []
@@ -33,27 +33,27 @@ priv fn Play.likes_jobs(p: Play) -> Vec<LikesJob> {
 }
 
 /// What the run was told.
-priv fn Play.told(p: Play) -> Vec<utils.x.Command> {
-    let out: Vec<utils.x.Command> = []
+priv fn Play.told(p: Play) -> Vec<mesu.x.Command> {
+    let out: Vec<mesu.x.Command> = []
     for a in p.asked { if a is .TellLikes { command } { out.push(command) } }
     out
 }
 
-priv fn tweet_item(n: u64, kind: utils.x.MediaKind = .Photo) -> utils.x.Item {
-    utils.x.Item { media_id: "m$n", tweet_id: "t$n", number: 1, author: "bob_k", tweet_date: 1_700_000_000, kind, file_name: if kind is .Photo { "m$n.jpg" } else { "m$n.mp4" } }
+priv fn tweet_item(n: u64, kind: mesu.x.MediaKind = .Photo) -> mesu.x.Item {
+    mesu.x.Item { media_id: "m$n", tweet_id: "t$n", number: 1, author: "bob_k", tweet_date: 1_700_000_000, kind, file_name: if kind is .Photo { "m$n.jpg" } else { "m$n.mp4" } }
 }
 
-priv fn like_saved(n: u64, kind: utils.x.MediaKind = .Photo) -> utils.x.Event {
+priv fn like_saved(n: u64, kind: mesu.x.MediaKind = .Photo) -> mesu.x.Event {
     let i = tweet_item(n, kind)
     .FileFinished { path: "$LIKED\\${i.file_name}", item: i, bytes: 10 }
 }
 
-priv fn like_failed(n: u64) -> utils.x.Event { .FileFailed { failed: utils.x.FailedFile { item: tweet_item(n), reason: "The connection was lost." } } }
+priv fn like_failed(n: u64) -> mesu.x.Event { .FileFailed { failed: mesu.x.FailedFile { item: tweet_item(n), reason: "The connection was lost." } } }
 
-priv fn likes_ended(move outcome: utils.x.Outcome) -> utils.x.Event { .RunEnded { summary: utils.x.RunSummary { outcome } } }
+priv fn likes_ended(move outcome: mesu.x.Outcome) -> mesu.x.Event { .RunEnded { summary: mesu.x.RunSummary { outcome } } }
 
 test "Start begins a run with the id and the choices, and remembers a new id" {
-    let p = likes_opened(LikesChoices { cookie_file: LOGIN, include: utils.x.Include { quotes: true }, most: .Some(100) })
+    let p = likes_opened(LikesChoices { cookie_file: LOGIN, include: mesu.x.Include { quotes: true }, most: .Some(100) })
     p.click("ONLY NEW")
     p.input(.Focus { id: likes_link_id() })
     p.input(.Commit { text: "https://x.com/ada_l/likes" })
@@ -62,7 +62,7 @@ test "Start begins a run with the id and the choices, and remembers a new id" {
     assert p.asked[1] == Ask.RememberLikes { choice: .Link { link: "https://x.com/ada_l/likes" } }
     let jobs = p.likes_jobs()
     assert jobs.len() == 1 && jobs[0].link.user() == "ada_l"
-    assert jobs[0].settings == utils.x.Settings { output_dir: "D:\\app\\likes", cookie_file: LOGIN, include: utils.x.Include { quotes: true }, only_new: true, item_limit: .Some(100) }
+    assert jobs[0].settings == mesu.x.Settings { output_dir: "D:\\app\\likes", cookie_file: LOGIN, include: mesu.x.Include { quotes: true }, only_new: true, item_limit: .Some(100) }
     assert p.shows("Checking your login") && p.shows("Saving to D:\\app\\likes")
     p.liked(.LoginChecked)
     assert p.shows("Downloading the likes of @ada_l")
@@ -90,7 +90,7 @@ test "Start explains what is missing" {
 test "progress shows every current file, the whole run and the totals" {
     let p = liking()
     for n in 0..4 { p.liked(.ItemFound { item: tweet_item(n) }) }
-    for reason in [utils.x.SkipReason.AlreadySaved, .AlreadySaved, .Reply] { p.liked(.ItemSkipped { reason, tweet_id: "t", item: .None }) }
+    for reason in [mesu.x.SkipReason.AlreadySaved, .AlreadySaved, .Reply] { p.liked(.ItemSkipped { reason, tweet_id: "t", item: .None }) }
     p.liked(.FileStarted { item: tweet_item(1), received: 0, total: .Some(4_000_000) })
     p.liked(.FileStarted { item: tweet_item(2), received: 0, total: .None })
     p.liked(.BytesReceived { media_id: "m1", received: 1_500_000, total: .Some(4_000_000) })
@@ -118,7 +118,7 @@ test "Pause, Continue and Stop reach the run, and the screen waits for its answe
     p.liked(.Paused)
     assert button_in(p.ses.scene, "Pause").is_some()
     p.click("Stop")
-    assert p.told() == [utils.x.Command.Pause, .Continue, .Pause, .Continue, .Stop]
+    assert p.told() == [mesu.x.Command.Pause, .Continue, .Pause, .Continue, .Stop]
     assert p.shows("Stopping") && button_in(p.ses.scene, "Stop").is_none()
     p.liked(likes_ended(.Stopped))
     p.tell(.Likes(.RunReturned))
@@ -137,7 +137,7 @@ test "a wait for X counts down and ends by itself" {
 }
 
 test "a login problem explains how to export new cookies" {
-    for (problem, words) in [(utils.x.LoginProblem.Missing, "holds no X login"), (.Expired, "has expired"), (.Rejected, "did not accept"), (.AccountLocked, "has locked this account")] {
+    for (problem, words) in [(mesu.x.LoginProblem.Missing, "holds no X login"), (.Expired, "has expired"), (.Rejected, "did not accept"), (.AccountLocked, "has locked this account")] {
         let p = liking()
         p.liked(likes_ended(.Login { problem }))
         p.tell(.Likes(.RunReturned))
@@ -158,7 +158,7 @@ test "failed files say why, and Retry tries them again" {
     p.click("FAILED (1)")
     assert p.shows("m2.jpg") && p.shows("Photo by @bob_k") && p.shows("The connection was lost.")
     p.click("Retry failed files")
-    assert p.told() == [utils.x.Command.RetryFailed] && p.s.likes.files.failed.is_empty()
+    assert p.told() == [mesu.x.Command.RetryFailed] && p.s.likes.files.failed.is_empty()
     p.liked(like_saved(2))
     p.liked(likes_ended(.Finished))
     assert p.shows("Every new file is saved.") && p.s.likes.files.saved.len() == 2
@@ -169,7 +169,7 @@ test "a new run after failed files waits until the last one has let go" {
     p.liked(like_failed(1))
     p.liked(likes_ended(.Finished))
     p.click("Start")
-    assert p.told() == [utils.x.Command.Stop] && p.likes_jobs().is_empty()
+    assert p.told() == [mesu.x.Command.Stop] && p.likes_jobs().is_empty()
     p.liked(likes_ended(.Stopped))
     assert p.shows("Checking your login")
     p.tell(.Likes(.RunReturned))
@@ -182,7 +182,7 @@ test "the window closes after both runs have ended" {
     p.type_in("https://a.com/1.jpg")
     p.click("Start")
     p.tell(.CloseAsked)
-    assert p.told() == [utils.x.Command.Stop] && !p.ses.quit()
+    assert p.told() == [mesu.x.Command.Stop] && !p.ses.quit()
     p.run(.RunEnded(.Stopped))
     assert !p.ses.quit()
     p.liked(likes_ended(.Stopped))

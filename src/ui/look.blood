@@ -1,7 +1,7 @@
 /// Sizes, colours and small pieces that the whole window shares. The look is that of the X likes downloader:
 /// one typewriter face, square corners and words on blocks of colour, here in blue and cyan and with dithered
 /// bars.
-namespace utils
+namespace mesu
 
 /// The strip that takes the place of the title bar. Windows moves the window by it and draws its three
 /// buttons there. `Desk.free_title` keeps a place for the settings button.

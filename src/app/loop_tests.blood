@@ -1,7 +1,7 @@
 /// Tests of the whole program without a screen: the window's loop, its tasks, a real run, a disk in memory,
 /// scripted servers and a scripted Windows. The person's part presses the controls through the same queue that
 /// Windows fills.
-namespace utils
+namespace mesu
 
 /// Plays Windows, and writes down what it was asked.
 priv layer Desk.Script(log: std.sync.Channel<str>): Desk {
@@ -22,10 +22,10 @@ priv layer PageEngine.Script: PageEngine needs { std.sys.Fs, std.sys.Clock, std.
 
 /// The real run of the X tool, against a made-up X that has lost one of its photos.
 priv layer LikesEngine.Script: LikesEngine needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    fn run(job: LikesJob, commands: std.sync.Channel<utils.x.Command>, events: std.sync.Channel<utils.x.Event>) {
-        let tweets = [utils.x.sim.entry("${1_790_000_000_000_000_000 + i}", utils.x.sim.tweet("${1_790_000_000_000_000_000 + i}", "bob_k", [utils.x.sim.photo("pic$i")])) for i in 0..4]
-        let site = utils.x.sim.Site { likes: [tweets], rules: [utils.x.sim.always("/media/pic1?", utils.x.sim.status(404))] }
-        provide { utils.x.sim.Web(site) } { let _ = utils.x.run(job.link, job.settings, commands, events) }
+    fn run(job: LikesJob, commands: std.sync.Channel<mesu.x.Command>, events: std.sync.Channel<mesu.x.Event>) {
+        let tweets = [mesu.x.sim.entry("${1_790_000_000_000_000_000 + i}", mesu.x.sim.tweet("${1_790_000_000_000_000_000 + i}", "bob_k", [mesu.x.sim.photo("pic$i")])) for i in 0..4]
+        let site = mesu.x.sim.Site { likes: [tweets], rules: [mesu.x.sim.always("/media/pic1?", mesu.x.sim.status(404))] }
+        provide { mesu.x.sim.Web(site) } { let _ = mesu.x.run(job.link, job.settings, commands, events) }
     }
 }
 
@@ -41,7 +41,7 @@ priv fn press(mut r: ui.app.Runner<ui.app.Main, Msg>, label: str) -> Vec<ui.engi
     [event(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, (id.bits & 0xffff_ffff).to_u32().to_i32(), (id.bits >> 32).to_u32().to_i32())]
 }
 
-priv const PROGRAM: str = "D:\\app\\utils.exe"
+priv const PROGRAM: str = "D:\\app\\mesu.exe"
 /// Seconds until a test gives up on a screen that does not come.
 priv const PATIENCE: i64 = 20
 

@@ -1,4 +1,4 @@
-namespace utils
+namespace mesu
 
 test "the answer of the dialog is one path, or a folder and names" {
     assert picked_paths(std.sys.utf8_to_utf16_nul("D:\\a.txt\0"))? == ["D:\\a.txt"]

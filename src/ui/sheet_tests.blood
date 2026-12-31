@@ -1,4 +1,4 @@
-namespace utils
+namespace mesu
 
 priv fn typed(text: str) -> Sheet {
     let s = Sheet {}

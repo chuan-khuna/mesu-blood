@@ -1,5 +1,5 @@
 /// Reads image links from lines of text.
-namespace utils
+namespace mesu
 
 /// What the lines of a list hold.
 @derive(Eq)

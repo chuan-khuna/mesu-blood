@@ -1,6 +1,6 @@
 /// The files of one tool: those that download now, those that a run saved, and those that failed. The image tool and
 /// the X tool have one each.
-namespace utils
+namespace mesu
 
 /// A file that downloads now.
 @derive(Eq)

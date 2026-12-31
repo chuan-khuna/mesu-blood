@@ -1,6 +1,6 @@
 /// Everything on screen, as one value. A message from the person or from the run changes it through `update`,
 /// drawing only reads it, and work for other threads leaves it as an `Ask`.
-namespace utils
+namespace mesu
 
 /// What the window can do. Each tool has its own controls, and all can work at the same time.
 @derive(Copy, Eq, Show)
@@ -53,7 +53,7 @@ pub enum Ask {
     RememberLikes { choice: LikesChoice }
     PickPath { what: LikesPath }
     StartLikes { job: LikesJob }
-    TellLikes { command: utils.x.Command }
+    TellLikes { command: mesu.x.Command }
     LoadThumb { tool: Tool, file: u64, media: SavedMedia, size: PixelSize }
     /// Frees a picture that is no longer on screen.
     Release { image: ui.ImageId }

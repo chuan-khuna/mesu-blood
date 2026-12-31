@@ -1,5 +1,5 @@
 /// Pause, continue, stop and retry, and two runs at the same time.
-namespace utils.x
+namespace mesu.x
 
 priv fn position_file() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.read_text("$OUT/.twdl-position-ada_l.json")?
@@ -8,9 +8,9 @@ priv fn position_file() -> str needs { std.sys.Fs } fails { std.sys.IoError, std
 test "a stop between two pages ends the run, and the next run goes on with the second page" {
     let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
     defer commands.release()
-    let site = utils.x.sim.Site { likes: two_pages() }
+    let site = mesu.x.sim.Site { likes: two_pages() }
     // The last file of the first page is on its way when the command arrives.
-    provide { Machine, utils.x.sim.Web(site), Presses("vid1", 1, [.Stop], commands) } {
+    provide { Machine, mesu.x.sim.Web(site), Presses("vid1", 1, [.Stop], commands) } {
         set_up()?
         let told = go_with(settings(), commands)?
         assert told.summary == RunSummary { outcome: .Stopped, saved: 3 }
@@ -21,7 +21,7 @@ test "a stop between two pages ends the run, and the next run goes on with the s
         // A like that is newer than the stop waits for the run after the next one.
         let newer = two_pages()
         newer[0].push(one_photo("1790000000000000009", "newer"))
-        utils.x.sim.Control.change(utils.x.sim.Site { likes: newer })
+        mesu.x.sim.Control.change(mesu.x.sim.Site { likes: newer })
         let next = go_once(settings())?
         assert next.summary == RunSummary { outcome: .Finished, saved: 1 }
         assert reported(next, "finished") == ["gif1"]
@@ -34,10 +34,10 @@ test "a stop between two pages ends the run, and the next run goes on with the s
 test "a run starts from the top when X refuses the place where the last run stopped" {
     let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
     defer commands.release()
-    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: two_pages() }), Presses("vid1", 1, [.Stop], commands) } {
+    provide { Machine, mesu.x.sim.Web(mesu.x.sim.Site { likes: two_pages() }), Presses("vid1", 1, [.Stop], commands) } {
         set_up()?
         assert go_with(settings(), commands)?.summary.outcome == .Stopped
-        utils.x.sim.Control.change(utils.x.sim.Site { likes: two_pages(), rules: [utils.x.sim.Rule { url: "page-2", answer: utils.x.sim.status(400) }] })
+        mesu.x.sim.Control.change(mesu.x.sim.Site { likes: two_pages(), rules: [mesu.x.sim.Rule { url: "page-2", answer: mesu.x.sim.status(400) }] })
         let next = go_once(settings())?
         assert next.summary.outcome == .Finished
         assert reported(next, "finished") == ["gif1"]
@@ -48,7 +48,7 @@ test "a run starts from the top when X refuses the place where the last run stop
 test "a stop during a video keeps the unfinished file, and the next run goes on with it" {
     let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
     defer commands.release()
-    provide { Machine, utils.x.sim.Web(a_video()), Presses("vid1", 2, [.Stop], commands) } {
+    provide { Machine, mesu.x.sim.Web(a_video()), Presses("vid1", 2, [.Stop], commands) } {
         set_up()?
         let told = go_with(settings(), commands)?
         assert told.summary == RunSummary { outcome: .Stopped }
@@ -64,7 +64,7 @@ test "an only new run that was stopped on its first page does not leave the rest
     let likes: Vec<Vec<str>> = [many_photos("pic", 70)]
     let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
     defer commands.release()
-    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes }), Presses("/media/pic59?", 1, [.Stop], commands) } {
+    provide { Machine, mesu.x.sim.Web(mesu.x.sim.Site { likes }), Presses("/media/pic59?", 1, [.Stop], commands) } {
         set_up()?
         let only_new = Settings { only_new: true, ..settings() }
         assert go_with(only_new, commands)?.summary.saved == 60
@@ -75,7 +75,7 @@ test "an only new run that was stopped on its first page does not leave the rest
 test "a pause frees the connection and keeps the file, and continuing is no failed try" {
     let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
     defer commands.release()
-    provide { Machine, utils.x.sim.Web(a_video()), Presses("vid1", 3, [.Pause, .Continue], commands) } {
+    provide { Machine, mesu.x.sim.Web(a_video()), Presses("vid1", 3, [.Pause, .Continue], commands) } {
         set_up()?
         // With nothing failed, this changes nothing.
         let _ = commands.send(.RetryFailed)
@@ -87,7 +87,7 @@ test "a pause frees the connection and keeps the file, and continuing is no fail
         assert reported(told, "started").len() == 2
         assert ranges() == ["", "bytes=11264-"]
         assert times_of("vid1") == [0, 0]
-        assert utils.x.sim.Control.most_open() == 1
+        assert mesu.x.sim.Control.most_open() == 1
         assert has_whole_video()?
     }
 }
@@ -95,13 +95,13 @@ test "a pause frees the connection and keeps the file, and continuing is no fail
 test "a pause of several downloads continues all of them" {
     let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
     defer commands.release()
-    let site = utils.x.sim.Site { likes: [many_photos("pic", 8)], sizes: [("pic", 20_000)], gather: 4 }
-    provide { Machine, utils.x.sim.Web(site), Presses("/media/", 2, [.Pause, .Continue], commands) } {
+    let site = mesu.x.sim.Site { likes: [many_photos("pic", 8)], sizes: [("pic", 20_000)], gather: 4 }
+    provide { Machine, mesu.x.sim.Web(site), Presses("/media/", 2, [.Pause, .Continue], commands) } {
         set_up()?
         let told = go_with(Settings { max_downloads: 4, ..settings() }, commands)?
         assert told.summary == RunSummary { outcome: .Finished, saved: 8 }
         assert told.events.contains(.Paused)
-        for i in 0..8 { assert holds("pic$i.jpg", utils.x.sim.photo_url("pic$i", "orig"), 20_000)? }
+        for i in 0..8 { assert holds("pic$i.jpg", mesu.x.sim.photo_url("pic$i", "orig"), 20_000)? }
     }
 }
 
@@ -110,13 +110,13 @@ test "a stop ends a pause, and so does a closed command channel" {
     for presses in cases {
         let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
         defer commands.release()
-        provide { Machine, utils.x.sim.Web(a_video()) } {
+        provide { Machine, mesu.x.sim.Web(a_video()) } {
             set_up()?
             for p in presses { let _ = commands.send(p) }
             commands.close()
             let told = go_with(settings(), commands)?
             assert told.events == [.Paused, .RunEnded(RunSummary { outcome: .Stopped })]
-            assert utils.x.sim.Control.seen().is_empty()
+            assert mesu.x.sim.Control.seen().is_empty()
         }
     }
 }
@@ -124,8 +124,8 @@ test "a stop ends a pause, and so does a closed command channel" {
 test "a stop during the wait at the limit works at once" {
     let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
     defer commands.release()
-    let rules: Vec<utils.x.sim.Rule> = [utils.x.sim.always("/Likes?", utils.x.sim.too_many_requests(.Some(START + 900)))]
-    provide { Machine, PressesLater(30, [.Stop], commands), utils.x.sim.Web(utils.x.sim.Site { rules, ..a_video() }) } {
+    let rules: Vec<mesu.x.sim.Rule> = [mesu.x.sim.always("/Likes?", mesu.x.sim.too_many_requests(.Some(START + 900)))]
+    provide { Machine, PressesLater(30, [.Stop], commands), mesu.x.sim.Web(mesu.x.sim.Site { rules, ..a_video() }) } {
         set_up()?
         assert go_with(settings(), commands)?.summary.outcome == .Stopped
         assert std.sys.Clock.wall().ns <= (START + 30) * 1_000_000_000 + 200_000_000
@@ -136,8 +136,8 @@ test "a stop during the wait at the limit works at once" {
 test "a pause during the wait at the limit does not make it longer" {
     let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
     defer commands.release()
-    let rules: Vec<utils.x.sim.Rule> = [utils.x.sim.Rule { url: "/Likes?", answer: utils.x.sim.too_many_requests(.Some(START + 900)) }]
-    provide { Machine, PressesLater(30, [.Pause, .Continue], commands), utils.x.sim.Web(utils.x.sim.Site { rules, ..a_video() }) } {
+    let rules: Vec<mesu.x.sim.Rule> = [mesu.x.sim.Rule { url: "/Likes?", answer: mesu.x.sim.too_many_requests(.Some(START + 900)) }]
+    provide { Machine, PressesLater(30, [.Pause, .Continue], commands), mesu.x.sim.Web(mesu.x.sim.Site { rules, ..a_video() }) } {
         set_up()?
         let told = go_with(settings(), commands)?
         assert told.summary.saved == 1
@@ -150,8 +150,8 @@ test "a pause during the wait at the limit does not make it longer" {
 test "a stop during the wait before a retry works at once" {
     let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
     defer commands.release()
-    let rules: Vec<utils.x.sim.Rule> = [utils.x.sim.always("vid1", .Drop { after: 1000 })]
-    provide { Machine, PressesLater(4, [.Stop], commands), utils.x.sim.Web(utils.x.sim.Site { rules, ..a_video() }) } {
+    let rules: Vec<mesu.x.sim.Rule> = [mesu.x.sim.always("vid1", .Drop { after: 1000 })]
+    provide { Machine, PressesLater(4, [.Stop], commands), mesu.x.sim.Web(mesu.x.sim.Site { rules, ..a_video() }) } {
         set_up()?
         let told = go_with(settings(), commands)?
         assert told.summary == RunSummary { outcome: .Stopped }
@@ -162,8 +162,8 @@ test "a stop during the wait before a retry works at once" {
 
 test "after the end, failed files are tried again on request until none are left" {
     // Five tries in the run, five after the first request, and one after the second.
-    let rules: Vec<utils.x.sim.Rule> = [utils.x.sim.Rule { url: "/media/pic1?", times: 10, answer: utils.x.sim.status(503) }]
-    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [many_photos("pic", 3)], rules }) } {
+    let rules: Vec<mesu.x.sim.Rule> = [mesu.x.sim.Rule { url: "/media/pic1?", times: 10, answer: mesu.x.sim.status(503) }]
+    provide { Machine, mesu.x.sim.Web(mesu.x.sim.Site { likes: [many_photos("pic", 3)], rules }) } {
         set_up()?
         let told = go_answering(settings(), [.RetryFailed, .RetryFailed, .RetryFailed])?
         let ends: Vec<(u64, u64)> = []
@@ -176,10 +176,10 @@ test "after the end, failed files are tried again on request until none are left
 }
 
 test "after the end, a stop or a closed command channel lets the run return" {
-    let rules: Vec<utils.x.sim.Rule> = [utils.x.sim.always("/media/pic1?", utils.x.sim.status(503))]
+    let rules: Vec<mesu.x.sim.Rule> = [mesu.x.sim.always("/media/pic1?", mesu.x.sim.status(503))]
     let cases: Vec<Vec<Command>> = [[.Stop], []]
     for answers in cases {
-        provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [many_photos("pic", 3)], rules: rules.clone() }) } {
+        provide { Machine, mesu.x.sim.Web(mesu.x.sim.Site { likes: [many_photos("pic", 3)], rules: rules.clone() }) } {
             set_up()?
             let told = go_answering(settings(), answers)?
             assert (told.summary.outcome == .Finished, told.summary.failed.len()) == (true, 1)
@@ -191,9 +191,9 @@ test "after the end, a stop or a closed command channel lets the run return" {
 test "during a run, a request to retry comes after the page" {
     let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
     defer commands.release()
-    let rules: Vec<utils.x.sim.Rule> = [utils.x.sim.Rule { url: "/media/pic0?", times: 5, answer: utils.x.sim.status(503) }]
+    let rules: Vec<mesu.x.sim.Rule> = [mesu.x.sim.Rule { url: "/media/pic0?", times: 5, answer: mesu.x.sim.status(503) }]
     let likes: Vec<Vec<str>> = [many_photos("pic", 2), many_photos("later", 1)]
-    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes, rules }), Presses("/media/pic1?", 0, [.RetryFailed], commands) } {
+    provide { Machine, mesu.x.sim.Web(mesu.x.sim.Site { likes, rules }), Presses("/media/pic1?", 0, [.RetryFailed], commands) } {
         set_up()?
         let told = go_with(settings(), commands)?
         assert told.summary == RunSummary { outcome: .Finished, saved: 3 }
@@ -208,7 +208,7 @@ test "a second run for the same folder is refused while the first one works" {
     let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
     defer events.release()
     let link = LikesLink.parse("https://x.com/ada_l/likes")?
-    provide { Machine, utils.x.sim.Web(a_video()) } {
+    provide { Machine, mesu.x.sim.Web(a_video()) } {
         set_up()?
         // The first run holds the folder during its pause.
         let _ = commands.send(.Pause)
@@ -216,7 +216,7 @@ test "a second run for the same folder is refused while the first one works" {
             let first = fork { run(link, settings(), commands, events) }
             let before = events.recv() ?? .LoginChecked
             let second = try go_once(settings())
-            let requests = utils.x.sim.Control.seen().len()
+            let requests = mesu.x.sim.Control.seen().len()
             let _ = commands.send(.Continue)
             let summary = first.join_ok()
             assert before == .Paused
@@ -237,7 +237,7 @@ test "a busy front-end can miss byte counts, but nothing else" {
     let events: std.sync.Channel<Event> = std.sync.Channel.new(1)
     defer events.release()
     let link = LikesLink.parse("https://x.com/ada_l/likes")?
-    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { sizes: [("vid1", VIDEO_SIZE)], likes: two_pages() }) } {
+    provide { Machine, mesu.x.sim.Web(mesu.x.sim.Site { sizes: [("vid1", VIDEO_SIZE)], likes: two_pages() }) } {
         set_up()?
         commands.close()
         scope {
@@ -261,7 +261,7 @@ test "a busy front-end can miss byte counts, but nothing else" {
 
 test "known items on the page where the last run stopped do not end an only new run" {
     let second: Vec<str> = [one_photo("1780000000000000009", "known"), one_photo("1780000000000000008", "fresh1"), one_photo("1780000000000000007", "fresh2")]
-    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [many_photos("pic", 55), second] }) } {
+    provide { Machine, mesu.x.sim.Web(mesu.x.sim.Site { likes: [many_photos("pic", 55), second] }) } {
         set_up()?
         std.sys.Fs.make_dir_all(OUT)?
         for i in 0..55 { put("$OUT/pic$i.jpg", "saved by the last run")? }
@@ -275,12 +275,12 @@ test "a run for another user in the same folder keeps the place of the first one
     let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
     defer commands.release()
     let ada: Vec<Vec<str>> = [many_photos("pic", 60), many_photos("rest", 3)]
-    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: ada.clone() }), Presses("/media/rest0?", 0, [.Stop], commands) } {
+    provide { Machine, mesu.x.sim.Web(mesu.x.sim.Site { likes: ada.clone() }), Presses("/media/rest0?", 0, [.Stop], commands) } {
         set_up()?
         assert go_with(settings(), commands)?.summary.saved == 60
         assert position_file()?.contains("page-2")
 
-        utils.x.sim.Control.change(utils.x.sim.Site { user: "bob_k", likes: [many_photos("bobs", 1)] })
+        mesu.x.sim.Control.change(mesu.x.sim.Site { user: "bob_k", likes: [many_photos("bobs", 1)] })
         let none: std.sync.Channel<Command> = std.sync.Channel.new(0)
         defer none.release()
         none.close()
@@ -288,18 +288,18 @@ test "a run for another user in the same folder keeps the place of the first one
         defer events.release()
         assert run(LikesLink.parse("https://x.com/bob_k/likes")?, settings(), none, events).saved == 1
 
-        utils.x.sim.Control.change(utils.x.sim.Site { likes: ada.clone() })
+        mesu.x.sim.Control.change(mesu.x.sim.Site { likes: ada.clone() })
         assert reported(go_once(Settings { only_new: true, ..settings() })?, "finished") == ["rest0", "rest1", "rest2"]
     }
 }
 
 test "a pause that arrives after the end of a run does not hold up a retry" {
-    let rules: Vec<utils.x.sim.Rule> = [utils.x.sim.Rule { url: "/media/pic1?", times: 5, answer: utils.x.sim.status(503) }]
+    let rules: Vec<mesu.x.sim.Rule> = [mesu.x.sim.Rule { url: "/media/pic1?", times: 5, answer: mesu.x.sim.status(503) }]
     let commands: std.sync.Channel<Command> = std.sync.Channel.new(0)
     defer commands.release()
     let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
     defer events.release()
-    provide { Machine, utils.x.sim.Web(utils.x.sim.Site { likes: [many_photos("pic", 3)], rules }) } {
+    provide { Machine, mesu.x.sim.Web(mesu.x.sim.Site { likes: [many_photos("pic", 3)], rules }) } {
         set_up()?
         let link = LikesLink.parse("https://x.com/ada_l/likes")?
         let has_ended = false

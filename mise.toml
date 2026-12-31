@@ -18,8 +18,8 @@ run = [
 ]
 
 [tasks.build]
-description = "Build the app, build/utils.exe"
-run = "blood build utils.main -o build/utils.exe"
+description = "Build the app, build/mesu.exe"
+run = "blood build mesu.main -o build/mesu.exe"
 
 [tasks.test]
 description = "Run the tests of the app"

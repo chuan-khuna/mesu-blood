@@ -1,5 +1,5 @@
 /// The icons of the tools, for the list at the left. `docs/records/icons.html` shows them beside the other proposals.
-namespace utils
+namespace mesu
 
 /// A picture with its sun. `m` is the main shape, `a` the part that stands out, and a dot is clear.
 priv const IMAGES_ICON: [str; 16] = [

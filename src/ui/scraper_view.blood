@@ -1,6 +1,6 @@
 /// Draws the Firecrawl tool: an address and its options at the top, how the run goes, and below it the saved pages with
 /// the text of the open one beside them.
-namespace utils
+namespace mesu
 
 /// The parts of the tool, and the controls that the keyboard focus is sent to.
 priv fn scraper_id() -> ui.Id { tool_id().child("scraper") }

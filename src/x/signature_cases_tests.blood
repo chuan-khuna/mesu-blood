@@ -1,4 +1,4 @@
-namespace utils.x
+namespace mesu.x
 
 /// Signatures of `GET /i/api/graphql/ck5KkZ8t5cOmoLssopN99Q/UserByScreenName`.
 /// Written by `src/x/tools/signatures.py`. Do not edit.

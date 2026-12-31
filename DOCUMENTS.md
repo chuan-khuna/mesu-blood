@@ -1,4 +1,4 @@
-# Use Utils
+# Use Mesu
 
 How to use each tool of the program. To build and start it, read [the README](README.md#build).
 
@@ -21,7 +21,7 @@ The list at the left has the tools: **Images**, **Firecrawl** and **X likes**. C
 The program keeps everything in its own folder:
 
 ```
-utils.exe
+mesu.exe
 settings.toml      your choices
 downloads\         images, one folder for each run
 pages\             web pages, one folder for each run

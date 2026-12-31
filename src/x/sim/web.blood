@@ -1,4 +1,4 @@
-namespace utils.x.sim
+namespace mesu.x.sim
 
 /// A request that arrived, in the form it was sent.
 pub struct Seen {

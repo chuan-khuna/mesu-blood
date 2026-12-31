@@ -1,7 +1,7 @@
 /// What this program must know about an AVIF file itself. Such a file is a row of boxes, each with a size of 4
 /// bytes, a name of 4 letters and its content. The box `meta` lists the pictures in the file and tells which one
 /// to show.
-namespace utils
+namespace mesu
 
 /// Whether an AVIF file is an animation. Windows would show only its first picture.
 pub fn is_moving_avif(file: [u8]) -> bool { has_text(file, 4, "ftypavis") }

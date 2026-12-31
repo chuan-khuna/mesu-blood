@@ -1,6 +1,6 @@
 /// Pictures from files: small ones for the grid, and copies in another format. Blood's `image` package reads and
 /// writes them. What it cannot read, such as AVIF, Windows reads.
-namespace utils
+namespace mesu
 
 /// What happens to the WebP and AVIF files of a run.
 @derive(Copy, Eq, Show)

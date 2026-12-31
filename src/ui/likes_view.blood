@@ -1,5 +1,5 @@
 /// Draws the X tool: the login and the choices, the run, and the files that it saves.
-namespace utils
+namespace mesu
 
 pub fn likes_link_id() -> ui.Id { tool_id().child("setup").child("go").child("link") }
 pub fn cookie_button_id() -> ui.Id { tool_id().child("setup").child("cookies").child("choose") }

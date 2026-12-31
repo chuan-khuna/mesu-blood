@@ -1,6 +1,6 @@
 /// The text of a page on the right of the Firecrawl tool: lines that fit its width, of which only those near the
 /// visible area are drawn. It can be read and copied, not changed.
-namespace utils
+namespace mesu
 
 /// One line on the screen, as bytes of the text.
 @derive(Copy, Eq, Show)

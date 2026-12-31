@@ -1,6 +1,6 @@
 /// The X tool, as one value inside `State`: what the person chose, the run, and what came of it. It saves the photos
 /// and videos of the tweets that a person liked.
-namespace utils
+namespace mesu
 
 @derive(Copy, Eq, Show)
 pub enum LikesPhase {
@@ -24,8 +24,8 @@ pub fn LikesPhase.is_active(p: LikesPhase) -> bool { !(p is .Idle | .Ended) }
 /// What a run needs to start.
 @derive(Eq)
 pub struct LikesJob {
-    pub link: utils.x.LikesLink
-    pub settings: utils.x.Settings
+    pub link: mesu.x.LikesLink
+    pub settings: mesu.x.Settings
 }
 
 /// A path that the person chooses in a dialog of Windows.
@@ -49,7 +49,7 @@ pub struct Likes {
     pub phase: LikesPhase = .Idle
     /// The run to start when the last one's task has returned.
     pub next_job: Option<LikesJob> = .None
-    pub outcome: Option<utils.x.Outcome> = .None
+    pub outcome: Option<mesu.x.Outcome> = .None
     /// Whose likes the run saves.
     pub user: str = ""
     /// Where the run saves them.
@@ -57,7 +57,7 @@ pub struct Likes {
     /// When X accepts requests again. Seconds since 1970, UTC, like `State.now`.
     pub waiting_until: Option<i64> = .None
     pub found: u64 = 0
-    pub skipped: Vec<utils.x.SkipCount> = []
+    pub skipped: Vec<mesu.x.SkipCount> = []
     pub files: Gallery = Gallery { tool: .Likes }
 }
 
@@ -73,7 +73,7 @@ pub enum LikesMsg {
     RetryAsked
 
     /// From the run. `utc_offset` is that of the local time on the day of the tweet, in seconds.
-    Run { event: utils.x.Event, utc_offset: i64 }
+    Run { event: mesu.x.Event, utc_offset: i64 }
     /// The run's task returned. It comes after the last `Run`.
     RunReturned
 }
@@ -148,7 +148,7 @@ priv fn State.start_likes(mut s: State, mut cmds: ui.Cmds<Msg>) {
     let c = s.likes.choices.clone()
     s.likes.needs_cookie_file = c.cookie_file.is_empty()
     let typed = s.likes.link.trim().clone()
-    let link = utils.x.LikesLink.parse(typed) catch {
+    let link = mesu.x.LikesLink.parse(typed) catch {
         e => {
             s.likes.link_problem = .Some(if typed.is_empty() { "Type your X id, such as ada_l, or paste the link to your likes." } else { "$e" })
             cmds.focus(likes_link_id())
@@ -166,7 +166,7 @@ priv fn State.start_likes(mut s: State, mut cmds: ui.Cmds<Msg>) {
     }
     let job = LikesJob {
         link
-        settings: utils.x.Settings {
+        settings: mesu.x.Settings {
             output_dir: s.likes.next_folder()
             cookie_file: c.cookie_file
             naming: c.naming
@@ -207,7 +207,7 @@ pub fn State.stop_likes(mut s: State) {
 }
 
 /// Takes in what the run reports.
-priv fn State.hear_likes(mut s: State, event: utils.x.Event, utc_offset: i64, mut cmds: ui.Cmds<Msg>) {
+priv fn State.hear_likes(mut s: State, event: mesu.x.Event, utc_offset: i64, mut cmds: ui.Cmds<Msg>) {
     if s.likes.phase is .Starting && !(event is .RunEnded(_)) { s.likes.phase = .Running }
     match event {
         .LoginChecked => {}
@@ -218,7 +218,7 @@ priv fn State.hear_likes(mut s: State, event: utils.x.Event, utc_offset: i64, mu
         .ItemSkipped { reason, .. } => {
             s.likes.waiting_until = .None
             for c in mut s.likes.skipped { if c.reason == reason { c.count += 1; return } }
-            s.likes.skipped.push(utils.x.SkipCount { reason, count: 1 })
+            s.likes.skipped.push(mesu.x.SkipCount { reason, count: 1 })
         }
         .FileStarted { item, received, total } => s.likes.files.put(Transfer { key: item.media_id.clone(), name: item.file_name.clone(), received, total })
         .BytesReceived { media_id, received, total } => s.likes.files.progress(media_id, received, total)

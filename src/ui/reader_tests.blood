@@ -1,4 +1,4 @@
-namespace utils
+namespace mesu
 
 priv fn reader(text: str, columns: u64) -> Reader {
     let r = Reader {}

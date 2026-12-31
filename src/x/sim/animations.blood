@@ -1,4 +1,4 @@
-namespace utils.x.sim
+namespace mesu.x.sim
 
 /// The four loading animations of the made-up signing page: 16 rows of 11 random numbers each, in the
 /// shape that X uses. `core/tools/signatures.py` reads them from here.

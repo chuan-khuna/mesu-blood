@@ -1,5 +1,5 @@
 /// Tests of the Firecrawl tool as a person meets it. `window_tests.blood` has the window without a screen.
-namespace utils
+namespace mesu
 
 priv const PAGES: str = "D:\\app\\pages\\trip"
 

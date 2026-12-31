@@ -1,4 +1,4 @@
-namespace utils.x
+namespace mesu.x
 
 /// The likes of one user. Only `LikesLink.parse` makes one, so a run never starts from a bad link.
 @derive(Eq)

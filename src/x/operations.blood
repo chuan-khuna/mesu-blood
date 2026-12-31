@@ -1,6 +1,6 @@
 /// The requests that the program sends to the GraphQL API of X's web app. X changes the query ids and
 /// feature flags, so all of them stand here.
-namespace utils.x
+namespace mesu.x
 
 priv struct Operation {
     name: str

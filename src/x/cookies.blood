@@ -1,6 +1,6 @@
 /// The `cookies.txt` file that a browser exported. Its text stays as it is, except for the values that X
 /// refreshes. No cookie value may leave this file and the `cookie` and `x-csrf-token` headers.
-namespace utils.x
+namespace mesu.x
 
 /// Each cookie is one line with seven fields between tabs: domain, include subdomains, path, secure,
 /// expiry, name and value. `#HttpOnly_` may stand before the domain. Other `#` lines are comments.

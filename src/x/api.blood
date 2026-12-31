@@ -1,6 +1,6 @@
 /// The values that a window exchanges with a run. The app depends on this file, `link.blood` and `run`, and on
 /// nothing else in this package.
-namespace utils.x
+namespace mesu.x
 
 /// How finished files are named.
 @derive(Copy, Eq, Show)

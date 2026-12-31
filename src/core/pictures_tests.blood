@@ -1,5 +1,5 @@
 /// Tests with the real codecs and files in the folder for temporary files.
-namespace utils
+namespace mesu
 
 /// A lossless WebP file with one pixel.
 priv fn webp() -> Vec<u8> {
@@ -65,7 +65,7 @@ priv fn half_avif() -> Vec<u8> {
 
 /// A new folder for one test, whose name holds letters that are not Latin.
 priv fn new_folder() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
-    let folder = in_folder(std.sys.temp_dir(), "utils-\u{0e23}\u{0e39}\u{0e1b}\u{1f5bc}-${std.sys.Clock.wall().ns}")
+    let folder = in_folder(std.sys.temp_dir(), "mesu-\u{0e23}\u{0e39}\u{0e1b}\u{1f5bc}-${std.sys.Clock.wall().ns}")
     std.sys.Fs.make_dir_all(folder)?
     folder
 }

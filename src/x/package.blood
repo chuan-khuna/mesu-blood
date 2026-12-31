@@ -1,11 +1,11 @@
 /// Saves the photos and videos of the tweets that a person liked on X. It has no window, and reaches the network,
 /// disk, clock and random numbers only through services, so tests can replace all four.
 Package {
-    name: "utils.x"
+    name: "mesu.x"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [
-        Dep { name: "utils.x.sim", source: .Path { path: "sim" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mesu.x.sim", source: .Path { path: "sim" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

@@ -1,6 +1,6 @@
 /// Colour profiles (ICC). A file says with one how its colours are meant, and a converted file needs the same one
 /// to look the same. Blood's `image` package neither reads nor writes them.
-namespace utils
+namespace mesu
 
 /// The profile in a WebP or AVIF file, or nothing. Only a profile for red, green and blue fits the pixels.
 pub fn color_profile(file: [u8]) -> Vec<u8> {

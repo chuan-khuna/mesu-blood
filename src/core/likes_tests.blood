@@ -1,9 +1,9 @@
-namespace utils
+namespace mesu
 
 test "the choices of the X tool have a table of their own, and the rest of the file stays" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("D:\\app")?
-        let path = settings_beside("D:\\app\\utils.exe")
+        let path = settings_beside("D:\\app\\mesu.exe")
         assert load_likes_choices(path)? == LikesChoices {}
         std.sys.Fs.write(path, std.bytes.of_str("# mine\nretries = 5\n"))?
         let choices = [
@@ -29,7 +29,7 @@ test "a path in the file starts from the folder of the file, and an empty one ch
         std.sys.Fs.write("D:\\app\\settings.toml", std.bytes.of_str("[x_likes]\ncookie_file = \"login.txt\"\noutput_dir = \"\"\n[x_likes.query_ids]\nLikes = \"abc\"\n"))?
         let c = load_likes_choices("D:\\app\\settings.toml")?
         assert c.cookie_file == "D:\\app\\login.txt" && c.folder.is_empty()
-        assert c.query_ids == [utils.x.QueryId { operation: "Likes", id: "abc" }]
+        assert c.query_ids == [mesu.x.QueryId { operation: "Likes", id: "abc" }]
     }
 }
 

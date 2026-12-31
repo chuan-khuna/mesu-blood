@@ -1,5 +1,5 @@
 /// The settings file `settings.toml` beside the program.
-namespace utils
+namespace mesu
 
 /// What the person can choose, with the defaults.
 @derive(Copy, Eq, Show)

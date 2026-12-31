@@ -1,5 +1,5 @@
 /// Downloads one file. It arrives in a `.part` file, which gets its real name when it is complete.
-namespace utils.x
+namespace mesu.x
 
 /// How one download ended.
 priv enum Ending {

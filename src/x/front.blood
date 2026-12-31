@@ -1,5 +1,5 @@
 /// The front-end's side of a run: the commands it sends and the events it receives.
-namespace utils.x
+namespace mesu.x
 
 /// What the front-end wants the run to do now.
 @derive(Copy, Eq)

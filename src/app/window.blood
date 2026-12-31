@@ -2,21 +2,21 @@
 ///
 /// The window's thread owns the state. It sends work to five kinds of tasks and never waits for them: one for the
 /// runs of each tool, one that asks Windows and the disk, and two that make small pictures.
-namespace utils
+namespace mesu
 
 /// What performs a run. A test may put a scripted run in its place.
 pub service Engine {
-    /// Like `utils.run`.
+    /// Like `mesu.run`.
     fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>)
 }
 
 pub layer Engine.Real: Engine needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>) { utils.run(job, commands, events) }
+    fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>) { mesu.run(job, commands, events) }
 }
 
 /// What performs a run of the Firecrawl tool. A test may put a scripted web in its place.
 pub service PageEngine {
-    /// Like `utils.scrape`.
+    /// Like `mesu.scrape`.
     fn run(job: PageJob, halt: std.sync.Channel<()>, events: std.sync.Channel<PageEvent>)
 }
 
@@ -36,15 +36,15 @@ pub layer PageEngine.Real: PageEngine needs { tls.Tls, std.sys.Fs, std.sys.Clock
 
 /// What performs a run of the X tool. A test may put a scripted run in its place.
 pub service LikesEngine {
-    /// Like `utils.x.run`.
-    fn run(job: LikesJob, commands: std.sync.Channel<utils.x.Command>, events: std.sync.Channel<utils.x.Event>)
+    /// Like `mesu.x.run`.
+    fn run(job: LikesJob, commands: std.sync.Channel<mesu.x.Command>, events: std.sync.Channel<mesu.x.Event>)
 }
 
 /// The X tool's own way to the network. Its requests hold the person's login, so it takes https only and follows no
 /// redirect to another server.
 pub layer LikesEngine.Real: LikesEngine needs { tls.Tls, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks } {
-    fn run(job: LikesJob, commands: std.sync.Channel<utils.x.Command>, events: std.sync.Channel<utils.x.Event>) {
-        provide { http.DnsLookup, http.Client.Live } { let _ = utils.x.run(job.link, job.settings, commands, events) }
+    fn run(job: LikesJob, commands: std.sync.Channel<mesu.x.Command>, events: std.sync.Channel<mesu.x.Event>) {
+        provide { http.DnsLookup, http.Client.Live } { let _ = mesu.x.run(job.link, job.settings, commands, events) }
     }
 }
 
@@ -91,8 +91,8 @@ pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |
     let halt = std.sync.Channel.new<()>(0)
     let page_events = std.sync.Channel.new<PageEvent>(EVENT_ROOM)
     let likes_jobs = std.sync.Channel.new<LikesJob>(0)
-    let likes_commands = std.sync.Channel.new<utils.x.Command>(0)
-    let likes_events = std.sync.Channel.new<utils.x.Event>(EVENT_ROOM)
+    let likes_commands = std.sync.Channel.new<mesu.x.Command>(0)
+    let likes_events = std.sync.Channel.new<mesu.x.Event>(EVENT_ROOM)
     let chores = std.sync.Channel.new<Ask>(0)
     let pictures = std.sync.Channel.new<Ask>(0)
     let notes = std.sync.Channel.new<Note>(0)
@@ -150,8 +150,8 @@ priv fn drive(
     halt: std.sync.Channel<()>,
     page_events: std.sync.Channel<PageEvent>,
     likes_jobs: std.sync.Channel<LikesJob>,
-    likes_commands: std.sync.Channel<utils.x.Command>,
-    likes_events: std.sync.Channel<utils.x.Event>,
+    likes_commands: std.sync.Channel<mesu.x.Command>,
+    likes_events: std.sync.Channel<mesu.x.Event>,
     chores: std.sync.Channel<Ask>,
     pictures: std.sync.Channel<Ask>,
     notes: std.sync.Channel<Note>,
@@ -249,7 +249,7 @@ priv fn drive(
 
 priv fn shell(mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let size = ui.Size.new(1080.0 + NAV_W, 800.0)
-    sh.window_with(ui.app.MAIN, "Utils", ui.app.WindowSpec {
+    sh.window_with(ui.app.MAIN, "Mesu", ui.app.WindowSpec {
         kind: .Standard { initial_size: size, min: .Some(ui.Size.new(640.0 + NAV_W, 520.0)), toolbar: .Unified {} }
         theme: .Dark
     })
@@ -317,7 +317,7 @@ priv fn run_page_jobs(jobs: std.sync.Channel<PageJob>, halt: std.sync.Channel<()
     }
 }
 
-priv fn run_likes_jobs(jobs: std.sync.Channel<LikesJob>, commands: std.sync.Channel<utils.x.Command>, events: std.sync.Channel<utils.x.Event>, notes: std.sync.Channel<Note>) needs { LikesEngine } {
+priv fn run_likes_jobs(jobs: std.sync.Channel<LikesJob>, commands: std.sync.Channel<mesu.x.Command>, events: std.sync.Channel<mesu.x.Event>, notes: std.sync.Channel<Note>) needs { LikesEngine } {
     defer std.sync.Channel.close(events)
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }

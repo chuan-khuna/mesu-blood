@@ -1,6 +1,6 @@
 /// Tests of the window as a person meets it: they click and type on the real drawing, play the run's part, and
 /// look at what a screen reader finds on the screen.
-namespace utils
+namespace mesu
 
 /// A window without a screen, and the work that it asked the tasks to do.
 pub struct Play {

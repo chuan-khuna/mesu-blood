@@ -1,5 +1,5 @@
 /// Tests of a whole run with scripted servers, a scripted codec and a disk in memory.
-namespace utils
+namespace mesu
 
 /// Plays the servers. A word in the link says what comes back. Leaves a file in `D:\asked` for each request.
 pub layer Web: http.Client needs { std.sys.Fs } {

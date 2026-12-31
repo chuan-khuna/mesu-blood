@@ -1,5 +1,5 @@
 /// Draws the state. Nothing here changes it, reads a file or waits.
-namespace utils
+namespace mesu
 
 /// The keys that move through a list.
 priv const SCROLL_KEYS: [(ui.KeyIn, Step); 8] = [
@@ -244,7 +244,7 @@ priv fn draw_title(p: Palette, mut v: ui.View<Msg>) {
         v.row("words", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
             v.decorative()
             icon(mut v, "mark", 16.0)
-            line(mut v, "name", "UTILS", 12.0, STRONG, p.blue)
+            line(mut v, "name", "MESU", 12.0, STRONG, p.blue)
         }
         symbol_button(mut v, p, "settings", "Settings", "\u{e713}", .SettingsAsked)
     }

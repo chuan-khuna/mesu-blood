@@ -1,5 +1,5 @@
 /// Draws a `Gallery`: the files that download, and the list of those that a run saved or could not save.
-namespace utils
+namespace mesu
 
 /// The ids of the open tool's list and of a tile in it.
 pub fn list_id() -> ui.Id { tool_id().child("files").child("list") }

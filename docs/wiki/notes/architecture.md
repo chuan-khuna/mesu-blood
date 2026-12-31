@@ -5,7 +5,7 @@ How the app fits together, and why. It is one window with three tools: Images, [
 
 ## Parts
 
-One Blood package, `utils`, with one namespace. The folders only sort the files, so a move between them needs no
+One Blood package, `mesu`, with one namespace. The folders only sort the files, so a move between them needs no
 change in the code. Firecrawl is a package in `vendor/`, and the engine of the X tool is one in `src/x/`.
 
 - `core/run.blood` does a whole run of the image tool. Commands come in on one channel and events go out on another, so it knows
@@ -81,7 +81,13 @@ come from `State.tool_w` and not from the width of the window. A dialog lies ove
 All icons are 16 rows of 16 square pixels, written as text. `ui/icon.blood` has the one of the program, Tiles, and
 `tools/icon.py` makes the file for Windows from it. Run that tool again after a change of the drawing. The icons of the
 tools are in a file of their own, because `icon.py` takes every row that it finds in `icon.blood`. The other proposals
-are in [the record of the icons](../../records/icons.html).
+are in [the first record of the icons](../../records/icons.html), and five scalpels are in
+[the record for Mesu](../../records/mesu-icons.html).
+
+## Name
+
+The app was called Utils until 2026-12-31. Mesu (メス) is Japanese for a scalpel, from Dutch *mes*, because the app is
+written in Blood. Its colours stayed blue and cyan, as the person asked.
 
 ## Dithered bars
 

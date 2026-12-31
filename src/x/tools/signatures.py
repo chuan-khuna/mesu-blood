@@ -89,7 +89,7 @@ def main() -> None:
         f'    SignatureCase {{ key: "{k}", indices: {i}, now: {n}, expected: "{e}" }}' for k, i, n, e in cases
     )
     (ROOT / "src/x/signature_cases_tests.blood").write_text(
-        "namespace utils.x\n\n"
+        "namespace mesu.x\n\n"
         "/// Signatures of `GET " + PATH + "`.\n"
         "/// Written by `src/x/tools/signatures.py`. Do not edit.\n"
         "priv fn signature_cases() -> Vec<SignatureCase> { [\n" + rows + "\n] }\n",

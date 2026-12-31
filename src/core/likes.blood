@@ -1,5 +1,5 @@
-/// What the person can choose for the X tool, and its table in the settings file. `utils.x` does the work.
-namespace utils
+/// What the person can choose for the X tool, and its table in the settings file. `mesu.x` does the work.
+namespace mesu
 
 /// The table of the settings file for the X tool. Its names are those of `twdl`, the program that this tool was.
 priv const LIKES_TABLE: str = "x_likes"
@@ -15,13 +15,13 @@ pub struct LikesChoices {
     pub folder: str = ""
     /// Stop at likes that are known, and do not read them all.
     pub only_new: bool = false
-    pub naming: utils.x.Naming = .MediaId
-    pub include: utils.x.Include = utils.x.Include {}
+    pub naming: mesu.x.Naming = .MediaId
+    pub include: mesu.x.Include = mesu.x.Include {}
     pub at_once: u64 = 5
     /// The most new files of one run.
     pub most: Option<u64> = .None
     /// Only in the settings file: query ids of X that replace the built-in ones.
-    pub query_ids: Vec<utils.x.QueryId> = []
+    pub query_ids: Vec<mesu.x.QueryId> = []
 }
 
 /// Tweets that a run saves only when the person wants them.
@@ -39,7 +39,7 @@ pub enum LikesChoice {
     CookieFile { path: str }
     Folder { path: str }
     OnlyNew { is_on: bool }
-    Naming { naming: utils.x.Naming }
+    Naming { naming: mesu.x.Naming }
     Extra { extra: Extra, is_on: bool }
     AtOnce { n: u64 }
     Most { n: Option<u64> }
@@ -90,7 +90,7 @@ pub fn load_likes_choices(path: str) -> LikesChoices needs { std.sys.Fs } fails 
                 "item_limit" => out.most = .Some(number(path, e, 1, 1_000_000_000)?)
                 "query_ids" => {
                     let .Table(ids) = e.value else { fail unusable(path, "query_ids", "a table, [$LIKES_TABLE.query_ids]") }
-                    for q in ids { out.query_ids.push(utils.x.QueryId { operation: q.key.clone(), id: text_in(path, q)? }) }
+                    for q in ids { out.query_ids.push(mesu.x.QueryId { operation: q.key.clone(), id: text_in(path, q)? }) }
                 }
                 _ => {}
             }

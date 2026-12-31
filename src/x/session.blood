@@ -1,6 +1,6 @@
 /// The logged-in session with X. It signs and sends requests, repeats failed ones, waits when X limits
 /// them, and keeps the cookie file up to date. Only `x.com` ever gets a cookie.
-namespace utils.x
+namespace mesu.x
 
 priv struct Session {
     cookie_path: str

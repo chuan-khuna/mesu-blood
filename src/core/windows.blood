@@ -3,7 +3,7 @@
 ///
 /// Windows offers its image codecs (WIC) as objects, and `windowscodecs.dll` has a plain function for each
 /// method. An object is a number here, and 0 is none.
-namespace utils
+namespace mesu
 
 pub shareable extern service WindowsC {
     fn start_com(reserved: u64, mode: u32) -> i32 = "CoInitializeEx"

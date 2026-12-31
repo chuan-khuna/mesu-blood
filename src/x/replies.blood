@@ -1,6 +1,6 @@
 /// X's replies, read into the few facts that the program needs. Everything else in them is ignored, so
 /// only a change to one of these fields can break a run.
-namespace utils.x
+namespace mesu.x
 
 /// One page of the likes, from the newest like to the oldest.
 priv struct LikesPage {

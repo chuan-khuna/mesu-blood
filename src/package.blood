@@ -1,10 +1,10 @@
 /// Tools in one Windows desktop window. All of it is Blood: `ffi` names functions that Windows itself
 /// brings, see `core/windows.blood`.
 Package {
-    name: "utils"
+    name: "mesu"
     version: "0.1.0"
-    entry: "utils.main"
-    windows: Windows { icon: "assets/utils.ico", product: "Utils", description: "Utils" }
+    entry: "mesu.main"
+    windows: Windows { icon: "assets/mesu.ico", product: "Mesu", description: "Mesu" }
     ffi: Ffi {
         symbols: [
             "CoInitializeEx", "CoUninitialize", "CommDlgExtendedError", "GetOpenFileNameW", "GlobalAlloc", "GlobalFree", "ILFree",
@@ -21,14 +21,14 @@ Package {
         Dep { name: "fcb.api", source: .Path { path: "../vendor/firecrawl-blood/pkg/api" }, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "image", source: .Blood }
+        Dep { name: "mesu.x", source: .Path { path: "x" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "toml", source: .Blood }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
-        Dep { name: "utils.x", source: .Path { path: "x" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [
-        Dep { name: "utils.x.sim", source: .Path { path: "x/sim" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mesu.x.sim", source: .Path { path: "x/sim" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

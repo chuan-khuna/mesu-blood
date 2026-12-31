@@ -1,5 +1,5 @@
 /// Which media to download, from where, and under which name.
-namespace utils.x
+namespace mesu.x
 
 /// An item with the address of its best copy.
 @derive(Eq)

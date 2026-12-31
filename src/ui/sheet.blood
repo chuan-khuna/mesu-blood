@@ -1,6 +1,6 @@
 /// The box for links: a small text editor in which each line stays one line. Blood's `ui` package has a field
 /// for one line only on Windows. This file holds the text and its changes, and `view.blood` draws it.
-namespace utils
+namespace mesu
 
 /// A place between two letters.
 @derive(Copy, Eq, Show)

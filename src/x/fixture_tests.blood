@@ -1,6 +1,6 @@
 /// What the tests of `run` share: a user with a cookie file and an empty folder, and the means to look at
 /// what a run left behind.
-namespace utils.x
+namespace mesu.x
 
 priv const OUT: str = "D:/likes"
 priv const COOKIES: str = "D:/me/cookies.txt"
@@ -68,16 +68,16 @@ priv fn media_files() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError }
 
 /// Whether the file holds exactly what the media server has at `url`.
 priv fn holds(name: str, url: str, size: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.read("$OUT/$name")? == utils.x.sim.media_bytes(url, size)
+    std.sys.Fs.read("$OUT/$name")? == mesu.x.sim.media_bytes(url, size)
 }
 
 /// The machine that the tests run on: its disk starts empty, and its clock moves only when a run sleeps.
 priv layer Machine = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.tasks.PoolTasks }
 
-priv fn liked(id: str, author: str, media: Vec<str>) -> str { utils.x.sim.entry(id, utils.x.sim.tweet(id, author, media)) }
+priv fn liked(id: str, author: str, media: Vec<str>) -> str { mesu.x.sim.entry(id, mesu.x.sim.tweet(id, author, media)) }
 
 /// A tweet with one photo, for tests that only need something to download.
-priv fn one_photo(id: str, media_id: str) -> str { liked(id, "bob_k", [utils.x.sim.photo(media_id)]) }
+priv fn one_photo(id: str, media_id: str) -> str { liked(id, "bob_k", [mesu.x.sim.photo(media_id)]) }
 
 /// `count` tweets with one photo each. The media ids are `prefix` and a number from 0.
 priv fn many_photos(prefix: str, count: u64) -> Vec<str> { [one_photo("${1_790_000_000_000_000_000 + i}", "$prefix$i") for i in 0..count] }
@@ -103,9 +103,9 @@ priv fn reported(told: Told, kind: str) -> Vec<str> {
 }
 
 /// The requests whose address contains `part`, in order.
-priv fn requests(part: str) -> Vec<utils.x.sim.Seen> needs { utils.x.sim.Control } {
-    let found: Vec<utils.x.sim.Seen> = []
-    for s in utils.x.sim.Control.seen() { if s.url.contains(part) { found.push(s.clone()) } }
+priv fn requests(part: str) -> Vec<mesu.x.sim.Seen> needs { mesu.x.sim.Control } {
+    let found: Vec<mesu.x.sim.Seen> = []
+    for s in mesu.x.sim.Control.seen() { if s.url.contains(part) { found.push(s.clone()) } }
     found
 }
 

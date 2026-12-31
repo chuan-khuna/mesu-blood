@@ -1,7 +1,7 @@
 /// The `x-client-transaction-id` header, which X expects on every API request.
 ///
 /// Based on XClientTransaction 1.0.3 by Sarabjit Dhiman (MIT, see `NOTICE.md`).
-namespace utils.x
+namespace mesu.x
 
 /// Something that the program needs is not where X used to put it.
 @derive(Eq)

@@ -1,4 +1,4 @@
-namespace utils
+namespace mesu
 
 /// A profile for red, green and blue that is too long for one part of a JPEG file.
 priv fn profile() -> Vec<u8> {

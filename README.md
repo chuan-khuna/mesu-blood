@@ -1,6 +1,12 @@
-# Utils
+# Mesu
 
-Tools in one window for Windows, written in [Blood](https://github.com/anomalyco/blood):
+> **Mesu** (メス) is a surgeon's knife. Many people in East Asia know the word and take it for English, but it is Dutch: *mes*
+> is an ordinary, everyday knife. In the 17th and 18th centuries, Japan learned Western medicine through its few contacts with
+> the Dutch, and the word came along. In Japanese it became メス, and only the knife of a surgeon. From there it spread to
+> Korea and China, and people still say it in operating rooms today.
+
+Mesu puts your tools in your hand like a nurse in an operating room: call for one, and it is there. It is one window for
+Windows with three tools, and it is written in [Blood](https://github.com/anomalyco/blood), hence the knife:
 
 - **Images** saves the images behind a list of links.
 - **Firecrawl** reads web pages and saves them as text. It is
@@ -30,21 +36,21 @@ You need Windows 10 or 11, and an internet connection for the first build.
    mise install
    ```
 
-4. If `utils.exe` is open, close it. Windows does not replace a program that is open.
+4. If `mesu.exe` is open, close it. Windows does not replace a program that is open.
 5. Build the program.
 
    ```powershell
    mise run build
    ```
 
-The folder `build` now holds `utils.exe`.
+The folder `build` now holds `mesu.exe`.
 
 ## Run
 
-Double-click `utils.exe` in the folder `build`, or start it from the terminal:
+Double-click `mesu.exe` in the folder `build`, or start it from the terminal:
 
 ```powershell
-.\build\utils.exe
+.\build\mesu.exe
 ```
 
 The program needs no installation. It keeps its settings and everything that it saves in its own folder.
@@ -53,8 +59,8 @@ The program needs no installation. It keeps its settings and everything that it 
 
 To keep the program in another place:
 
-1. Make a folder, such as `D:\utils`. Do not use `C:\Program Files`, because programs cannot save files there.
-2. Copy `utils.exe` from `build` into that folder.
+1. Make a folder, such as `D:\mesu`. Do not use `C:\Program Files`, because programs cannot save files there.
+2. Copy `mesu.exe` from `build` into that folder.
 3. Start it there.
 
 On another computer, Windows may say that `VCRUNTIME140.dll` is missing. Then install Microsoft's library on that computer:
@@ -104,6 +110,6 @@ This project has no connection to X Corp.
 
 ## Licence of Firecrawl
 
-`vendor/firecrawl-blood/` has the licence [AGPL-3.0](vendor/firecrawl-blood/LICENSE), and `utils.exe` contains it. If
+`vendor/firecrawl-blood/` has the licence [AGPL-3.0](vendor/firecrawl-blood/LICENSE), and `mesu.exe` contains it. If
 you give the program to other people, the terms of AGPL-3.0 apply to the whole program. You must then offer them its
 source code too.

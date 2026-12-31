@@ -1,5 +1,5 @@
 /// A scrolled list of equal rows, of which only those near the visible area are built.
-namespace utils
+namespace mesu
 
 /// Rows from `first` up to, and without, `end`.
 @derive(Copy, Eq, Show)

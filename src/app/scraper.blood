@@ -1,5 +1,5 @@
 /// The Firecrawl tool, as one value inside `State`: what the person asks for, the run, and what came of it.
-namespace utils
+namespace mesu
 
 /// What lies in the list of the Firecrawl tool.
 @derive(Copy, Eq, Show)

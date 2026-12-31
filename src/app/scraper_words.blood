@@ -1,5 +1,5 @@
 /// The sentences of the Firecrawl tool.
-namespace utils
+namespace mesu
 
 /// What a mode does with an address.
 pub fn mode_words(mode: Mode) -> str {

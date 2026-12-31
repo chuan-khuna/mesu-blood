@@ -1,4 +1,4 @@
-namespace utils.x.sim
+namespace mesu.x.sim
 
 /// What the made-up X holds, and how it misbehaves.
 pub struct Site {

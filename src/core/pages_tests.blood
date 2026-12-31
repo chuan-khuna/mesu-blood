@@ -1,4 +1,4 @@
-namespace utils
+namespace mesu
 
 test "the lines above the text of a page can be read again" {
     let text = fcb.page_text(fcb.CrawlPage { url: "https://a.com/", title: "A \"title\"\\", markdown: "# Hello" })

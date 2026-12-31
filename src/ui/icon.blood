@@ -1,6 +1,6 @@
 /// The icon of the app: a tile for each tool, and one that falls into loose pixels. This is its only drawing. The
-/// title strip shows it, and `tools/icon.py` makes `assets/utils.ico` from it, for Explorer.
-namespace utils
+/// title strip shows it, and `tools/icon.py` makes `assets/mesu.ico` from it, for Explorer.
+namespace mesu
 
 /// Sixteen rows of sixteen pixels. A letter is one of `ICON_COLORS`, and a dot is clear.
 pub const ICON: [str; 16] = [

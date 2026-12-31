@@ -1,6 +1,6 @@
 /// What the window asks of Windows, apart from drawing. Tests use `Desk.Script`, so they never open a dialog, a
 /// program or a folder.
-namespace utils
+namespace mesu
 
 /// Why a pick or an opened file came to nothing, although the person did not cancel.
 @derive(Copy, Eq, Show)

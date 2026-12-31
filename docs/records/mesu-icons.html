@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Icons for Mesu</title>
+<link rel="icon" href="assets/mesu-blue.svg">
+<link rel="stylesheet" href="../shared/globals.css">
+<script src="../shared/doc.js"></script>
+<style>
+/* The colours of the app itself (Palette.sea in src/ui/look.blood). They stay the same in every theme of this page. */
+:root {
+  --app-page: oklch(15.88% 0.0137 264.08);
+  --app-panel: oklch(21.66% 0.0218 260.51);
+  --app-line: oklch(34.64% 0.0350 260.14);
+  --app-text: oklch(94.12% 0.0138 258.35);
+  --app-muted: oklch(67.93% 0.0300 258.37);
+  --app-blue: oklch(72.87% 0.1398 258.07);
+  --app-cyan: oklch(80.97% 0.1076 208.95);
+  --ground-dark: oklch(23.93% 0.0142 266.97);
+  --ground-light: oklch(95.73% 0.0074 260.73);
+}
+img { display: block; flex: none; }
+
+.icon-cards { list-style: none; margin: 16px 0; padding: 0; display: grid; gap: 28px 20px; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+.icon-card { margin: 0; min-width: 0; }
+.icon-card .big { display: grid; place-items: center; padding: 20px; background: var(--app-page); border-radius: var(--radius) var(--radius) 0 0; }
+.sizes { display: flex; align-items: center; justify-content: center; gap: 14px; height: 60px; }
+.on-dark { background: var(--ground-dark); }
+.on-light { background: var(--ground-light); }
+.icon-card .sizes:last-of-type { border-radius: 0 0 var(--radius) var(--radius); }
+main.doc .icon-card h4 { margin: 12px 0 2px; }
+.icon-card p { margin: 0 0 6px; font-size: 14px; line-height: 1.6; }
+.icon-card a { font-size: 13px; }
+.best { margin-left: 6px; padding: 1px 7px; font-size: 12px; font-weight: 600; color: var(--text); background: var(--accent-soft); border-radius: var(--radius); }
+
+.try { display: grid; gap: 16px; margin: 16px 0; }
+.try fieldset { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.try legend { margin-bottom: 6px; padding: 0; font-size: 14px; font-weight: 600; color: var(--subtle); }
+.try label { position: relative; display: flex; align-items: center; gap: 10px; padding: 6px 12px 6px 6px; font-size: 14px; background: var(--surface); border: 1px solid var(--hl-med); border-radius: var(--radius); cursor: pointer; }
+.try label img { background: var(--app-page); outline: 4px solid var(--app-page); outline-offset: -1px; margin: 3px; }
+.try label:hover { border-color: var(--hl-high); }
+.try label:has(:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.try label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.try input { position: absolute; opacity: 0; pointer-events: none; }
+
+.app { overflow: hidden; color: var(--app-text); background: var(--app-page); border: 1px solid var(--app-line); border-radius: 8px; font: 13px/1.45 Consolas, var(--font-mono); }
+.app-title { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 20px; font-size: 12px; font-weight: 700; color: var(--app-blue); }
+.app-body { display: flex; height: 252px; }
+.app-nav { flex: none; width: 96px; padding-top: 10px; border-right: 1px solid var(--app-line); }
+.app-nav button { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; width: 100%; height: 74px; margin: 0 0 2px; padding: 0 3px 0 0; font: inherit; font-size: 12px; color: var(--app-muted); background: none; border: 0; border-left: 3px solid transparent; cursor: pointer; }
+.app-nav button img { filter: grayscale(1) opacity(0.7); }
+.app-nav button:hover { color: var(--app-text); }
+.app-nav button:focus-visible { outline: 2px solid var(--app-text); outline-offset: -2px; }
+.app-nav button[aria-pressed="true"] { font-weight: 700; color: var(--app-text); background: var(--app-panel); border-left-color: var(--app-blue); }
+.app-nav button[aria-pressed="true"] img { filter: none; }
+.app-tool { flex: 1; min-width: 0; padding: 16px 20px; color: var(--app-muted); }
+.app-tool div { height: 34px; padding: 7px 12px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; background: var(--app-panel); border: 1px solid var(--app-line); }
+.taskbars { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.taskbars .sizes { border-radius: var(--radius); }
+
+.chip { display: inline-block; width: 22px; height: 22px; vertical-align: middle; border: 1px solid var(--hl-high); border-radius: 3px; }
+</style>
+</head>
+<body data-doc-name="Icons for Mesu">
+<main class="doc">
+<header class="doc-head">
+  <h1>Icons for Mesu</h1>
+  <p class="byline">31 December 2026. None is chosen yet.</p>
+</header>
+
+<p>The app is now called Mesu, after メス, the Japanese word for a surgeon's knife. Here are five drawings for it. Until one is
+chosen, the program keeps <a href="icons.html#utils-tiles">Tiles</a>.</p>
+
+<h2>Try them</h2>
+<p>Choose one. The window and the bars below show it at the size that it has in use.</p>
+<form class="try" id="try">
+<fieldset>
+<legend>Program</legend>
+<label><input type="radio" name="app" value="mesu-blue" checked><img src="assets/mesu-blue.svg" width="32" height="32" alt=""><span>Blue ground</span></label>
+<label><input type="radio" name="app" value="mesu-scalpel"><img src="assets/mesu-scalpel.svg" width="32" height="32" alt=""><span>Scalpel</span></label>
+<label><input type="radio" name="app" value="mesu-drop"><img src="assets/mesu-drop.svg" width="32" height="32" alt=""><span>First cut</span></label>
+<label><input type="radio" name="app" value="mesu-letter"><img src="assets/mesu-letter.svg" width="32" height="32" alt=""><span>Letter</span></label>
+<label><input type="radio" name="app" value="mesu-tray"><img src="assets/mesu-tray.svg" width="32" height="32" alt=""><span>Tray</span></label>
+</fieldset>
+</form>
+<div class="app" role="group" aria-label="Preview of the window">
+  <div class="app-title"><img data-shows src="assets/mesu-blue.svg" width="16" height="16" alt="">MESU</div>
+  <div class="app-body">
+    <div class="app-nav">
+      <button type="button" aria-pressed="true" data-says="Paste image links here"><img src="assets/images-picture.svg" width="32" height="32" alt="">Images</button>
+      <button type="button" aria-pressed="false" data-says="https://site.com"><img src="assets/firecrawl-flame.svg" width="32" height="32" alt="">Firecrawl</button>
+      <button type="button" aria-pressed="false" data-says="ada_l"><img src="assets/likes-heart.svg" width="32" height="32" alt="">X likes</button>
+    </div>
+    <div class="app-tool"><div id="says">Paste image links here</div></div>
+  </div>
+</div>
+<div class="taskbars" style="margin-top: 12px">
+  <div class="sizes on-dark" role="img" aria-label="The icon on a dark taskbar"><img data-shows src="assets/mesu-blue.svg" width="16" height="16" alt=""><img data-shows src="assets/mesu-blue.svg" width="24" height="24" alt=""><img data-shows src="assets/mesu-blue.svg" width="32" height="32" alt=""><img data-shows src="assets/mesu-blue.svg" width="48" height="48" alt=""></div>
+  <div class="sizes on-light" role="img" aria-label="The icon on a light taskbar"><img data-shows src="assets/mesu-blue.svg" width="16" height="16" alt=""><img data-shows src="assets/mesu-blue.svg" width="24" height="24" alt=""><img data-shows src="assets/mesu-blue.svg" width="32" height="32" alt=""><img data-shows src="assets/mesu-blue.svg" width="48" height="48" alt=""></div>
+</div>
+
+<h2>The drawings</h2>
+<p>The small sizes are 16, 24, 32 and 48 pixels, on a dark and on a light ground.</p>
+<ul class="icon-cards">
+<li class="icon-card">
+  <div class="big"><img src="assets/mesu-blue.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/mesu-blue.svg" width="16" height="16" alt=""><img src="assets/mesu-blue.svg" width="24" height="24" alt=""><img src="assets/mesu-blue.svg" width="32" height="32" alt=""><img src="assets/mesu-blue.svg" width="48" height="48" alt=""></div>
+  <div class="sizes on-light"><img src="assets/mesu-blue.svg" width="16" height="16" alt=""><img src="assets/mesu-blue.svg" width="24" height="24" alt=""><img src="assets/mesu-blue.svg" width="32" height="32" alt=""><img src="assets/mesu-blue.svg" width="48" height="48" alt=""></div>
+  <h4 id="mesu-blue">Blue ground <span class="best">suggestion</span></h4>
+  <p>The blade on the blue of the app. It has the simplest shape and stands out on a dark and on a light taskbar.</p>
+  <a href="assets/mesu-blue.svg"><code>mesu-blue.svg</code></a>
+</li>
+<li class="icon-card">
+  <div class="big"><img src="assets/mesu-scalpel.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/mesu-scalpel.svg" width="16" height="16" alt=""><img src="assets/mesu-scalpel.svg" width="24" height="24" alt=""><img src="assets/mesu-scalpel.svg" width="32" height="32" alt=""><img src="assets/mesu-scalpel.svg" width="48" height="48" alt=""></div>
+  <div class="sizes on-light"><img src="assets/mesu-scalpel.svg" width="16" height="16" alt=""><img src="assets/mesu-scalpel.svg" width="24" height="24" alt=""><img src="assets/mesu-scalpel.svg" width="32" height="32" alt=""><img src="assets/mesu-scalpel.svg" width="48" height="48" alt=""></div>
+  <h4 id="mesu-scalpel">Scalpel</h4>
+  <p>The blade and one drop, for the name and for the language, Blood. The dark ground gets lost on a dark taskbar.</p>
+  <a href="assets/mesu-scalpel.svg"><code>mesu-scalpel.svg</code></a>
+</li>
+<li class="icon-card">
+  <div class="big"><img src="assets/mesu-drop.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/mesu-drop.svg" width="16" height="16" alt=""><img src="assets/mesu-drop.svg" width="24" height="24" alt=""><img src="assets/mesu-drop.svg" width="32" height="32" alt=""><img src="assets/mesu-drop.svg" width="48" height="48" alt=""></div>
+  <div class="sizes on-light"><img src="assets/mesu-drop.svg" width="16" height="16" alt=""><img src="assets/mesu-drop.svg" width="24" height="24" alt=""><img src="assets/mesu-drop.svg" width="32" height="32" alt=""><img src="assets/mesu-drop.svg" width="48" height="48" alt=""></div>
+  <h4 id="mesu-drop">First cut</h4>
+  <p>The scalpel from the side, at the moment that it cuts. The blade is thin, so it is weak at 16 pixels.</p>
+  <a href="assets/mesu-drop.svg"><code>mesu-drop.svg</code></a>
+</li>
+<li class="icon-card">
+  <div class="big"><img src="assets/mesu-letter.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/mesu-letter.svg" width="16" height="16" alt=""><img src="assets/mesu-letter.svg" width="24" height="24" alt=""><img src="assets/mesu-letter.svg" width="32" height="32" alt=""><img src="assets/mesu-letter.svg" width="48" height="48" alt=""></div>
+  <div class="sizes on-light"><img src="assets/mesu-letter.svg" width="16" height="16" alt=""><img src="assets/mesu-letter.svg" width="24" height="24" alt=""><img src="assets/mesu-letter.svg" width="32" height="32" alt=""><img src="assets/mesu-letter.svg" width="48" height="48" alt=""></div>
+  <h4 id="mesu-letter">Letter</h4>
+  <p>The first letter of the name. Its middle comes to a point like a blade. It says the least about a scalpel.</p>
+  <a href="assets/mesu-letter.svg"><code>mesu-letter.svg</code></a>
+</li>
+<li class="icon-card">
+  <div class="big"><img src="assets/mesu-tray.svg" width="128" height="128" alt=""></div>
+  <div class="sizes on-dark"><img src="assets/mesu-tray.svg" width="16" height="16" alt=""><img src="assets/mesu-tray.svg" width="24" height="24" alt=""><img src="assets/mesu-tray.svg" width="32" height="32" alt=""><img src="assets/mesu-tray.svg" width="48" height="48" alt=""></div>
+  <div class="sizes on-light"><img src="assets/mesu-tray.svg" width="16" height="16" alt=""><img src="assets/mesu-tray.svg" width="24" height="24" alt=""><img src="assets/mesu-tray.svg" width="32" height="32" alt=""><img src="assets/mesu-tray.svg" width="48" height="48" alt=""></div>
+  <h4 id="mesu-tray">Tray</h4>
+  <p>A scalpel, tweezers and a filled tube on a tray: more than one tool, like the app. It is the busiest when small.</p>
+  <a href="assets/mesu-tray.svg"><code>mesu-tray.svg</code></a>
+</li>
+</ul>
+
+<h2>How they are drawn</h2>
+<p>Each icon has 16 rows of 16 square pixels, and the five colours of <a href="icons.html">the first record of the icons</a>. The
+chosen one goes into <code>src/ui/icon.blood</code>, and <code>src/tools/icon.py</code> makes the file for Windows from it.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Letter</th><th>Colour</th><th>In the SVG</th><th>Used for</th></tr></thead>
+<tbody>
+<tr><td><code>k</code></td><td><span class="chip" style="background: oklch(18.05% 0.0234 257.30)"></span></td><td><code>#0b121c</code></td><td>The dark ground, and the shadow on the blue one</td></tr>
+<tr><td><code>m</code></td><td><span class="chip" style="background: oklch(72.87% 0.1398 258.07)"></span></td><td><code>#6ea8fe</code></td><td>Handles, letters and the back of the blade</td></tr>
+<tr><td><code>h</code></td><td><span class="chip" style="background: oklch(86.38% 0.0672 258.87)"></span></td><td><code>#b8d4ff</code></td><td>The edge of the blade, and the light on the drop</td></tr>
+<tr><td><code>l</code></td><td><span class="chip" style="background: oklch(56.53% 0.1435 259.45)"></span></td><td><code>#3f74c9</code></td><td>The blue ground, and edges in the shade</td></tr>
+<tr><td><code>a</code></td><td><span class="chip" style="background: oklch(80.97% 0.1076 208.95)"></span></td><td><code>#5fd4e6</code></td><td>The one part that stands out: the drop</td></tr>
+</tbody>
+</table></div>
+<p>The SVG files name their colours in hex, because many programs that open SVG files do not read <code>oklch()</code>.</p>
+</main>
+<script>
+(() => {
+  const form = document.getElementById("try");
+  const show = () => { for (const img of document.querySelectorAll("[data-shows]")) img.src = `assets/${form.elements.app.value}.svg`; };
+  form.addEventListener("change", show);
+  show(); // The browser may have kept another choice from the last visit.
+  const tools = document.querySelectorAll(".app-nav button");
+  for (const tool of tools) tool.addEventListener("click", () => {
+    for (const t of tools) t.setAttribute("aria-pressed", String(t === tool));
+    document.getElementById("says").textContent = tool.dataset.says;
+  });
+})();
+</script>
+</body>
+</html>

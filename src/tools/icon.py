@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.12"
 # ///
-"""Makes `src/assets/utils.ico` from the drawing in `src/ui/icon.blood`.
+"""Makes `src/assets/mesu.ico` from the drawing in `src/ui/icon.blood`.
 
     uv run src/tools/icon.py
 
@@ -15,7 +15,7 @@ from pathlib import Path
 
 SOURCE = Path(__file__).parents[1]
 DRAWING = SOURCE / "ui" / "icon.blood"
-ICON = SOURCE / "assets" / "utils.ico"
+ICON = SOURCE / "assets" / "mesu.ico"
 SIDES = [16, 20, 24, 32, 40, 48, 64, 256]
 
 

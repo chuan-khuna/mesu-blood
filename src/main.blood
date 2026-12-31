@@ -1,4 +1,4 @@
-namespace utils
+namespace mesu
 
 /// The program: the window, joined to the real network, disk, clock and desktop.
 pub fn main() -> u8 {

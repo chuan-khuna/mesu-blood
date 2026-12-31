@@ -7,7 +7,7 @@ sibling project `twitter-download`, and came into this app on 2026-12-31 because
 
 ## Decisions
 
-- **The engine is a package of its own, `utils.x`, in `src/x/`.** It came over unchanged except for its name. It knows
+- **The engine is a package of its own, `mesu.x`, in `src/x/`.** It came over unchanged except for its name. It knows
   nothing about the window or the settings file, so its 76 tests still count.
 - **The command line and terminal programs did not come along.** The person wants functions in the window.
 - **The tool does not use the web client of the image tool.** That one follows redirects. Here a redirect means that the

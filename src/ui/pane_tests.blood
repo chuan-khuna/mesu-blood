@@ -1,4 +1,4 @@
-namespace utils
+namespace mesu
 
 /// 1,000 rows of 100 pt, of which 5 fit.
 priv fn long() -> Pane { Pane { rows: 1000, row_h: 100.0, w: 800.0, h: 500.0 } }

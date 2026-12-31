@@ -1,5 +1,5 @@
 /// What a run of the Firecrawl tool is asked for, and the files that it makes. `scrape.blood` runs it.
-namespace utils
+namespace mesu
 
 /// What Firecrawl does with an address.
 @derive(Copy, Eq, Show)

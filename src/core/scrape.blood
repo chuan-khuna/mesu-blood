@@ -1,6 +1,6 @@
 /// Runs Firecrawl and saves what it finds. Firecrawl is a part of this program: the package `fcb` in `vendor/`. Like
 /// `run.blood` this knows nothing about the window: a stop comes in on one channel, and messages go out on another.
-namespace utils
+namespace mesu
 
 /// What a run of the Firecrawl tool reports.
 @derive(Eq)

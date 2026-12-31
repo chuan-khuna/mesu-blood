@@ -1,5 +1,5 @@
 /// Tests of whole runs of the Firecrawl tool. Firecrawl itself is real. The web is scripted, and the disk is in memory.
-namespace utils
+namespace mesu
 
 /// Plays the web. The path of an address says what comes back.
 pub layer Site: fcb.Web needs { std.tasks.Tasks } {

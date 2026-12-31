@@ -1,4 +1,4 @@
-namespace utils
+namespace mesu
 
 test "numbers take the place of the chosen part" {
     let s = Series.new("https://a.com/image-N.jpg", 20, 21, "9", " 11 ", 1)?

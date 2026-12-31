@@ -1,6 +1,6 @@
 /// What earlier runs did: one JSON record for each item in a text file next to the downloads, and the
 /// place where an unfinished run goes on.
-namespace utils.x
+namespace mesu.x
 
 priv const HISTORY_FILE: str = ".twdl-history.jsonl"
 /// `Fs.try_lock_path` puts a full stop before this and `.lock` after it.
