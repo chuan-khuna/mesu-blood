@@ -91,12 +91,12 @@ priv fn Seen.waits(s: Seen) -> Vec<(u64, u64)> {
 }
 
 /// Runs a job until the run returns. Asks for `retries` retries when it has ended.
-priv fn play(links: Vec<str>, convert: Convert = .Keep, retries: u64 = 0, choices: Choices = Choices {}) -> Seen needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn play(links: Vec<str>, convert: Convert = .Keep, retries: u64 = 0, choices: Choices = Choices {}, folder: str = "") -> Seen needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("D:\\asked")?
     let seen = Seen {}
     let commands = std.sync.Channel.new<Command>(0)
     let events = std.sync.Channel.new<Event>(0)
-    let job = Job { links: links.clone(), downloads: "D:\\app\\downloads", choices }
+    let job = Job { links: links.clone(), downloads: "D:\\app\\downloads", folder: folder.clone(), choices }
     job.choices.convert = convert
     scope {
         let runner = fork {
@@ -136,6 +136,25 @@ test "a run saves each image under its own name, in a folder with the date and t
             }
         }
     }
+}
+
+test "a run saves into the folder that the person named" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+            provide { Web, Pictures.Script } {
+                std.sys.Fs.make_dir_all("D:\\app\\downloads\\Trip to Rome")?
+                std.sys.Fs.write("D:\\app\\downloads\\Trip to Rome\\1.jpg", [1u8])?
+                let seen = play(["https://a.com/1.jpg"], .Keep, 0, Choices {}, "Trip to Rome")?
+                assert seen.files == ["1-2.jpg", "1.jpg"]
+                assert seen.events[0] == Event.FolderMade { folder: "D:\\app\\downloads\\Trip to Rome" }
+            }
+        }
+    }
+}
+
+test "a folder name cannot lead out of the folder for downloads" {
+    for name in ["..", ".", "a\\b", "a/b", "C:", "a:b", "nul", "CON.txt", "a.", " a", "", "a?", "a\tb"] { assert !is_folder_name(name) }
+    for name in ["Trip to Rome", "v1.2", "รูปแมว", "2026-12-31"] { assert is_folder_name(name) }
 }
 
 test "a second run in the same minute keeps the files of the first" {

@@ -33,10 +33,16 @@ change in the code.
   server asks to wait. Only what may work later is tried again: no answer, a lost connection, and HTTP 408, 425,
   429, 500, 502, 503, 504 and from 520 on. `http.Client.Retry` is not used, because it can neither report the
   wait to the window nor end it when the person clicks Stop.
+- **A folder name that Windows would refuse stops Start**, and the window says why. A changed name would surprise the
+  person. The run checks the name again, so none leads out of `downloads`. The name is not in the settings file, or a
+  later start of the program would quietly go on in an old folder.
 - **The bytes decide the format**, not the link or the content type. Only known image endings are ever written.
 - **The box for links is our own editor** (`ui/sheet.blood`). `v.field` in Blood's `ui` flattens line breaks, and
   `v.editor` does not process typing on Windows.
-- **Text files go into the box**, so the box is the only source of links.
+- **Text files and generated links go into the box**, so the box is the only source of links.
+- **The link generator uses the same editor for its example** (`draw_editor`), because `v.field` neither tells the
+  program what is selected nor shows it without the focus. The messages of the editor go to the example while the
+  generator is open. `core/series.blood` makes the links and knows nothing about the window.
 - **`ui.desktop` is not used.** Its functions belong to the window's thread, and a dialog there stops the drawing.
 
 ## AVIF and Windows

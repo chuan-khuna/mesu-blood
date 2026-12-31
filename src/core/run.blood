@@ -9,6 +9,8 @@ pub struct Job {
     pub links: Vec<str>
     /// The folder `downloads`. Each run makes a folder of its own in it.
     pub downloads: str
+    /// The name of that folder, or empty for the date and time.
+    pub folder: str = ""
     pub choices: Choices = Choices {}
 }
 
@@ -157,11 +159,11 @@ pub fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Chann
 }
 
 priv fn go(job: Job) needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, Front } {
-    let folder = in_folder(job.downloads, folder_name(std.sys.Clock.wall()))
+    let folder = in_folder(job.downloads, if is_folder_name(job.folder) { job.folder.clone() } else { folder_name(std.sys.Clock.wall()) })
     let taken: Set<str> = Set.new()
     try {
         std.sys.Fs.make_dir_all(folder)?
-        // Two runs in one minute share a folder.
+        // Two runs in one minute share a folder, and so do two with one name.
         for e in std.sys.Fs.list(folder)? { taken.insert(std.text.lower(e.name)) }
     } catch {
         std.sys.IoError { kind, .. } => {

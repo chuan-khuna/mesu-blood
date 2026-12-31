@@ -1,0 +1,28 @@
+namespace imgdl
+
+test "numbers take the place of the chosen part" {
+    let s = Series.new("https://a.com/image-N.jpg", 20, 21, "9", " 11 ", 1)?
+    assert s.len() == 3
+    assert s.lines() == "https://a.com/image-9.jpg\nhttps://a.com/image-10.jpg\nhttps://a.com/image-11.jpg"
+}
+
+test "short numbers get zeros in front, and long ones stay whole" {
+    let s = Series.new("https://a.com/001.jpg", 14, 17, "8", "1000", 3)?
+    assert s.link(8) == "https://a.com/008.jpg" && s.link(99) == "https://a.com/099.jpg" && s.link(1000) == "https://a.com/1000.jpg"
+    assert Series.new("https://a.com/N", 14, 15, "0", "0", 2)?.lines() == "https://a.com/00"
+}
+
+test "what is missing is explained" {
+    let link = "https://a.com/N.jpg"
+    for (example, from, to, first, last, word) in [
+        ("", 0u64, 0u64, "1", "2", "Paste"), (link.clone(), 14, 14, "1", "2", "Drag"), (link.clone(), 14, 15, "", "2", "first number"),
+        (link.clone(), 14, 15, "1", "-2", "last number"), (link.clone(), 14, 15, "3", "2", "smaller"), (link.clone(), 14, 15, "1", "10001", "10000"),
+        ("a.com/N.jpg", 6, 7, "1", "2", "not a link"), (link.clone(), 0, 19, "1", "2", "not a link"),
+    ] {
+        match try Series.new(example, from, to, first, last, 1) {
+            .Err(e) => assert e.reason.contains(word)
+            .Ok(_) => assert "no reason" == word
+        }
+    }
+    assert Series.new(link.clone(), 14, 15, "1", "10000", 1)?.len() == MOST_LINKS
+}

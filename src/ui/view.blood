@@ -9,11 +9,14 @@ priv const SCROLL_KEYS: [(ui.KeyIn, Step); 8] = [
 
 /// The ids of the controls that the keyboard focus is sent to.
 pub fn sheet_id() -> ui.Id { window_id().child("setup").child("sheet") }
+pub fn folder_id() -> ui.Id { window_id().child("setup").child("folder").child("name") }
 pub fn list_id() -> ui.Id { window_id().child("files").child("list") }
 pub fn tile_id(s: State, file: u64) -> ui.Id {
     list_id().child("part").child("rows").child("row").index(s.place_of_file(file) / COLUMNS).child("tile").index(file).child("picture").child("open")
 }
 
+pub fn generator_button_id() -> ui.Id { window_id().child("setup").child("buttons").child("generate") }
+pub fn example_id() -> ui.Id { panel_id().child("example").child("link") }
 pub fn settings_button_id() -> ui.Id { window_id().child("title").child("settings").child("press") }
 /// The choice for `n` images at the same time, or the first one when the settings do not offer `n`.
 pub fn at_once_id(n: u64) -> ui.Id {
@@ -22,13 +25,13 @@ pub fn at_once_id(n: u64) -> ui.Id {
     panel_id().child("at_once").child("choices").child("choice").index(at).child("press")
 }
 
-/// Everything except the settings.
+/// Everything except the dialogs.
 priv fn window_id() -> ui.Id { ui.key("root").child("window") }
 priv fn panel_id() -> ui.Id { ui.key("root").child("dialog").child("middle").child("panel") }
 
-/// The width of the settings, in a window that has room for it.
+/// The width of a dialog, in a window that has room for it.
 priv const DIALOG_W: f32 = 720.0
-/// Inside the settings, between their parts, and the parts that keep their width.
+/// Inside a dialog, between its parts, and the parts that keep their width.
 priv const DIALOG_PAD: f32 = 20.0
 priv const SETTING_GAP: f32 = 20.0
 priv const SETTING_WORDS_W: f32 = 220.0
@@ -52,38 +55,134 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             draw_tabs(s, p, mut v)
             draw_list(s, p, mut v)
         }
-        if s.is_settings_open { draw_settings(s, p, mut v) }
+        match s.dialog {
+            .None => {}
+            .Settings => draw_settings(s, p, mut v)
+            .Generator => draw_generator(s, p, mut v)
+        }
     }
 }
 
-/// The settings, over a window that takes no input until they are gone. Each choice counts at once.
-priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let c = s.choices()
+/// A dialog over a window that takes no input until it is gone.
+priv fn dialog(s: State, p: Palette, mut v: ui.View<Msg>, title: str, body: |mut ui.View<Msg>| -> ()) {
     let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.6)) })
     v.stack("dialog", ui.Box { style: shade, w: .Fill, h: .Fill }) { mut v =>
         v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.page), border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(DIALOG_PAD) })
             v.col("panel", ui.Box { style: panel, w: .Fixed { pt: dialog_w(s.window.w) }, gap: 16.0 }) { mut v =>
                 v.describe_dialog()
-                v.key(.Escape, ui.Mods {}, .SettingsLeft)
+                v.key(.Escape, ui.Mods {}, .DialogLeft)
                 v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                    line(mut v, "title", "SETTINGS", 14.0, STRONG, p.blue)
+                    line(mut v, "title", title, 14.0, STRONG, p.blue)
                     v.describe_heading()
-                    symbol_button(mut v, p, "close", "Close", "\u{e711}", .SettingsLeft)
+                    symbol_button(mut v, p, "close", "Close", "\u{e711}", .DialogLeft)
                 }
-                numbers(p, mut v, "at_once", "Images at the same time", "Default: 5", AT_ONCE, c.at_once) { n => .AtOnce { n } }
-                let delay = ValueSlider { least: 0, most: MOST_DELAY_MS, step: 100, at: c.delay_ms, w: slider_w(s.window.w) }
-                time(p, mut v, "delay", "Delay between images", "Default: 0.0 s", delay, s.scale) { ms => .Delay { ms } }
-                numbers(p, mut v, "retries", "Retries for each image", "Default: 3", RETRIES, c.retries) { n => .Retries { n } }
-                let wait = ValueSlider { least: LEAST_RETRY_MS, most: MOST_RETRY_MS, step: 100, at: c.retry_ms, w: slider_w(s.window.w) }
-                time(p, mut v, "retry_delay", "Wait before a retry", "Default: 1.0 s, then doubles", wait, s.scale) { ms => .RetryDelay { ms } }
-                numbers(p, mut v, "quality", "JPEG quality", "Default: 92", QUALITIES, c.jpeg_quality.to_u64()) { n => .JpegQuality { quality: n.to_u32() } }
-                line(mut v, "when", "Changes are saved at once and count from the next run.", 12.0, TEXT, p.muted)
+                body(mut v)
             }
         }
     }
 }
 
+/// The settings. Each choice counts at once.
+priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let c = s.choices()
+    dialog(s, p, mut v, "SETTINGS") { mut v =>
+        numbers(p, mut v, "at_once", "Images at the same time", "Default: 5", AT_ONCE, c.at_once) { n => .AtOnce { n } }
+        let delay = ValueSlider { least: 0, most: MOST_DELAY_MS, step: 100, at: c.delay_ms, w: slider_w(s.window.w) }
+        time(p, mut v, "delay", "Delay between images", "Default: 0.0 s", delay, s.scale) { ms => .Delay { ms } }
+        numbers(p, mut v, "retries", "Retries for each image", "Default: 3", RETRIES, c.retries) { n => .Retries { n } }
+        let wait = ValueSlider { least: LEAST_RETRY_MS, most: MOST_RETRY_MS, step: 100, at: c.retry_ms, w: slider_w(s.window.w) }
+        time(p, mut v, "retry_delay", "Wait before a retry", "Default: 1.0 s, then doubles", wait, s.scale) { ms => .RetryDelay { ms } }
+        numbers(p, mut v, "quality", "JPEG quality", "Default: 92", QUALITIES, c.jpeg_quality.to_u64()) { n => .JpegQuality { quality: n.to_u32() } }
+        line(mut v, "when", "Changes are saved at once and count from the next run.", 12.0, TEXT, p.muted)
+    }
+}
+
+/// How numbers with 1 to 5 digits begin.
+priv const DIGITS: [str; 5] = ["1", "01", "001", "0001", "00001"]
+/// Under the example, in the frame for the new links.
+priv const PREVIEW_LINE_H: f32 = 19.0
+priv const PREVIEW_PAD: f32 = 10.0
+
+/// Makes links from one example: the person drags over the part that changes, and gives the numbers for it.
+priv fn draw_generator(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let series = try s.series()
+    dialog(s, p, mut v, "GENERATE LINKS") { mut v =>
+        v.col("example", ui.Box { gap: 6.0 }) { mut v =>
+            line(mut v, "how", "Paste one link, then drag over the part that changes", 13.0, TEXT, p.text)
+            draw_editor(p, mut v, s.example, s.drag, EditorLook {
+                key: "link"
+                id: example_id()
+                h: LINE_H + 2.0 * SHEET_PAD_Y
+                hint: "https://site.com/image-1.jpg"
+                label: "Example link. Select the part that changes."
+                border: if s.example.has_focus { p.blue } else { p.line }
+                is_example: true
+            })
+        }
+        setting(p, mut v, "range", "Numbers", "From and to, both included") { mut v =>
+            let first = field_spec(mut v, p, "first", NUMBER_W, s.first, whole_number(s.first).is_none())
+            v.field("first", "First number", s.first, first) { move text => .FirstEdited { text } }
+            let word = v.style(ui.Style { font: ui.Font.aligned(13.0, TEXT, .Center), color: .Some(p.muted) })
+            v.text_box("to", "to", .Fixed { pt: 20.0 }, .Fixed { pt: 18.9 }, word)
+            let last = field_spec(mut v, p, "last", NUMBER_W, s.last, whole_number(s.last).is_none())
+            v.field("last", "Last number", s.last, last) { move text => .LastEdited { text } }
+        }
+        setting(p, mut v, "zeros", "Leading zeros", "Fill up short numbers") { mut v =>
+            segments(mut v, p, "choices") { mut v =>
+                for i in 0..DIGITS.len() { segment(mut v, p, i, DIGITS[i], s.digits == i + 1, .DigitsChosen { digits: i + 1 }) }
+            }
+        }
+        draw_preview(s, p, mut v, series)
+        v.row("end", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            line(mut v, "where", "They go below the links in the list.", 12.0, TEXT, p.muted)
+            let label = match series {
+                .Ok(made) => if made.len() == 1 { "Add 1 link" } else { "Add ${made.len()} links" }
+                .Err(_) => "Add links"
+            }
+            button(mut v, p, "add", label, .Primary, series is .Ok, .LinksAsked)
+        }
+    }
+}
+
+priv const NUMBER_W: f32 = 110.0
+
+/// The first two new links and the last one, or what is still missing.
+priv fn draw_preview(s: State, p: Palette, mut v: ui.View<Msg>, series: Result<Series, NoSeries>) {
+    let frame = v.style(ui.Style { bg: .Some(p.panel), pad: ui.Insets.all(PREVIEW_PAD) })
+    v.col("preview", ui.Box { style: frame, h: .Fixed { pt: 4.0 * PREVIEW_LINE_H + 2.0 * PREVIEW_PAD } }) { mut v =>
+        match series {
+            .Err(e) => {
+                line(mut v, "missing", e.reason, 13.0, TEXT, p.muted)
+                v.describe_live_polite()
+            }
+            .Ok(made) => {
+                let room = std.num.max((dialog_w(s.window.w) - 2.0 * (DIALOG_PAD + PREVIEW_PAD)) / 7.0, 40.0).to_u64()
+                let n = made.len()
+                draw_link(p, mut v, 0, made, made.first, room)
+                if n > 1 { draw_link(p, mut v, 1, made, made.first + 1, room) }
+                if n > 3 { v.row("gap", ui.Box { h: .Fixed { pt: PREVIEW_LINE_H } }) { mut v => line(mut v, "more", "...", 12.0, TEXT, p.muted) } }
+                if n > 2 { draw_link(p, mut v, 2, made, made.last, room) }
+            }
+        }
+    }
+}
+
+/// One new link with its number in colour. `room` is about the number of letters that fit.
+priv fn draw_link(p: Palette, mut v: ui.View<Msg>, i: u64, made: Series, n: u64, room: u64) {
+    // The number must be in view, so a long link loses its start.
+    let letters = std.text.char_count(made.head)
+    let most = room * 3 / 5
+    let head: str = if letters + std.text.char_count(made.tail) + 6 <= room || letters <= most { made.head.clone() } else { "...${made.head[byte_of(made.head, letters - most)..]}" }
+    v.row_at("made", i, ui.Box { h: .Fixed { pt: PREVIEW_LINE_H } }) { mut v =>
+        let plain = ink(mut v, 12.0, TEXT, p.muted)
+        let strong = ink(mut v, 12.0, STRONG, p.cyan)
+        // As high as a `line`, so that the three parts stand on one line.
+        v.text_box("head", head, .Hug, .Fixed { pt: 12.0 * 1.45 }, plain)
+        v.text_box("number", made.number(n), .Hug, .Fixed { pt: 12.0 * 1.45 }, strong)
+        line(mut v, "tail", made.tail, 12.0, TEXT, p.muted)
+    }
+}
 /// What the settings offer. The settings file takes other numbers too, and then none of these is on.
 priv const AT_ONCE: [u64; 5] = [1, 3, 5, 8, 10]
 priv const RETRIES: [u64; 5] = [0, 1, 3, 5, 10]
@@ -117,8 +216,11 @@ priv fn time(p: Palette, mut v: ui.View<Msg>, key: str, title: str, usual: str, 
             if is_final { .Chosen(choice(ms)) } else { .Tried(choice(ms)) }
         }
         let style = v.style(ui.Style { font: ui.Font.aligned(13.0, TEXT, .Right), color: .Some(p.text) })
-        v.text_box("value", value, .Fixed { pt: SETTING_VALUE_W }, .Fixed { pt: 18.9 }, style)
-        v.decorative()
+        // Beside the bar, not the ticks.
+        v.col("value", ui.Box { w: .Fixed { pt: SETTING_VALUE_W }, h: .Fixed { pt: SLIDER_H } }) { mut v =>
+            v.decorative()
+            v.row("line", ui.Box { h: .Fixed { pt: SLIDER_BAR_H }, align: .Center }) { mut v => v.text_box("text", value, .Fill, .Fixed { pt: 18.9 }, style) }
+        }
     }
 }
 /// The name of the program and the settings button, where the title bar would be. Screen readers get it from the window itself.
@@ -147,6 +249,7 @@ priv fn draw_setup(s: State, p: Palette, mut v: ui.View<Msg>) {
                 button(mut v, p, "stop", "Stop", .Plain, !(s.phase is .Stopping), .StopAsked)
             } else {
                 if !s.sheet.is_empty() { button(mut v, p, "clear", "Clear", .Quiet, true, .Edited(.RemoveAll)) }
+                button(mut v, p, "generate", "Generate links", .Plain, true, .GeneratorAsked)
                 button(mut v, p, "lists", "Add text files", .Plain, true, .ListsAsked)
                 button(mut v, p, "start", "Start", .Primary, !s.is_closing, .StartAsked)
             }
@@ -179,9 +282,17 @@ priv fn draw_choices(s: State, p: Palette, mut v: ui.View<Msg>) {
     }
     v.row("folder", ui.Box { gap: 20.0, align: .Center }) { mut v =>
         side_word(mut v, p, "save to")
-        line(mut v, "path", in_folder(s.downloads, "<date and time>"), 13.0, TEXT, p.text)
+        let spec = field_spec(mut v, p, "name", FOLDER_W, s.folder_name, !s.is_folder_ok())
+        v.field("name", "yyyy-mm-dd-hhmm", s.folder_name, spec) { move text => .FolderNamed { text } }
+        v.describe_label("Folder name. Leave it empty for the date and time.")
+        line(mut v, "path", "in ${s.downloads}", 13.0, TEXT, p.muted)
+    }
+    if !s.is_folder_ok() {
+        draw_problem(p, mut v, "folder_problem", "Windows does not accept this folder name. Leave out \\ / : * ? \" < > | and a full stop at the start or the end.")
     }
 }
+
+priv const FOLDER_W: f32 = 240.0
 
 /// What a row of the setup is for.
 priv fn side_word(mut v: ui.View<Msg>, p: Palette, text: str) {
@@ -205,20 +316,48 @@ pub fn sheet_text_size(window: ui.Size) -> ui.Size {
     ui.Size { w: std.num.max(window.w - 2.0 * MARGIN - 2.0 * SHEET_PAD_X - TRACK_W, 1.0), h: sheet_h(window.h) - 2.0 * SHEET_PAD_Y }
 }
 
+/// The place for text in the example of the generator.
+pub fn example_text_w(window_w: f32) -> f32 { std.num.max(dialog_w(window_w) - 2.0 * DIALOG_PAD - 2.0 * SHEET_PAD_X - TRACK_W, 1.0) }
+
 /// The box for links, one on each line. Lines that are no link are red.
 priv fn draw_sheet(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let sheet: view Sheet = s.sheet
+    draw_editor(p, mut v, s.sheet, s.drag, EditorLook {
+        key: "sheet"
+        id: sheet_id()
+        h: sheet_h(s.window.h)
+        hint: "Paste image links here, one on each line"
+        label: "Image links, one on each line. ${links_words(s.links)}"
+        border: if s.link_problem.is_some() { p.danger } else if s.sheet.has_focus { p.blue } else { p.panel }
+        is_example: false
+    })
+}
+
+/// How the two boxes with a `Sheet` differ.
+priv struct EditorLook {
+    key: str
+    id: ui.Id
+    h: f32
+    /// Shows while the box is empty.
+    hint: str
+    label: str
+    border: ui.Color
+    /// The one line of the generator, not the list of links.
+    is_example: bool
+}
+
+/// A box with the text of a `Sheet`, for the pointer and the keyboard. Its messages reach the box of the open
+/// dialog.
+priv fn draw_editor(p: Palette, mut v: ui.View<Msg>, sheet: Sheet, drag: Drag, look: EditorLook) {
     let pane = sheet.pane
     let letter_w = std.num.max(v.measure_text("0", SHEET_FONT), 1.0)
-    let border = if s.link_problem.is_some() { p.danger } else if sheet.has_focus { p.blue } else { p.panel }
-    let frame = v.style(ui.Style { bg: .Some(p.panel), border_w: 1.0, border: .Some(border), pad: ui.Insets.xy(SHEET_PAD_X, SHEET_PAD_Y), focus_for: sheet_id() })
-    v.row("sheet", ui.Box { style: frame, w: .Fill, h: .Fixed { pt: sheet_h(s.window.h) } }) { mut v =>
-        draw_rows(pane, mut v, "lines", ui.Insets {}) { mut v, i => draw_sheet_line(s.sheet, p, mut v, i, letter_w) }
+    let frame = v.style(ui.Style { bg: .Some(p.panel), border_w: 1.0, border: .Some(look.border), pad: ui.Insets.xy(SHEET_PAD_X, SHEET_PAD_Y), focus_for: look.id })
+    v.row(look.key, ui.Box { style: frame, w: .Fill, h: .Fixed { pt: look.h } }) { mut v =>
+        draw_rows(pane, mut v, "lines", ui.Insets {}) { mut v, i => draw_sheet_line(sheet, look, p, mut v, i, letter_w) }
         draw_track(pane, p, mut v)
     }
-    v.describe(0, "Image links, one on each line. ${links_words(s.links)}")
-    v.on_key(.Enter, ui.Mods { ctrl: true }, .StartAsked)
-    let drag = s.drag
+    v.describe(0, look.label)
+    let is_example = look.is_example
+    if !is_example { v.on_key(.Enter, ui.Mods { ctrl: true }, .StartAsked) }
     let left = sheet.left
     v.on_input { move e =>
         let line = std.num.max((pane.offset + e.y - SHEET_PAD_Y) / LINE_H, 0.0).to_u64()
@@ -235,12 +374,17 @@ priv fn draw_sheet(s: State, p: Palette, mut v: ui.View<Msg>) {
                         _ => {}
                     }
                 }
+                if is_example && key is .Enter { return .Send(.LinksAsked) }
                 if edit_of(key, e.mods) is .Some(edit) { .Send(.Edited { edit }) } else { .Pass }
             }
             .Text { text } => .Send(.Edited(.Insert(text.clone())))
             .Down { button: .Left, clicks } => if e.x >= e.rect.w - SHEET_PAD_X - TRACK_W && pane.slider().is_some() {
                 .Send(.SheetDragged { to: pane.offset_at(bar_y) })
-            } else if clicks == 2 { .Send(.SheetPressed(.SelectLine { line })) } else { .Send(.SheetPressed(.Point { line, column, extend: e.mods.shift })) }
+            } else if clicks == 2 {
+                // The letter under the pointer, not the gap next to it.
+                let letter = left + std.num.max((e.x - SHEET_PAD_X) / letter_w, 0.0).to_u64()
+                .Send(.SheetPressed(if is_example { .SelectRun { line, column: letter } } else { .SelectLine { line } }))
+            } else { .Send(.SheetPressed(.Point { line, column, extend: e.mods.shift })) }
             .Move => match drag {
                 .Selection => .Send(.Edited(.Point { line, column, extend: true }))
                 .SheetBar => .Send(.SheetDragged { to: pane.offset_at(bar_y) })
@@ -256,7 +400,7 @@ priv fn draw_sheet(s: State, p: Palette, mut v: ui.View<Msg>) {
 }
 
 /// One line of the box, from the first letter in view: the selection, the text and the caret.
-priv fn draw_sheet_line(sheet: Sheet, p: Palette, mut v: ui.View<Msg>, i: u64, letter_w: f32) {
+priv fn draw_sheet_line(sheet: Sheet, look: EditorLook, p: Palette, mut v: ui.View<Msg>, i: u64, letter_w: f32) {
     let text: view str = sheet.lines[i]
     let from = byte_of(text, sheet.left)
     let shown: str = text[from..from + byte_of(text[from..], sheet.columns() + 2)].clone()
@@ -269,13 +413,13 @@ priv fn draw_sheet_line(sheet: Sheet, p: Palette, mut v: ui.View<Msg>, i: u64, l
                 let x = shown_w(mut v, text, from, start, shown.len(), letter_w)
                 // The line break is selected too when the selection goes on.
                 let w = shown_w(mut v, text, from, end, shown.len(), letter_w) - x + (if i < b.line { letter_w * 0.6 } else { 0.0 })
-                if w > 0.0 { mark_at(mut v, "selected", x, w, ui.Color.over_srgb(p.panel, p.blue, 0.4)) }
+                if w > 0.0 { mark_at(mut v, "selected", x, w, ui.Color.over_srgb(p.panel, p.blue, if look.is_example { 0.7 } else { 0.4 })) }
             }
             if sheet.is_empty() {
                 let hint = ink(mut v, 13.0, TEXT, p.muted)
-                v.text("words", "Paste image links here, one on each line", hint)
+                v.text("words", look.hint, hint)
             } else {
-                let is_bad = !text.trim().is_empty() && read_link(text).is_none()
+                let is_bad = !look.is_example && !text.trim().is_empty() && read_link(text).is_none()
                 let words = v.style(ui.Style { font: SHEET_FONT, color: .Some(if is_bad { p.danger } else { p.text }) })
                 v.text("words", shown, words)
             }

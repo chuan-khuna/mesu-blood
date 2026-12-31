@@ -1,0 +1,70 @@
+/// Makes many links from one example and a range of numbers.
+namespace imgdl
+
+/// Links that differ only in a number.
+@derive(Eq)
+pub struct Series {
+    /// The link before the number, and after it.
+    pub head: str
+    pub tail: str
+    /// Both belong to the series.
+    pub first: u64
+    pub last: u64
+    /// Shorter numbers get zeros in front.
+    pub digits: u64
+}
+
+/// One sentence about what the person still has to do.
+@derive(Eq)
+pub struct NoSeries { pub reason: str }
+
+pub const MOST_LINKS: u64 = 10_000
+
+/// The series in which numbers take the place of the bytes `from` up to `to` of `example`.
+pub fn Series.new(example: str, from: u64, to: u64, from_number: str, to_number: str, digits: u64) -> Series fails { NoSeries } {
+    if example.trim().is_empty() { fail NoSeries { reason: "Paste one of the links, such as https://site.com/image-1.jpg" } }
+    if from >= to { fail NoSeries { reason: "Drag over the part of the link that changes." } }
+    let first = whole_number(from_number) ?? fail NoSeries { reason: "The first number must be a whole number." }
+    let last = whole_number(to_number) ?? fail NoSeries { reason: "The last number must be a whole number." }
+    if last < first { fail NoSeries { reason: "The last number must not be smaller than the first." } }
+    if last - first >= MOST_LINKS { fail NoSeries { reason: "This is more than $MOST_LINKS links. Choose a smaller range." } }
+    let s = Series { head: example[..from].clone(), tail: example[to..].clone(), first, last, digits }
+    if read_link(s.link(first)).is_none() { fail NoSeries { reason: "This is not a link. A link starts with https:// or http://" } }
+    s
+}
+
+pub fn Series.len(s: Series) -> u64 { s.last - s.first + 1 }
+
+/// `n` as it is in its link.
+pub fn Series.number(s: Series, n: u64) -> str {
+    let plain = "$n"
+    let out = ""
+    for _ in plain.len()..std.num.max(s.digits, plain.len()) { out.push("0") }
+    out.push(plain)
+    out
+}
+
+pub fn Series.link(s: Series, n: u64) -> str { "${s.head}${s.number(n)}${s.tail}" }
+
+/// All links, one on each line.
+pub fn Series.lines(s: Series) -> str {
+    let out = ""
+    for n in s.first..s.last + 1 {
+        if n > s.first { out.push("\n") }
+        out.push(s.link(n))
+    }
+    out
+}
+
+/// A number of digits only, with spaces around it or not.
+pub fn whole_number(text: str) -> Option<u64> {
+    let digits = text.trim()
+    if digits.is_empty() || digits.len() > 18 { return .None }
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}

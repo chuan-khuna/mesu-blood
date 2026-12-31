@@ -37,6 +37,8 @@ pub enum Edit {
     /// The pointer put the caret at a letter of a line. Both may lie behind the end.
     Point { line: u64, column: u64, extend: bool }
     SelectLine { line: u64 }
+    /// Selects the digits, the letters or the signs around a letter.
+    SelectRun { line: u64, column: u64 }
     SelectAll
     RemoveAll
     Undo
@@ -147,6 +149,13 @@ pub fn Sheet.apply(mut s: Sheet, edit: Edit) -> bool {
             s.caret = Place { line, at: s.lines[line].len() }
             false
         }
+        .SelectRun { line, column } => {
+            let line = std.num.min(line, s.lines.len() - 1)
+            let (from, to) = run_around(s.lines[line], byte_of(s.lines[line], column))
+            s.anchor = Place { line, at: from }
+            s.caret = Place { line, at: to }
+            false
+        }
         .SelectAll => {
             s.anchor = Place {}
             s.caret = s.end()
@@ -164,6 +173,22 @@ pub fn Sheet.apply(mut s: Sheet, edit: Edit) -> bool {
     if changed { s.goal = .None }
     s.show_caret()
     changed
+}
+
+/// Where the bytes of one kind around `at` begin and end.
+priv fn run_around(text: str, at: u64) -> (u64, u64) {
+    if text.is_empty() { return (0, 0) }
+    let from = std.num.min(at, text.len() - 1)
+    let to = from + 1
+    let kind = kind_of(text.byte(from))
+    while from > 0 && kind_of(text.byte(from - 1)) == kind { from -= 1 }
+    while to < text.len() && kind_of(text.byte(to)) == kind { to += 1 }
+    (from, to)
+}
+
+/// 0 for a digit, 1 for a letter and 2 for a sign. The bytes of other scripts count as letters, so none is cut.
+priv fn kind_of(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { 0 } else if c >= 128 || c | 32 >= 'a' && c | 32 <= 'z' { 1 } else { 2 }
 }
 
 /// Adds the lines of `text` behind the last line that is not empty.

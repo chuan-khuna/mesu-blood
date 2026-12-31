@@ -73,6 +73,15 @@ pub enum Ask {
     Release { image: ui.ImageId }
 }
 
+/// What lies over the window.
+@derive(Copy, Eq, Show)
+pub enum Dialog {
+    None
+    Settings
+    /// Makes links from an example.
+    Generator
+}
+
 pub struct State {
     pub sheet: Sheet = Sheet {}
     /// What the lines of `sheet` hold.
@@ -81,9 +90,17 @@ pub struct State {
     pub link_problem: Option<str> = .None
     /// Absent until the person or the settings file chooses. `State.choices` reads it.
     pub chosen: Option<Choices> = .None
-    pub is_settings_open: bool = false
+    pub dialog: Dialog = .None
+    /// The example for new links. What is selected in it changes from link to link.
+    pub example: Sheet = Sheet {}
+    /// The range as it was typed.
+    pub first: str = "1"
+    pub last: str = "20"
+    pub digits: u64 = 1
     /// The folder `downloads` beside the program.
     pub downloads: str
+    /// The name for the folder of the next run as it was typed. Without one it gets the date and time.
+    pub folder_name: str = ""
     /// A sentence about something that went wrong beside the run.
     pub notice: Option<str> = .None
 
@@ -170,11 +187,18 @@ pub enum Msg {
     CopyAsked { cut: bool }
     PasteAsked
     ListsAsked
+    FolderNamed { text: str }
     /// The pointer drags a slider over this value. `Chosen` follows when it lets go.
     Tried { choice: Choice }
     Chosen { choice: Choice }
     SettingsAsked
-    SettingsLeft
+    GeneratorAsked
+    FirstEdited { text: str }
+    LastEdited { text: str }
+    DigitsChosen { digits: u64 }
+    /// Adds the links of the generator to the list.
+    LinksAsked
+    DialogLeft
     StartAsked
     StopAsked
     RetryAsked
@@ -244,6 +268,18 @@ pub fn State.new(downloads: str) -> State {
 /// The choices for the next run.
 pub fn State.choices(s: State) -> Choices { s.chosen ?? Choices {} }
 
+/// Whether Start can use the name for the folder. An empty one is fine.
+pub fn State.is_folder_ok(s: State) -> bool {
+    let name = s.folder_name.trim()
+    name.is_empty() || is_folder_name(name)
+}
+
+/// The links that the generator would add.
+pub fn State.series(s: State) -> Series fails { NoSeries } {
+    let (a, b) = s.example.selection()
+    Series.new(s.example.lines[0], a.at, b.at, s.first, s.last, s.digits)?
+}
+
 pub fn State.saved_file(s: State, file: u64) -> Option<view SavedFile> {
     if file < s.first_file { .None } else { s.saved.get_view(file - s.first_file) }
 }
@@ -301,17 +337,19 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .Edited { edit } => s.edit(edit)
         .SheetPressed { edit } => {
-            s.drag = .Selection
+            let is_whole = edit is .SelectRun { .. }
             s.edit(edit)
+            // A pointer that shakes during a double click must not change what it selected.
+            if is_whole { s.read_number() } else { s.drag = .Selection }
         }
         .SheetScrolled { dy } => s.sheet.pane.scroll_by(dy)
         .SheetDragged { to } => {
             s.drag = .SheetBar
             s.sheet.pane.scroll_to(to)
         }
-        .SheetFocused { is_on } => { s.sheet.has_focus = is_on }
+        .SheetFocused { is_on } => { if s.dialog is .Generator { s.example.has_focus = is_on } else { s.sheet.has_focus = is_on } }
         .CopyAsked { cut } => {
-            let text = s.sheet.selected()
+            let text = if s.dialog is .Generator { s.example.selected() } else { s.sheet.selected() }
             if !text.is_empty() {
                 s.asks.push(.Copy(text))
                 if cut { s.edit(.Delete) }
@@ -319,6 +357,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .PasteAsked => s.asks.push(.Paste)
         .Pasted { text } => s.edit(.Insert(text))
+        .FolderNamed { text } => { s.folder_name = text }
         .ListsAsked => s.asks.push(.PickLists)
         .ListsPicked { paths } => { if !paths.is_empty() { s.asks.push(.ReadLists(paths)) } }
         .ListsRead { text, problem } => {
@@ -334,12 +373,30 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.asks.push(.Remember(choice))
         }
         .SettingsAsked => {
-            s.is_settings_open = true
+            s.dialog = .Settings
             cmds.focus(at_once_id(s.choices().at_once))
         }
-        .SettingsLeft => {
-            s.is_settings_open = false
-            cmds.focus(settings_button_id())
+        .GeneratorAsked => {
+            s.dialog = .Generator
+            // The box hears too late that it lost the focus.
+            s.sheet.has_focus = false
+            s.example = Sheet {}
+            s.fit_example()
+            cmds.focus(example_id())
+        }
+        .FirstEdited { text } => { s.first = text }
+        .LastEdited { text } => { s.last = text }
+        .DigitsChosen { digits } => { s.digits = digits }
+        .LinksAsked => {
+            let .Ok(series) = try s.series() else { return }
+            s.sheet.append(series.lines())
+            s.read_links()
+            s.dialog = .None
+            cmds.focus(sheet_id())
+        }
+        .DialogLeft => {
+            cmds.focus(if s.dialog is .Generator { generator_button_id() } else { settings_button_id() })
+            s.dialog = .None
         }
         .SettingsRead { choices } => { if s.chosen.is_none() { s.chosen = .Some(choices) } }
         .StartAsked => s.start(mut cmds)
@@ -375,7 +432,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.drag = .ListBar
             if s.tab is .Saved { s.grid.scroll_to(to) } else { s.failures.scroll_to(to) }
         }
-        .DragEnded => { s.drag = .None }
+        .DragEnded => {
+            if s.drag is .Selection { s.read_number() }
+            s.drag = .None
+        }
         .Paged { step } => { if s.tab is .Saved { s.grid.scroll_step(step) } else { s.failures.scroll_step(step) } }
         .Moved { file, step } => s.move_focus(file, step, mut cmds)
         .Focused { file } => {
@@ -418,6 +478,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.scale = scale
             let size = sheet_text_size(window)
             s.sheet.resize(size.w, size.h)
+            s.fit_example()
         }
         .ListPlaced { w, h } => s.fit_lists(w, h)
     }
@@ -428,7 +489,32 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     s.load_thumbs()
 }
 
-priv fn State.edit(mut s: State, edit: Edit) { if s.sheet.apply(edit) { s.read_links() } }
+/// Changes the text that the person can reach: the example, or the box for links behind it.
+priv fn State.edit(mut s: State, edit: Edit) {
+    if s.dialog is .Generator {
+        let _ = s.example.apply(if edit is .Insert { text } { .Insert(one_line(text)) } else { edit.clone() })
+    } else if s.sheet.apply(edit) { s.read_links() }
+}
+
+/// The first line of `text` with something on it. A short text without a line break stays as it is.
+priv fn one_line(text: str) -> str {
+    if !text.contains("\n") && !text.contains("\r") { return text.clone() }
+    for part in text.replace("\r", "\n").split("\n") { if !part.trim().is_empty() { return part.trim().clone() } }
+    ""
+}
+
+/// When the person selected a number in the example, the range starts there, with as many digits.
+priv fn State.read_number(mut s: State) {
+    if !(s.dialog is .Generator) { return }
+    let text = s.example.selected()
+    let .Some(n) = whole_number(text) else { return }
+    if text.trim().len() != text.len() { return }
+    s.first = "$n"
+    if text.len() > 1 && text.byte(0) == '0' { s.digits = text.len() }
+    if (whole_number(s.last) ?? 0) < n { s.last = "${n + 19}" }
+}
+
+priv fn State.fit_example(mut s: State) { s.example.resize(example_text_w(s.window.w), LINE_H) }
 
 priv fn State.read_links(mut s: State) {
     s.links = Links.read(s.sheet.lines)
@@ -447,7 +533,11 @@ priv fn State.start(mut s: State, mut cmds: ui.Cmds<Msg>) {
         cmds.focus(sheet_id())
         return
     }
-    let job = Job { links: s.links.links.clone(), downloads: s.downloads.clone(), choices: s.choices() }
+    if !s.is_folder_ok() {
+        cmds.focus(folder_id())
+        return
+    }
+    let job = Job { links: s.links.links.clone(), downloads: s.downloads.clone(), folder: s.folder_name.trim().clone(), choices: s.choices() }
     if s.phase is .Ended {
         // The run still waits for a retry of its failed images.
         s.asks.push(.Tell(.Stop))

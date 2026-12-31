@@ -173,7 +173,7 @@ pub fn segment(mut v: ui.View<Msg>, p: Palette, i: u64, label: str, is_on: bool,
         }
     }
 }
-/// Where a slider of `w` points stands, over the values from `least` to `most`.
+/// Where a slider of `w` points stands, over the times from `least` to `most` in milliseconds.
 @derive(Copy)
 pub struct ValueSlider {
     pub least: u64
@@ -183,7 +183,10 @@ pub struct ValueSlider {
     pub w: f32
 }
 
-priv const SLIDER_H: f32 = 28.0
+/// The bar and its handle.
+pub const SLIDER_BAR_H: f32 = 28.0
+/// The same with the ticks and their numbers below.
+pub const SLIDER_H: f32 = 42.0
 /// The width of the part to drag.
 priv const HANDLE_W: f32 = 10.0
 
@@ -198,7 +201,7 @@ pub fn ValueSlider.moved(s: ValueSlider, steps: i64) -> u64 {
     std.num.clamp(s.at.to_i64() + steps * s.step.to_i64(), s.least.to_i64(), s.most.to_i64()).to_u64()
 }
 
-priv fn ValueSlider.part(s: ValueSlider) -> f32 { (s.at - s.least).to_f32() / (s.most - s.least).to_f32() }
+priv fn ValueSlider.part(s: ValueSlider, at: u64) -> f32 { (at - s.least).to_f32() / (s.most - s.least).to_f32() }
 
 /// A bar with a handle. `change` gets a value, and whether it is final. In a drag only the last one is.
 pub fn slider(mut v: ui.View<Msg>, p: Palette, key: str, label: str, value: str, s: ValueSlider, scale: f32, change: |u64, bool| -> Msg) {
@@ -218,12 +221,28 @@ pub fn slider(mut v: ui.View<Msg>, p: Palette, key: str, label: str, value: str,
         for (arrow, steps) in SLIDER_KEYS { v.on_key(arrow, ui.Mods {}, change(s.moved(steps), true)) }
         v.stack("look", ui.Box.fill()) { mut v =>
             v.decorative()
-            v.row("bar", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v => bar(mut v, p, "track", s.part(), ui.Size { w: s.w, h: 8.0 }, scale, false) }
-            let place = v.style(ui.Style { pad: ui.Insets { left: s.part() * (s.w - HANDLE_W), top: 0.0, right: 0.0, bottom: 0.0 } })
-            v.row("place", ui.Box { style: place, w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            for second in (s.least + 999) / 1000..s.most / 1000 + 1 { tick(mut v, p, second, HANDLE_W / 2.0 + s.part(second * 1000) * (s.w - HANDLE_W)) }
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: SLIDER_BAR_H }, align: .Center }) { mut v => bar(mut v, p, "track", s.part(s.at), ui.Size { w: s.w, h: 8.0 }, scale, false) }
+            let place = v.style(ui.Style { pad: ui.Insets { left: s.part(s.at) * (s.w - HANDLE_W), top: 0.0, right: 0.0, bottom: 0.0 } })
+            v.row("place", ui.Box { style: place, w: .Fill, h: .Fixed { pt: SLIDER_BAR_H }, align: .Center }) { mut v =>
                 let handle = v.style(ui.Style { focus_for: owner, bg: .Some(p.text) })
                 v.rect("handle", ui.Box { style: handle, w: .Fixed { pt: HANDLE_W }, h: .Fixed { pt: 20.0 } })
             }
+        }
+    }
+}
+
+/// The mark of a whole second under a slider, with its number. Its middle is `x` points from the left end.
+priv fn tick(mut v: ui.View<Msg>, p: Palette, second: u64, x: f32) {
+    // As narrow as the number, so that the first one does not begin left of the slider.
+    let w: f32 = if second < 10 { 10.0 } else { 18.0 }
+    let place = v.style(ui.Style { pad: ui.Insets { left: x - w / 2.0, top: 20.0, right: 0.0, bottom: 0.0 } })
+    v.row_at("tick", second, ui.Box { style: place, w: .Fill, h: .Fill }) { mut v =>
+        v.col("mark", ui.Box { w: .Fixed { pt: w }, align: .Center, gap: 1.0 }) { mut v =>
+            let ground = v.style(ui.Style { bg: .Some(p.muted) })
+            v.rect("line", ui.Box { style: ground, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 5.0 } })
+            let small = v.style(ui.Style { font: ui.Font.aligned(11.0, TEXT, .Center), color: .Some(p.muted) })
+            v.text_box("number", "$second", .Fixed { pt: w }, .Fixed { pt: 16.0 }, small)
         }
     }
 }
@@ -232,6 +251,20 @@ pub fn slider(mut v: ui.View<Msg>, p: Palette, key: str, label: str, value: str,
 priv const SLIDER_KEYS: [(ui.KeyIn, i64); 8] = [
     (.Left, -1), (.Down, -1), (.Right, 1), (.Up, 1), (.PageDown, -10), (.PageUp, 10), (.Home, -1_000), (.End, 1_000),
 ]
+
+/// How a field for a short text looks. An empty one shows its label.
+pub fn field_spec(mut v: ui.View<Msg>, p: Palette, key: str, w: f32, text: str, is_bad: bool) -> ui.FieldSpec {
+    let style = v.style(ui.Style {
+        focus_for: v.scope_id().child(key)
+        font: ui.Font.sized(13.0, TEXT)
+        bg: .Some(p.panel)
+        color: .Some(if text.is_empty() { p.muted } else { p.text })
+        border_w: 1.0
+        border: .Some(if is_bad { p.danger } else { p.line })
+        pad: ui.Insets.xy(12.0, 7.0)
+    })
+    ui.FieldSpec { w: .Fixed { pt: w }, h: .Fixed { pt: 34.0 }, style }
+}
 
 /// A small square button with a symbol of Windows in place of its label, which screen readers say.
 pub fn symbol_button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, glyph: str, move msg: Msg) {

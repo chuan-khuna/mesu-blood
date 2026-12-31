@@ -29,7 +29,7 @@ pub fn run_detail(s: State) -> str {
             .None => if s.links.links.is_empty() { "Paste image links or add text files, then click Start." } else { "Click Start to save the images." }
             .Some(o) => match o {
                 .Finished => if s.failed.is_empty() { "Every image is saved." } else { "Open the Failed tab to see why, and to try those images again." }
-                .Stopped => "Start downloads the whole list again, into a new folder."
+                .Stopped => "Start downloads the whole list again."
                 .Broken { detail } => detail.clone()
             }
         }

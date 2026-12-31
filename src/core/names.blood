@@ -127,9 +127,18 @@ priv const MOST_LETTERS: u64 = 120
 /// The name for the file of `link`, without an ending, in a form that Windows accepts.
 pub fn stem_of(link: str) -> str {
     let (stem, _) = split_name(file_part(link))
+    let clean = clean_name(stem)
+    if clean.is_empty() { "image" } else { clean }
+}
+
+/// Whether Windows accepts `name` for a folder as it is.
+pub fn is_folder_name(name: str) -> bool { !name.is_empty() && clean_name(name) == name }
+
+/// `name` without what Windows does not accept in the name of a file or folder. Nothing may be left.
+pub fn clean_name(name: str) -> str {
     let out = ""
     let letters: u64 = 0
-    for c in stem.chars() {
+    for c in name.chars() {
         if letters == MOST_LETTERS { break }
         letters += 1
         let is_bad = c < ' ' || c == 127 || c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*'
@@ -141,7 +150,6 @@ pub fn stem_of(link: str) -> str {
     while to > 0 && (out.byte(to - 1) == '.' || out.byte(to - 1) == ' ') { to -= 1 }
     while from < to && (out.byte(from) == '.' || out.byte(from) == ' ') { from += 1 }
     let clean: str = out[from..to].clone()
-    if clean.is_empty() { return "image" }
     if is_reserved(clean) { "_$clean" } else { clean }
 }
 
