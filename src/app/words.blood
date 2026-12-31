@@ -1,0 +1,86 @@
+/// The sentences that the window shows.
+namespace imgdl
+
+/// What the run does, in a few words.
+pub fn run_title(s: State) -> str {
+    if s.is_closing { return "Stopping. The window closes after that." }
+    match s.phase {
+        .Starting => "Starting"
+        .Running => "Downloading ${images(s.total)}"
+        .Stopping => "Stopping"
+        .Idle | .Ended => match s.outcome {
+            .None => "Ready"
+            .Some(o) => match o {
+                .Finished => if s.failed.is_empty() { "Finished" } else { "Finished, but not every image was saved" }
+                .Stopped => "Stopped"
+                .Broken { .. } => "The run could not begin"
+            }
+        }
+    }
+}
+
+/// One line that explains the title.
+pub fn run_detail(s: State) -> str {
+    match s.phase {
+        .Starting => "The last run ends first."
+        .Running => "${s.done()} of ${images(s.total)} done."
+        .Stopping => "The images that are not complete are dropped."
+        .Idle | .Ended => match s.outcome {
+            .None => if s.links.links.is_empty() { "Paste image links or add text files, then click Start." } else { "Click Start to save the images." }
+            .Some(o) => match o {
+                .Finished => if s.failed.is_empty() { "Every image is saved." } else { "Open the Failed tab to see why, and to try those images again." }
+                .Stopped => "Start downloads the whole list again, into a new folder."
+                .Broken { detail } => detail.clone()
+            }
+        }
+    }
+}
+
+/// `1 image` or `12 images`.
+pub fn images(n: u64) -> str { if n == 1 { "1 image" } else { "$n images" } }
+
+/// What the box holds, such as "12 images. 1 line is not a link. 2 lines are repeated."
+pub fn links_words(l: Links) -> str {
+    let out = if l.links.is_empty() { "No links yet." } else { "${images(l.links.len())}." }
+    if l.bad > 0 { out.push(if l.bad == 1 { " 1 line is not a link." } else { " ${l.bad} lines are not links." }) }
+    if l.repeated > 0 { out.push(if l.repeated == 1 { " 1 line is repeated." } else { " ${l.repeated} lines are repeated." }) }
+    out
+}
+
+/// What the choice for WebP and AVIF files does.
+pub fn convert_words(convert: Convert) -> str {
+    match convert {
+        .Keep => "Every file stays as it is."
+        .Jpeg => "Transparent parts become white."
+        .Png => "No loss, but larger files."
+    }
+}
+
+/// About files that kept their format, or an empty text.
+pub fn not_converted_words(n: u64) -> str {
+    if n == 0 { return "" }
+    let what = if n == 1 { "1 file was" } else { "$n files were" }
+    "$what not converted, because it is an animation or Windows cannot read the format."
+}
+
+/// Which files the open page shows, such as "101-200 of 1234". File 1 is the newest.
+pub fn page_words(s: State) -> str {
+    let files = s.page_files()
+    let first = s.page * PAGE_FILES + 1
+    "$first-${first + files.end - files.first - 1} of ${s.listed}"
+}
+
+/// `0.4 of 3.2 MB`, or `0.4 MB` when the size is not known.
+pub fn progress_words(received: u64, total: Option<u64>) -> str {
+    if total is .Some(t) { "${tenths(received, 1_000_000)} of ${size_words(t)}" } else { size_words(received) }
+}
+
+/// `3.2 MB`, or `45 KB` for a small file.
+pub fn size_words(bytes: u64) -> str {
+    if bytes >= 1_000_000 { "${tenths(bytes, 1_000_000)} MB" } else { "${(bytes + 999) / 1000} KB" }
+}
+
+priv fn tenths(bytes: u64, unit: u64) -> str {
+    let n = (bytes * 10 + unit / 2) / unit
+    "${n / 10}.${n % 10}"
+}

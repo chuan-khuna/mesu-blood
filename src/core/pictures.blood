@@ -1,0 +1,140 @@
+/// Pictures from files: small ones for the grid, and copies in another format. Blood's `image` package reads and
+/// writes them. What it cannot read, such as AVIF, Windows reads.
+namespace imgdl
+
+/// What happens to the WebP and AVIF files of a run.
+@derive(Copy, Eq, Show)
+pub enum Convert {
+    Keep
+    Jpeg
+    Png
+}
+
+/// How the settings file spells it.
+pub fn Convert.word(c: Convert) -> str {
+    match c {
+        .Keep => "keep"
+        .Jpeg => "jpeg"
+        .Png => "png"
+    }
+}
+
+pub fn Convert.parse(word: str) -> Option<Convert> {
+    match word {
+        "keep" => .Some(.Keep)
+        "jpeg" => .Some(.Jpeg)
+        "png" => .Some(.Png)
+        _ => .None
+    }
+}
+
+/// The ending of a converted file, when files with `ending` are converted.
+pub fn Convert.new_ending(c: Convert, ending: str) -> Option<str> {
+    let format = format_of(ending)
+    if format != "webp" && format != "avif" { return .None }
+    match c {
+        .Keep => .None
+        .Jpeg => .Some("jpg")
+        .Png => .Some("png")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PixelSize {
+    pub w: u32
+    pub h: u32
+}
+
+/// The most picture bytes to keep in memory.
+priv const MAX_BYTES: u64 = 50_331_648
+/// Windows takes 256 pictures at a time from Blood's `ui` package.
+priv const MAX_COUNT: u64 = 240
+
+/// Pixels for the picture of a tile `w` points wide, on a display with `scale` pixels for each point.
+/// There are only a few sizes, so that a small change of the window keeps the size.
+pub fn PixelSize.of_tile(w: f32, scale: f32) -> PixelSize {
+    let steps = std.num.clamp(std.f32.ceil(w * scale / 80.0), 2.0, 6.0).to_u32()
+    PixelSize { w: 80 * steps, h: 60 * steps }
+}
+
+/// How many pictures of this size may be in memory.
+pub fn PixelSize.most_in_memory(size: PixelSize) -> u64 {
+    std.num.min(MAX_BYTES / (size.w.to_u64() * size.h.to_u64() * 4), MAX_COUNT)
+}
+
+/// Why there is no picture: the file holds none, or this Windows cannot read or write it.
+@derive(Copy, Eq, Show)
+pub struct NoPicture {}
+
+/// What `Pictures.convert` writes.
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Png
+    Jpeg { quality: u32 }
+}
+
+pub shareable service Pictures {
+    /// The middle of the picture in a file, exactly `size`, as straight-alpha RGBA bytes.
+    fn small(path: str, size: PixelSize) -> Vec<u8> fails { NoPicture }
+    /// Writes the picture in `from_path` to the new file `to_path`. An animation is no picture here, because neither JPEG nor
+    /// PNG can hold one.
+    fn convert(from_path: str, to_path: str, format: Format) fails { NoPicture }
+}
+
+pub layer Pictures.Live: Pictures needs { WindowsC, std.sys.Fs } {
+    fn small(path: str, size: PixelSize) -> Vec<u8> fails { NoPicture } {
+        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail NoPicture {} }
+        let full = (try decode_near(bytes, size)).ok() ?? read_with_windows(bytes)?.image
+        let cut = crop_to(move full, size)
+        let small = image.resample(cut, size.w, size.h, .Box) catch { _ => fail NoPicture {} }
+        small.pixels
+    }
+    fn convert(from_path: str, to_path: str, format: Format) fails { NoPicture } {
+        let bytes = std.sys.Fs.read(from_path) catch { std.sys.IoError { .. } => fail NoPicture {} }
+        if is_moving_webp(bytes) || is_moving_avif(bytes) { fail NoPicture {} }
+        let picture = (try image.decode(bytes, CAPS)).ok() ?? still(read_with_windows(bytes)?)?
+        let profile = color_profile(bytes)
+        try {
+            let out = match format {
+                .Png => with_png_profile(image.png_encode(picture)?, profile)
+                .Jpeg { quality } => with_jpeg_profile(image.jpeg_encode(image.flatten_rgba(picture, 0xffffff)?, quality)?, profile)
+            }
+            std.sys.Fs.write(to_path, out)?
+        } catch { _ => fail NoPicture {} }
+    }
+}
+
+priv const CAPS: image.Caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+
+priv fn still(move picture: WindowsPicture) -> image.Image fails { NoPicture } {
+    if picture.frames > 1 { fail NoPicture {} }
+    picture.image
+}
+
+/// Decodes a JPEG at the smallest eighths that still cover `size`, because that is much faster.
+priv fn decode_near(bytes: [u8], size: PixelSize) -> image.Image fails { image.Error } {
+    let is_jpeg = bytes.len() > 2 && bytes[0] == 0xff && bytes[1] == 0xd8
+    if is_jpeg && image.probe(bytes, CAPS) is .Some(h) {
+        let scale: u32 = 1
+        while scale < 8 && (h.w * scale / 8 < size.w || h.h * scale / 8 < size.h) { scale *= 2 }
+        image.jpeg_decode_with(bytes, CAPS, image.JpegOptions { scale })?
+    } else {
+        image.decode(bytes, CAPS)?
+    }
+}
+
+/// The middle part of `full` that has the shape of `size`.
+priv fn crop_to(move full: image.Image, size: PixelSize) -> image.Image {
+    let (w, h, tw, th) = (full.w.to_u64(), full.h.to_u64(), size.w.to_u64(), size.h.to_u64())
+    let cw = std.num.max(std.num.min(w, h * tw / th), 1)
+    let ch = std.num.max(std.num.min(h, w * th / tw), 1)
+    if cw == w && ch == h { return full }
+    let left = (w - cw) / 2
+    let top = (h - ch) / 2
+    let pixels: Vec<u8> = Vec.with_capacity(cw * ch * 4)
+    for y in top..top + ch {
+        let at = (y * w + left) * 4
+        pixels.push_bytes(full.pixels[at..at + cw * 4])
+    }
+    image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels }
+}

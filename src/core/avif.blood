@@ -1,0 +1,52 @@
+/// What this program must know about an AVIF file itself. Such a file is a row of boxes, each with a size of 4
+/// bytes, a name of 4 letters and its content. The box `meta` lists the pictures in the file and tells which one
+/// to show.
+namespace imgdl
+
+/// Whether an AVIF file is an animation. Windows would show only its first picture.
+pub fn is_moving_avif(file: [u8]) -> bool { has_text(file, 4, "ftypavis") }
+
+/// The colour profile, or nothing: a box with the name `colr` and the content `prof` and then the profile.
+pub fn avif_profile(file: [u8]) -> Vec<u8> {
+    let list = list_of_pictures(file)
+    let at = place_of(list, "colrprof", 4) ?? return []
+    let len = big_endian(list, at - 4)
+    if len > 12 && at - 4 + len <= list.len() { owned(list[at + 8..at - 4 + len]) } else { [] }
+}
+
+/// The same file, but one that shows how opaque each pixel is, from black to white. Nothing when the picture has
+/// no transparent parts.
+///
+/// AVIF keeps that as a second picture. Windows ignores it, but it shows it when the file names it as the one to
+/// show.
+pub fn avif_of_opacity(file: [u8]) -> Option<Vec<u8>> {
+    let list = list_of_pictures(file)
+    if place_of(list, "auxiliary:alpha", 0).is_none() { return .None }
+    // `iref` holds `auxl`: the number of the second picture, and of the one that it belongs to.
+    let links = place_of(list, "iref", 4)?
+    let link = place_of(list, "auxl", links)?
+    let shown = place_of(list, "pitm", 4)?
+    if link + 8 > list.len() || shown + 12 > list.len() { return .None }
+    // Newer versions of both boxes have numbers of 4 bytes in place of 2.
+    let number = if list[links + 4] == 0 { big_endian(list, link + 4) >> 16 } else { big_endian(list, link + 4) }
+    let out = owned(file)
+    let at = file_type_len(file) + shown + 8
+    let len: u64 = if list[shown + 4] == 0 { 2 } else { 4 }
+    for i in 0..len { out[at + i] = (number >> (8 * (len - 1 - i)) & 255).to_u8() }
+    .Some(out)
+}
+
+/// The length of the first box, which says that the file is an AVIF file.
+priv fn file_type_len(file: [u8]) -> u64 { if has_text(file, 4, "ftyp") { big_endian(file, 0) } else { file.len() } }
+
+/// The box `meta`, which comes next. Empty when it does not.
+priv fn list_of_pictures(file: [u8]) -> [u8] {
+    let from = file_type_len(file)
+    if from >= file.len() || !has_text(file, from + 4, "meta") { return file[..0] }
+    file[from..std.num.min(from + big_endian(file, from), file.len())]
+}
+
+priv fn place_of(bytes: [u8], text: str, from: u64) -> Option<u64> {
+    for at in from..bytes.len() { if bytes[at] == text.byte(0) && has_text(bytes, at, text) { return .Some(at) } }
+    .None
+}

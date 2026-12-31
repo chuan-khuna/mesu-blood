@@ -1,0 +1,7 @@
+namespace imgdl
+
+test "the answer of the dialog is one path, or a folder and names" {
+    assert picked_paths(std.sys.utf8_to_utf16_nul("D:\\a.txt\0"))? == ["D:\\a.txt"]
+    assert picked_paths(std.sys.utf8_to_utf16_nul("D:\\\u{0e23}\0a.txt\0b.txt\0"))? == ["D:\\\u{0e23}\\a.txt", "D:\\\u{0e23}\\b.txt"]
+    assert picked_paths([0u16, 0])?.is_empty()
+}

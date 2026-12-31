@@ -1,0 +1,47 @@
+namespace imgdl
+
+test "a file gets the name in its link" {
+    assert stem_of("https://a.com/x/photo.JPG?w=100") == "photo"
+    assert stem_of("https://a.com/x/my%20cat.png") == "my cat"
+    assert stem_of("https://a.com/x/album/") == "album"
+    assert stem_of("https://a.com") == "a.com"
+    assert stem_of("https://a.com/photo.php?id=1") == "photo.php"
+}
+
+test "a name is safe on Windows" {
+    assert stem_of("https://a.com/a%2F..%5Cb%3Ac.jpg") == "a_.._b_c"
+    assert stem_of("https://a.com/...jpg") == "image"
+    assert stem_of("https://a.com/con.jpg") == "_con"
+    assert stem_of("https://a.com/LPT1.old.jpg") == "_LPT1.old"
+    assert stem_of("https://a.com/name.%20.jpg") == "name"
+    let long = "x".repeat(400)
+    assert stem_of("https://a.com/$long.jpg").len() == 120
+}
+
+test "a second file of one name gets a number" {
+    let taken: Set<str> = Set.new()
+    assert claim_name(mut taken, "a", "jpg") == "a.jpg"
+    assert claim_name(mut taken, "A", "jpg") == "A-2.jpg"
+    assert claim_name(mut taken, "a", "jpg") == "a-3.jpg"
+    assert claim_name(mut taken, "a", "png") == "a.png"
+}
+
+priv const PNG: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+
+test "the bytes of a file decide its ending" {
+    assert judge_image("https://a.com/a.jpg", "image/jpeg", PNG) == .Ok("png")
+    assert judge_image("https://a.com/a", "", PNG) == .Ok("png")
+    assert judge_image("https://a.com/a.jpeg", "", [0xffu8, 0xd8, 0xff, 0xe0]) == .Ok("jpeg")
+    assert judge_image("https://a.com/a.exe", "image/png", PNG) == .Ok("png")
+    assert ending_of_bytes(std.bytes.of_str("RIFF1234WEBPVP8 ")) == .Some("webp")
+    assert ending_of_bytes(std.bytes.of_str("1234ftypavif0000")) == .Some("avif")
+    assert ending_of_bytes(std.bytes.of_str("1234ftypmif10000mif1avif")) == .Some("avif")
+    assert ending_of_bytes(std.bytes.of_str("1234ftypisom0000")).is_none()
+    assert judge_image("https://a.com/a", "", std.bytes.of_str("<?xml version=\"1.0\"?><svg>")) == .Ok("svg")
+}
+
+test "a page or a program is no image" {
+    assert judge_image("https://a.com/a.jpg", "text/html; charset=utf-8", std.bytes.of_str("<!doctype html>")) is .Err(_)
+    assert judge_image("https://a.com/a.exe", "image/png", std.bytes.of_str("MZ......")) is .Err(_)
+    assert judge_image("https://a.com/a.jpg", "application/octet-stream", std.bytes.of_str("MZ......")) is .Err(_)
+}

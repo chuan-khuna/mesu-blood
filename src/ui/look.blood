@@ -1,0 +1,265 @@
+/// Sizes, colours and small pieces that the whole window shares. The look is that of the X likes downloader:
+/// one typewriter face, square corners and words on blocks of colour, here in blue and cyan and with dithered
+/// bars.
+namespace imgdl
+
+/// The strip that takes the place of the title bar. Windows moves the window by it and draws its three
+/// buttons there. `Desk.free_title` keeps a place for the settings button.
+pub const TITLE_H: f32 = 36.0
+/// The three buttons of Windows, side by side at the right end of the strip.
+priv const WINDOW_BUTTONS_W: f32 = 138.0
+/// The side of a button that shows a symbol.
+priv const SYMBOL_BUTTON: f32 = 28.0
+/// Between the settings button and those of Windows.
+priv const TITLE_GAP: f32 = 8.0
+
+/// What the content of the strip leaves free at the right.
+pub const TITLE_END_W: f32 = WINDOW_BUTTONS_W + TITLE_GAP
+
+/// Where the settings button is in a window of width `w`.
+pub fn settings_button_place(w: f32) -> ui.Rect { ui.Rect.new(w - TITLE_END_W - SYMBOL_BUTTON, (TITLE_H - SYMBOL_BUTTON) / 2.0, SYMBOL_BUTTON, SYMBOL_BUTTON) }
+/// Between the content and the sides of the window.
+pub const MARGIN: f32 = 20.0
+/// The scroll bar's part of the right margin.
+pub const TRACK_W: f32 = 14.0
+/// Files side by side, both those that download and those that are saved.
+pub const COLUMNS: u64 = 5
+pub const TILE_GAP: f32 = 14.0
+/// The name and the size under a picture.
+pub const CAPTION_H: f32 = 38.0
+pub const FAILURE_ROW_H: f32 = 60.0
+
+/// The faces of the window. `show` loads the last two.
+pub const TEXT: u8 = ui.FACE_MONO
+pub const SYMBOLS: u8 = ui.FACE_USER
+pub const STRONG: u8 = ui.FACE_USER + 1
+
+/// Keeps a control's label for screen readers, and shows none of it.
+pub const HIDDEN: ui.Font = ui.Font.sized(0.0, ui.FACE_REGULAR)
+
+/// The width of one of the `COLUMNS` in a place of width `w`.
+pub fn tile_w(w: f32) -> f32 { std.num.max((w - TILE_GAP * (COLUMNS - 1).to_f32()) / COLUMNS.to_f32(), 1.0) }
+
+/// The height of a tile's picture, at 4:3.
+pub fn picture_h(tile_w: f32) -> f32 { tile_w * 0.75 }
+
+pub struct Palette {
+    pub page: ui.Color
+    /// Fields, buttons, and the ground of a picture that is not there yet.
+    pub panel: ui.Color
+    pub line: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub blue: ui.Color
+    pub cyan: ui.Color
+    /// Text on a block of colour.
+    pub on_block: ui.Color
+    pub warning: ui.Color
+    pub danger: ui.Color
+}
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn Palette.sea() -> Palette {
+    Palette {
+        page: rgb(0x0a0d13)
+        panel: rgb(0x141a24)
+        line: rgb(0x2f3a4c)
+        text: rgb(0xe6ecf5)
+        muted: rgb(0x8d99ab)
+        blue: rgb(0x6ea8fe)
+        cyan: rgb(0x5fd4e6)
+        on_block: rgb(0x0b121c)
+        warning: rgb(0xd6b56c)
+        danger: rgb(0xe2807a)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ButtonKind {
+    /// The one thing to do next.
+    Primary
+    Plain
+    /// Only words, beside something that matters more.
+    Quiet
+}
+
+/// A push button. A disabled one keeps its place and its label, and takes no focus.
+pub fn button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, kind: ButtonKind, is_enabled: bool, move msg: Msg) {
+    let (bg, ink, face) = match kind {
+        .Primary => (p.blue, p.on_block, STRONG)
+        .Plain => (p.panel, p.text, TEXT)
+        .Quiet => (p.page, p.cyan, TEXT)
+    }
+    let font = ui.Font.aligned(13.0, face, .Center)
+    let style = v.style(ui.Style {
+        focus_for: v.scope_id().child(key)
+        font
+        bg: .Some(bg)
+        hover_bg: .Some(ui.Color.over_srgb(bg, ink, 0.12))
+        pressed_bg: .Some(ui.Color.over_srgb(bg, ink, 0.22))
+        color: .Some(ink)
+        pad: ui.Insets.xy(if kind == .Quiet { 8.0 } else { 14.0 }, 7.0)
+        opacity: if is_enabled { 1.0 } else { 0.4 }
+    })
+    if is_enabled {
+        v.button_box(key, label, .Hug, .Fixed { pt: 34.0 }, style, move msg)
+    } else {
+        v.row(key, ui.Box { style, w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            let words = v.style(ui.Style { font, color: .Some(ink) })
+            v.text("label", label, words)
+        }
+    }
+}
+
+/// What a screen reader says that a choice is.
+@derive(Copy, Eq)
+pub enum ChoiceKind {
+    Setting
+    Tab
+}
+
+/// One of a few choices side by side: capitals over a line, which is thick under the chosen one.
+pub fn choice(mut v: ui.View<Msg>, p: Palette, key: str, label: str, kind: ChoiceKind, is_on: bool, move msg: Msg) {
+    v.col(key, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 } }) { mut v => draw_choice(mut v, p, label, kind, is_on, move msg) }
+}
+
+/// The same for the setting `i` of a row.
+pub fn choice_at(mut v: ui.View<Msg>, p: Palette, i: u64, label: str, is_on: bool, move msg: Msg) {
+    v.col_at("choice", i, ui.Box { w: .Hug, h: .Fixed { pt: 32.0 } }) { mut v => draw_choice(mut v, p, label, .Setting, is_on, move msg) }
+}
+
+priv fn draw_choice(mut v: ui.View<Msg>, p: Palette, label: str, kind: ChoiceKind, is_on: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        focus_for: v.scope_id().child("press")
+        font: ui.Font.aligned(13.0, TEXT, .Center)
+        bg: .Some(p.page)
+        hover_bg: .Some(p.page)
+        color: .Some(if is_on { p.text } else { p.muted })
+        hover_color: .Some(p.text)
+        pad: ui.Insets.xy(0.0, 5.0)
+    })
+    v.button_box("press", std.text.ascii_upper_str(label), .Hug, .Fixed { pt: 29.0 }, style, move msg)
+    match kind {
+        .Setting => v.describe_radio(is_on)
+        .Tab => v.describe(ui.SELECTABLE | (if is_on { ui.SELECTED } else { 0u8 }), "")
+    }
+    let mark = v.style(ui.Style { bg: .Some(if is_on { p.blue } else { p.line }) })
+    v.rect("mark", ui.Box { style: mark, w: .Fill, h: .Fixed { pt: if is_on { 3.0 } else { 1.0 } } })
+}
+
+/// A small square button with a symbol of Windows in place of its label, which screen readers say.
+pub fn symbol_button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, glyph: str, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed { pt: SYMBOL_BUTTON }, h: .Fixed { pt: SYMBOL_BUTTON } }) { mut v =>
+        let style = v.style(ui.Style {
+            focus_for: v.scope_id().child("press")
+            font: HIDDEN
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(ui.Color.over_srgb(p.page, p.text, 0.10))
+            pressed_bg: .Some(ui.Color.over_srgb(p.page, p.text, 0.18))
+            pad: ui.Insets.zero()
+        })
+        v.button_box("press", label, .Fill, .Fill, style, move msg)
+        centered(mut v, "face") { mut v => symbol(mut v, "glyph", glyph, 14.0, p.muted) }
+    }
+}
+
+/// Puts `body` in the middle of the stack around it, above the other content and only to look at.
+pub fn centered(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        v.decorative()
+        body(mut v)
+    }
+}
+
+/// Text of one size, weight and colour.
+pub fn ink(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+}
+
+/// One line of text that ends in an ellipsis when it does not fit.
+pub fn line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let style = ink(mut v, size, face, color)
+    v.text_box(key, text, .Fill, .Fixed { pt: size * 1.45 }, style)
+}
+
+/// Dark words on a block of colour. A screen reader hears it when they change.
+pub fn stamp(mut v: ui.View<Msg>, p: Palette, key: str, text: str, color: ui.Color) {
+    let block = v.style(ui.Style { bg: .Some(color), pad: ui.Insets.xy(8.0, 3.0) })
+    v.row(key, ui.Box { style: block, w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center }) { mut v =>
+        let words = ink(mut v, 14.0, STRONG, p.on_block)
+        v.text("words", text, words)
+        v.describe_live_polite()
+    }
+}
+
+/// A symbol of Windows, which says nothing to a screen reader. The control around it does.
+pub fn symbol(mut v: ui.View<Msg>, key: str, glyph: str, size: f32, color: ui.Color) {
+    let style = v.style(ui.Style { font: ui.Font.aligned(size, SYMBOLS, .Center), color: .Some(color) })
+    v.text_box(key, glyph, .Fixed { pt: size * 1.2 }, .Fixed { pt: size * 1.2 }, style)
+    v.decorative()
+}
+
+/// The order in which the dots of a 4 by 4 square light up, by row and column: the matrix of Bayer. A level of
+/// `n` lights the dots below `n`, so 0 is empty and 16 is full.
+priv const DITHER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]
+
+/// The side of a dot, in points. `dot_side` fits it to whole pixels.
+priv const DOT: f32 = 2.0
+/// Steps from blue to cyan in the part that is done. A canvas draws 256 lines, and this leaves enough of them
+/// for the edge.
+priv const TINTS: [u8; 7] = [2, 4, 6, 8, 10, 12, 14]
+/// How the edge of the part that is done falls apart, four dots for each step.
+priv const EDGE: [u8; 5] = [14, 11, 8, 5, 2]
+
+/// The side of a dot that covers whole pixels on a display with `scale` pixels for each point.
+priv fn dot_side(scale: f32) -> f32 {
+    let s = if scale > 0.0 { scale } else { 1.0 }
+    std.num.max(std.f32.floor(DOT * s + 0.5), 1.0) / s
+}
+
+/// A bar for `part` of 1. What is done goes from blue to cyan in dithered steps, and its edge falls apart into
+/// single dots. `scale` is the number of pixels for each point.
+pub fn bar(mut v: ui.View<Msg>, p: Palette, key: str, part: f32, size: ui.Size, scale: f32) {
+    let dot = dot_side(scale)
+    let rows = std.num.max((size.h / dot).to_u64(), 1)
+    let columns = (size.w / dot).to_u64()
+    let done = std.num.min((ui.clamp01(part) * columns.to_f32() + 0.5).to_u64(), columns)
+    let ground = v.style(ui.Style { bg: .Some(p.panel) })
+    v.col(key, ui.Box { style: ground, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+        v.canvas("dots", ui.Size { w: size.w, h: rows.to_f32() * dot }) { mut c, _ =>
+            paint_bar(mut c, p, dot, rows, done, columns)
+        }
+    }
+}
+
+/// Paints a bar of `columns` by `rows` dots, of which the first `done` columns are done.
+priv fn paint_bar(mut c: ui.canvas.Ctx, p: Palette, dot: f32, rows: u64, done: u64, columns: u64) {
+    dots(mut c, dot, rows, done, columns, 2, p.line)
+    if done == 0 { return }
+    let h = rows.to_f32() * dot
+    c.line(ui.canvas.Pt.new(0.0, h / 2.0), ui.canvas.Pt.new(done.to_f32() * dot, h / 2.0), ui.canvas.StrokeStyle { width: h, ink: p.blue })
+    let steps = TINTS.len() + 1
+    for i in 0..TINTS.len() { dots(mut c, dot, rows, done * (i + 1) / steps, done * (i + 2) / steps, TINTS[i], p.cyan) }
+    for i in 0..EDGE.len() {
+        dots(mut c, dot, rows, std.num.min(done + i * 4, columns), std.num.min(done + (i + 1) * 4, columns), EDGE[i], p.cyan)
+    }
+}
+
+/// Lights `level` of each 16 dots in the columns from `from` up to `to`. Each line is one dashed stroke. All of
+/// them lie on one pattern that starts at column 0, so the dots stay still while the bar grows.
+priv fn dots(mut c: ui.canvas.Ctx, dot: f32, rows: u64, from: u64, to: u64, level: u8, color: ui.Color) {
+    // A dash is a hard cut, so it ends a little before the next pixel.
+    let style = ui.canvas.StrokeStyle { width: dot, ink: color, dash_period: 4.0 * dot, dash_duty: 0.248, caps: ui.CAP_DASH }
+    for y in 0..rows {
+        for x in 0..4 {
+            if DITHER[y % 4][x] >= level { continue }
+            // The first column at or after `from` that lies on `x`.
+            let first = from + (x + 4 - from % 4) % 4
+            if first >= to { continue }
+            let middle = (y.to_f32() + 0.5) * dot
+            c.line(ui.canvas.Pt.new(first.to_f32() * dot, middle), ui.canvas.Pt.new(to.to_f32() * dot, middle), style)
+        }
+    }
+}

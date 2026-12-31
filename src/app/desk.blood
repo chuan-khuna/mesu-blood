@@ -1,0 +1,118 @@
+/// What the window asks of Windows, apart from drawing. Tests use `Desk.Script`, so they never open a dialog, a
+/// program or a folder.
+namespace imgdl
+
+/// Why a pick or an opened file came to nothing, although the person did not cancel.
+@derive(Copy, Eq, Show)
+pub struct DeskFailed {}
+
+/// The path of an image that a run saved. Only `check` makes one, so a file that Windows would run cannot reach
+/// `Desk.open`.
+@derive(Eq)
+pub struct SavedImage {
+    priv path: str
+    priv ending: str
+}
+
+pub fn SavedImage.check(path: str) -> Option<SavedImage> {
+    // A colon after the drive letter names a hidden stream of another file.
+    if path.len() < 3 || path[2..].contains(":") { return .None }
+    let dot = path.rfind(".") ?? return .None
+    let ending = std.text.ascii_lower_str(path[dot + 1..].clone())
+    if is_image_ending(ending) { .Some(SavedImage { path: path.clone(), ending }) } else { .None }
+}
+
+pub fn SavedImage.path(i: SavedImage) -> view str { i.path }
+
+/// Whether the file holds nothing but a picture. An SVG drawing can hold a script, which a browser would run.
+pub fn SavedImage.is_plain(i: SavedImage) -> bool { i.ending != "svg" }
+
+pub service Desk {
+    /// Shows a dialog for text files, and waits for the person. An empty list means cancelled.
+    fn pick() -> Vec<str> fails { DeskFailed }
+    /// Opens a plain image with its default program.
+    fn open(image: SavedImage) fails { DeskFailed }
+    fn show_in_folder(image: SavedImage) fails { DeskFailed }
+    /// Lets the pointer press what is at `place` in the strip at the top. Everywhere else there it moves the
+    /// window. Works only on the thread of the window, which has the number `window` in Blood's `ui` package.
+    fn free_title(window: u64, place: ui.Rect)
+}
+
+/// Functions of Blood's `ui` package for its windows on Windows.
+pub shareable extern service TitleC {
+    fn handle_of(window: u64) -> u64 = "blood_win_hwnd_for_host"
+    /// Each place is 4 numbers: left, top, width and height.
+    fn set_title(handle: u64, height: f32, flags: u32, @ptr places: [f32], count: u32) -> u32 = "blood_win_set_titlebar"
+}
+
+pub layer Desk.Live: Desk needs { WindowsC, TitleC } {
+    fn free_title(window: u64, place: ui.Rect) {
+        let _ = TitleC.set_title(TitleC.handle_of(window), TITLE_H, 0, [place.x, place.y, place.w, place.h], 1)
+    }
+    fn pick() -> Vec<str> fails { DeskFailed } {
+        // The dialog shows the files through COM.
+        if WindowsC.start_com(0, SINGLE_THREAD) < 0 { fail DeskFailed {} }
+        defer WindowsC.end_com()
+        pick_text_files()?
+    }
+    fn open(image: SavedImage) fails { DeskFailed } {
+        // Windows may hand the file to a program through COM.
+        if !image.is_plain() || WindowsC.start_com(0, SINGLE_THREAD) < 0 { fail DeskFailed {} }
+        defer WindowsC.end_com()
+        let answer = WindowsC.shell_execute(0, std.sys.utf8_to_utf16_nul("open"), std.sys.utf8_to_utf16_nul(image.path), 0, 0, SHOW_NORMAL)
+        if answer <= 32 { fail DeskFailed {} }
+    }
+    fn show_in_folder(image: SavedImage) fails { DeskFailed } {
+        if WindowsC.start_com(0, SINGLE_THREAD) < 0 { fail DeskFailed {} }
+        defer WindowsC.end_com()
+        let item: u64 = 0
+        if WindowsC.find_item(std.sys.utf8_to_utf16_nul(image.path), 0, mut item, 0, 0) < 0 { fail DeskFailed {} }
+        defer WindowsC.free_item(item)
+        if WindowsC.show_item(item, 0, 0, 0) < 0 { fail DeskFailed {} }
+    }
+}
+
+priv const SINGLE_THREAD: u32 = 2
+priv const SHOW_NORMAL: i32 = 1
+/// Memory that stays in place and starts with zeros.
+priv const FIXED_ZEROS: u32 = 0x40
+/// Letters that the paths of all chosen files may take together.
+priv const PATHS_LEN: u64 = 65_536
+/// Several files, only ones that exist, no box "read-only", and no change of the program's own folder.
+priv const DIALOG_FLAGS: u32 = 0x0008_1a0c
+
+priv fn pick_text_files() -> Vec<str> needs { WindowsC } fails { DeskFailed } {
+    // Two texts for each choice: its name and its pattern.
+    let filter = std.sys.utf8_to_utf16_nul("Text files (*.txt)\0*.txt\0All files\0*.*\0")
+    let title = std.sys.utf8_to_utf16_nul("Choose text files with image links")
+    let memory = WindowsC.allocate(FIXED_ZEROS, (PATHS_LEN + filter.len() + title.len()) * 2)
+    if memory == 0 { fail DeskFailed {} }
+    defer { let _ = WindowsC.free(memory) }
+    let filter_at = memory + PATHS_LEN * 2
+    let title_at = filter_at + filter.len() * 2
+    WindowsC.copy_in(filter_at, filter, filter.len() * 2)
+    WindowsC.copy_in(title_at, title, title.len() * 2)
+    let dialog = OpenDialog { filter: filter_at, file: memory, file_len: PATHS_LEN.to_u32(), title: title_at, flags: DIALOG_FLAGS }
+    if WindowsC.open_dialog(mut dialog) == 0 {
+        if WindowsC.dialog_problem() != 0 { fail DeskFailed {} }
+        return []
+    }
+    let units: Vec<u16> = Vec.filled(PATHS_LEN, 0u16)
+    WindowsC.copy_out(mut units, memory, PATHS_LEN * 2)
+    picked_paths(units) ?? fail DeskFailed {}
+}
+
+/// Reads the answer of the dialog: the path of one file, or a folder and the names of several files in it. Each
+/// ends with a 0, and an empty one ends the list.
+pub fn picked_paths(units: [u16]) -> Vec<str> fails { std.sys.Utf16Invalid } {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..units.len() {
+        if units[i] != 0 { continue }
+        if i == from { break }
+        parts.push(std.sys.utf16_slice_to_utf8(units[from..i])?)
+        from = i + 1
+    }
+    if parts.len() < 2 { return parts }
+    [in_folder(parts[0], parts[i]) for i in 1..parts.len()]
+}

@@ -1,0 +1,44 @@
+# Image downloader
+
+Saves the images behind a list of links. It is a window for Windows, written in
+[Blood](https://github.com/anomalyco/blood).
+
+## Use it
+
+1. Start `imgdl.exe`.
+2. Paste the links into the box, one on each line. To take them from files, click **Add text files**.
+3. To convert WebP and AVIF files, choose **To JPEG** or **To PNG**. **Keep** leaves them as they are.
+4. Click **Start**, or press Ctrl+Enter.
+
+The images go into `downloads\yyyy-mm-dd-hhmm\` beside the program. Two runs in one minute share a folder.
+
+- Five images download at the same time. The settings button at the top changes that, and the JPEG quality.
+- A red line in the box is not a link. The run skips it, and it skips repeated links.
+- A file never replaces another one. A second `photo.jpg` becomes `photo-2.jpg`.
+- The **Failed** tab tells why an image was not saved, and can try it again.
+- Animations and files that Windows cannot read are not converted. They stay as they came.
+- To convert AVIF, Windows needs its AV1 extension, which Windows 11 normally has.
+- The program remembers your choices in `settings.toml` beside it.
+
+> **Warning:** Links with https go through the TLS code of Blood. Nobody has audited that code yet, and it knows
+> only TLS 1.3. An older server fails, and the **Failed** tab says so.
+
+## Build it
+
+1. Install [mise](https://mise.jdx.dev) and [LLVM](https://llvm.org) (for `clang`).
+2. Run `mise install`.
+3. Run `mise run build`. It writes `build/imgdl.exe`.
+
+`mise run test` runs the tests.
+
+## The code
+
+| Folder | What is in it |
+| --- | --- |
+| `src/core/` | Links, file names, requests, conversion, settings, and the run that joins them. No window. |
+| `src/app/` | The state of the window, its loop and tasks, its sentences, and what it asks of Windows |
+| `src/ui/` | Drawing: the screen, colours and dithered bars, the box for links, scrolling, the icon |
+| `src/assets/` | The icon of the program, made by `src/tools/icon.py` from `src/ui/icon.blood` |
+
+Tests are beside the file that they test, in `*_tests.blood`. See also
+[the notes](docs/wiki/notes/index.md).

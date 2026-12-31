@@ -1,0 +1,77 @@
+namespace imgdl
+
+priv fn typed(text: str) -> Sheet {
+    let s = Sheet {}
+    s.resize(400.0, 100.0)
+    let _ = s.apply(.Insert(text.clone()))
+    s
+}
+
+test "pasted text becomes lines, whatever its line breaks are" {
+    let s = typed("a\r\nb\rc\nd\te\u{1}")
+    assert s.lines == ["a", "b", "c", "d e"]
+    assert s.caret == Place { line: 3, at: 3 }
+}
+
+test "text goes in at the caret and replaces the selection" {
+    let s = typed("one\ntwo\nthree")
+    let _ = s.apply(.Point { line: 0, column: 1, extend: false })
+    let _ = s.apply(.Point { line: 2, column: 2, extend: true })
+    assert s.selected() == "ne\ntwo\nth"
+    let _ = s.apply(.Insert("X\nY"))
+    assert s.lines == ["oX", "Yree"]
+    assert s.caret == Place { line: 1, at: 1 }
+}
+
+test "Backspace and Delete join lines and take whole letters" {
+    let s = typed("aแ\nb")
+    let _ = s.apply(.Move { go: .LineStart, extend: false })
+    assert s.apply(.Backspace)
+    assert s.lines == ["aแb"]
+    assert s.apply(.Backspace)
+    assert s.lines == ["ab"]
+    assert s.apply(.Delete)
+    assert s.lines == ["a"]
+    assert !s.apply(.Delete)
+}
+
+test "the caret keeps its column over a short line" {
+    let s = typed("long line\nx\nlong line")
+    let _ = s.apply(.Move { go: .Up, extend: false })
+    assert s.caret == Place { line: 1, at: 1 }
+    let _ = s.apply(.Move { go: .Up, extend: true })
+    assert s.caret == Place { line: 0, at: 9 }
+    let _ = s.apply(.Move { go: .Right, extend: false })
+    assert s.caret == Place { line: 1, at: 1 } && s.anchor == s.caret
+}
+
+test "undo takes back typed letters together, and redo brings them back" {
+    let s = typed("a\nb")
+    for c in ["1", "2", "3"] { let _ = s.apply(.Insert(c.clone())) }
+    let _ = s.apply(.RemoveAll)
+    assert s.is_empty()
+    assert s.apply(.Undo)
+    assert s.lines == ["a", "b123"]
+    assert s.apply(.Undo)
+    assert s.lines == ["a", "b"]
+    assert s.apply(.Redo) && s.apply(.Redo) && !s.apply(.Redo)
+    assert s.is_empty()
+}
+
+test "the caret stays in view" {
+    let s = typed("x\n".repeat(50))
+    assert s.pane.visible().contains(50)
+    let _ = s.apply(.Insert("y".repeat(300)))
+    assert s.left > 200 && s.left < 300
+    let _ = s.apply(.Move { go: .Start, extend: false })
+    assert s.left == 0 && s.pane.offset == 0.0
+}
+
+test "text files go behind what is there" {
+    let s = typed("a")
+    s.append("b\nc")
+    assert s.lines == ["a", "b", "c"]
+    let s = Sheet {}
+    s.append("b")
+    assert s.lines == ["b"]
+}

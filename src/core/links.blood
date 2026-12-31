@@ -1,0 +1,98 @@
+/// Reads image links from lines of text.
+namespace imgdl
+
+/// What the lines of a list hold.
+@derive(Eq)
+pub struct Links {
+    /// Each link once, in the order of the lines and ready for a request.
+    pub links: Vec<str> = []
+    /// Lines that hold something else.
+    pub bad: u64 = 0
+    /// Lines with a link that an earlier line has too.
+    pub repeated: u64 = 0
+}
+
+pub fn Links.read(lines: Vec<str>) -> Links {
+    let out = Links {}
+    let seen: Set<str> = Set.new()
+    for text in lines {
+        if text.trim().is_empty() { continue }
+        if read_link(text) is .Some(link) {
+            if seen.insert(link.clone()) { out.links.push(link) } else { out.repeated += 1 }
+        } else {
+            out.bad += 1
+        }
+    }
+    out
+}
+
+/// The web address on a line, with everything escaped that a request cannot carry. The part behind `#` goes,
+/// because it is for browsers only.
+pub fn read_link(line: str) -> Option<str> {
+    let text = line.trim()
+    let start = std.text.ascii_lower_str(text[..text.floor_char_boundary(8)].clone())
+    let host_at: u64 = if start.starts_with("https://") { 8 } else if start.starts_with("http://") { 7 } else { return .None }
+    let out: str = start[..host_at].clone()
+    let is_host = true
+    for i in host_at..text.len() {
+        let c = text.byte(i)
+        if c == '#' { break }
+        if c == '/' || c == '?' {
+            if is_host && out.len() == host_at { return .None }
+            is_host = false
+        }
+        if is_host {
+           if c <= ' ' || c == '"' || c == '<' || c == '>' || c == '\\' { return .None }
+        }
+        if !is_host && must_escape(c) { push_escaped(mut out, c) } else if c < 128 { out.push_char(std.text.Char(c.to_u32())) } else {
+            // The bytes of one letter belong together.
+            if text.is_char_boundary(i) { out.push_char(std.text.decode_char(text, i).c) }
+        }
+    }
+    if out.len() == host_at { .None } else { .Some(out) }
+}
+
+priv fn must_escape(c: u8) -> bool {
+    match c {
+        '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}' => true
+        _ => c <= ' ' || c >= 127
+    }
+}
+
+priv const HEX: str = "0123456789ABCDEF"
+
+priv fn push_escaped(mut out: str, c: u8) {
+    out.push("%")
+    out.push_char(std.text.Char(HEX.byte((c >> 4).to_u64()).to_u32()))
+    out.push_char(std.text.Char(HEX.byte((c & 15).to_u64()).to_u32()))
+}
+
+/// The text of a file. Notepad and PowerShell can write UTF-16 besides UTF-8. Gives nothing when the file holds
+/// no text.
+pub fn decode_text(bytes: [u8]) -> Option<str> {
+    if bytes.len() >= 2 && (bytes[0] == 0xff && bytes[1] == 0xfe || bytes[0] == 0xfe && bytes[1] == 0xff) {
+        let (low, high): (u64, u64) = if bytes[0] == 0xff { (0, 1) } else { (1, 0) }
+        let units: Vec<u32> = []
+        for i in 1..bytes.len() / 2 { units.push(bytes[i * 2 + low].to_u32() | bytes[i * 2 + high].to_u32() << 8) }
+        return .Some(from_utf16(units))
+    }
+    let from: u64 = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+    for b in bytes { if b == 0 { return .None } }
+    (try std.text.from_utf8_slice(bytes[from..])).ok()
+}
+
+priv fn from_utf16(units: Vec<u32>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < units.len() {
+        let c = units[i]
+        i += 1
+        if c >= 0xd800 && c < 0xdc00 && i < units.len() && units[i] >= 0xdc00 && units[i] < 0xe000 {
+            out.push_char(std.text.Char(0x10000 + ((c - 0xd800) << 10) + (units[i] - 0xdc00)))
+            i += 1
+        } else {
+            out.push_char(std.text.Char(if c >= 0xd800 && c < 0xe000 { 0xfffd } else { c }))
+        }
+    }
+    out
+}

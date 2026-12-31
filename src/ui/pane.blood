@@ -1,0 +1,116 @@
+/// A scrolled list of equal rows, of which only those near the visible area are built.
+namespace imgdl
+
+/// Rows from `first` up to, and without, `end`.
+@derive(Copy, Eq, Show)
+pub struct Rows {
+    pub first: u64 = 0
+    pub end: u64 = 0
+}
+
+pub fn Rows.contains(r: Rows, row: u64) -> bool { row >= r.first && row < r.end }
+
+/// Rows built beyond each edge, so that a turn of the wheel never shows an empty area.
+priv const SPARE_ROWS: u64 = 2
+
+@derive(Copy, Eq, Show)
+pub struct Pane {
+    pub rows: u64 = 0
+    pub row_h: f32 = 1.0
+    /// The size of the visible area.
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    /// How far the first row lies above the visible area.
+    pub offset: f32 = 0.0
+}
+
+/// The offset that shows the last row.
+pub fn Pane.last_offset(p: Pane) -> f32 {
+    let most = p.rows.to_f32() * p.row_h - p.h
+    if most > 0.0 { most } else { 0.0 }
+}
+
+/// Whether the last row is in view.
+pub fn Pane.is_at_end(p: Pane) -> bool { p.offset >= p.last_offset() - 1.0 }
+
+pub fn Pane.scroll_to(mut p: Pane, offset: f32) {
+    if std.f32.is_finite(offset) { p.offset = std.num.clamp(offset, 0.0, p.last_offset()) }
+}
+
+pub fn Pane.scroll_by(mut p: Pane, dy: f32) { p.scroll_to(p.offset + dy) }
+
+/// Scrolls as a key asks.
+pub fn Pane.scroll_step(mut p: Pane, step: Step) {
+    match step {
+        .Up | .Left => p.scroll_by(-p.row_h)
+        .Down | .Right => p.scroll_by(p.row_h)
+        .PageUp => p.scroll_by(p.row_h - p.h)
+        .PageDown => p.scroll_by(p.h - p.row_h)
+        .First => p.scroll_to(0.0)
+        .Last => p.scroll_to(p.last_offset())
+    }
+}
+
+/// Scrolls as little as possible to show the whole of `row`.
+pub fn Pane.reveal(mut p: Pane, row: u64) {
+    let top = row.to_f32() * p.row_h
+    if top < p.offset {
+        p.scroll_to(top)
+    } else if top + p.row_h > p.offset + p.h {
+        p.scroll_to(top + p.row_h - p.h)
+    }
+}
+
+/// Adds or removes rows at the end.
+pub fn Pane.set_rows(mut p: Pane, rows: u64) {
+    p.rows = rows
+    p.scroll_to(p.offset)
+}
+
+/// Fits the list to a place of `w` by `h`, with rows of `row_h`. The top row stays at the top, and a list
+/// that was scrolled to its end stays there.
+pub fn Pane.resize(mut p: Pane, w: f32, h: f32, row_h: f32) {
+    let was_at_end = p.offset > 0.0 && p.is_at_end()
+    let top_row = p.offset / p.row_h
+    p.w = w
+    p.h = h
+    p.row_h = row_h
+    p.scroll_to(if was_at_end { p.last_offset() } else { top_row * row_h })
+}
+
+/// The rows with any part in the visible area.
+pub fn Pane.visible(p: Pane) -> Rows {
+    let first = std.num.min((p.offset / p.row_h).to_u64(), p.rows)
+    let end = std.num.min(((p.offset + p.h) / p.row_h).to_u64() + 1, p.rows)
+    Rows { first, end }
+}
+
+/// The rows to build: the visible ones and some spare ones.
+pub fn Pane.built(p: Pane) -> Rows {
+    let seen = p.visible()
+    Rows {
+        first: if seen.first > SPARE_ROWS { seen.first - SPARE_ROWS } else { 0 }
+        end: std.num.min(seen.end + SPARE_ROWS, p.rows)
+    }
+}
+
+/// The part of a scroll bar that shows which rows are in view.
+@derive(Copy, Eq, Show)
+pub struct Slider {
+    pub top: f32
+    pub h: f32
+}
+
+/// The slider of a bar as high as the visible area. There is none when all rows fit.
+pub fn Pane.slider(p: Pane) -> Option<Slider> {
+    let most = p.last_offset()
+    if most == 0.0 { return .None }
+    let h = std.num.max(p.h * p.h / (most + p.h), 32.0)
+    .Some(Slider { top: (p.h - h) * p.offset / most, h })
+}
+
+/// The offset that puts the middle of the slider at `y`.
+pub fn Pane.offset_at(p: Pane, y: f32) -> f32 {
+    let .Some(slider) = p.slider() else { return 0.0 }
+    (y - slider.h / 2.0) / (p.h - slider.h) * p.last_offset()
+}

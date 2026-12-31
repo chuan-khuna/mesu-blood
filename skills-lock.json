@@ -1,0 +1,41 @@
+{
+  "skills": {
+    "blood": {
+      "commit": "427981f4d5a53da52eaa1f70b75170bd23c2de46",
+      "computedHash": "74be657dc226e53486b1e07ad439a1e0a1d5072bb8ecbc95b1c9a2406d82f2e9",
+      "ref": "v0.0.25",
+      "skillPath": "skills/blood/SKILL.md",
+      "source": "anomalyco/blood",
+      "sourceType": "github"
+    },
+    "debug-mantra": {
+      "commit": "a1fc303b274ed06c32d405ba5a6db00ded6e5663",
+      "computedHash": "c4a80f7dfc40553bed3da107e51aedbc2a552c74868b20df392fc32469f3991a",
+      "skillPath": "skills/engineering/debug-mantra/SKILL.md",
+      "source": "thananon/9arm-skills",
+      "sourceType": "github"
+    },
+    "management-talk": {
+      "commit": "a1fc303b274ed06c32d405ba5a6db00ded6e5663",
+      "computedHash": "fbeebbab46b8cb3d2214bc52fbedd6b619e7b8d0b71ce0768e17aee3a1a12164",
+      "skillPath": "skills/productivity/management-talk/SKILL.md",
+      "source": "thananon/9arm-skills",
+      "sourceType": "github"
+    },
+    "post-mortem": {
+      "commit": "a1fc303b274ed06c32d405ba5a6db00ded6e5663",
+      "computedHash": "bcec0fdc9d378e1f268c66220b14f0bdf34d6307282e20b5791db2c34de63a33",
+      "skillPath": "skills/engineering/post-mortem/SKILL.md",
+      "source": "thananon/9arm-skills",
+      "sourceType": "github"
+    },
+    "scrutinize": {
+      "commit": "a1fc303b274ed06c32d405ba5a6db00ded6e5663",
+      "computedHash": "3600645a223f19a491f415943cadb5f83e630de209b538455c42af464f523ed0",
+      "skillPath": "skills/engineering/scrutinize/SKILL.md",
+      "source": "thananon/9arm-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

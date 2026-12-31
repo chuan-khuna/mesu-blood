@@ -1,0 +1,90 @@
+/// The settings file `settings.toml` beside the program.
+namespace imgdl
+
+/// What the person can choose, with the defaults.
+@derive(Copy, Eq, Show)
+pub struct Choices {
+    pub convert: Convert = .Keep
+    /// Images that download at the same time.
+    pub at_once: u64 = 5
+    /// From 1 to 100. More is a better picture and a larger file.
+    pub jpeg_quality: u32 = 92
+}
+
+/// One choice that the person made.
+@derive(Copy, Eq, Show)
+pub enum Choice {
+    Convert { convert: Convert }
+    AtOnce { n: u64 }
+    JpegQuality { quality: u32 }
+}
+
+pub fn Choices.take(mut c: Choices, choice: Choice) {
+    match choice {
+        .Convert { convert } => c.convert = convert
+        .AtOnce { n } => c.at_once = n
+        .JpegQuality { quality } => c.jpeg_quality = quality
+    }
+}
+
+pub const MOST_AT_ONCE: u64 = 10
+
+/// A sentence about a settings file that cannot be used.
+@derive(Eq)
+pub struct BadSettings { pub problem: str }
+
+pub fn settings_beside(program: str) -> str { in_folder(folder_of(program), "settings.toml") }
+
+/// The stored choices. What the file does not say has its default, and so has everything when there is no file.
+pub fn load_choices(path: str) -> Choices needs { std.sys.Fs } fails { BadSettings } {
+    let out = Choices {}
+    let .Table(entries) = parse_settings(path, read_settings(path)?)? else { return out }
+    for e in entries {
+        match e.key {
+            "convert" => {
+                let .Str(word) = e.value else { fail unusable(path, "convert", "\"keep\", \"jpeg\" or \"png\"") }
+                out.convert = Convert.parse(word) ?? fail unusable(path, "convert", "\"keep\", \"jpeg\" or \"png\"")
+            }
+            "images_at_once" => out.at_once = number(path, e, MOST_AT_ONCE)?
+            "jpeg_quality" => out.jpeg_quality = number(path, e, 100)?.to_u32()
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn number(path: str, e: toml.Entry, most: u64) -> u64 fails { BadSettings } {
+    if e.value is .Int(n) && n >= 1 && n <= most.to_i64() { n.to_u64() } else { fail unusable(path, e.key, "a number from 1 to $most") }
+}
+
+priv fn unusable(path: str, key: str, use: str) -> BadSettings { BadSettings { problem: "Setting `$key` in $path: use $use." } }
+
+/// Stores one choice. Everything else in the file stays as it was.
+pub fn remember(path: str, choice: Choice) needs { std.sys.Fs } fails { BadSettings } {
+    let old = read_settings(path)?
+    let _ = parse_settings(path, old)?
+    let op: toml.EditOp = match choice {
+        .Convert { convert } => .Set { path: "convert", raw_value: convert.word(), as_string: true }
+        .AtOnce { n } => .Set { path: "images_at_once", raw_value: "$n", as_string: false }
+        .JpegQuality { quality } => .Set { path: "jpeg_quality", raw_value: "$quality", as_string: false }
+    }
+    let new = try { toml.edit(old, [op])? } catch { _ => fail BadSettings { problem: "The settings file $path could not be changed." } }
+    if new == old { return }
+    try { std.sys.Fs.write_atomic(path, new)? } catch {
+        std.sys.IoError { kind, .. } => fail BadSettings { problem: "The settings file $path could not be saved: ${kind.message()}." }
+    }
+}
+
+priv fn read_settings(path: str) -> str needs { std.sys.Fs } fails { BadSettings } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => ""
+        std.sys.IoError { kind, .. } => fail BadSettings { problem: "The settings file $path could not be read: ${kind.message()}." }
+        std.Malformed { .. } => fail BadSettings { problem: "The settings file $path is not UTF-8 text." }
+    }
+}
+
+priv fn parse_settings(path: str, text: str) -> toml.Value fails { BadSettings } {
+    try { toml.parse(text)? } catch {
+        toml.Error { line, msg, .. } => fail BadSettings { problem: "The settings file $path has a mistake on line $line: $msg." }
+    }
+}

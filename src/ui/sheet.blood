@@ -1,0 +1,333 @@
+/// The box for links: a small text editor in which each line stays one line. Blood's `ui` package has a field
+/// for one line only on Windows. This file holds the text and its changes, and `view.blood` draws it.
+namespace imgdl
+
+/// A place between two letters.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    pub line: u64 = 0
+    /// Bytes from the start of the line.
+    pub at: u64 = 0
+}
+
+priv fn Place.is_before(a: Place, b: Place) -> bool { a.line < b.line || a.line == b.line && a.at < b.at }
+
+/// Where a key moves the caret.
+@derive(Copy, Eq, Show)
+pub enum Go {
+    Left
+    Right
+    Up
+    Down
+    PageUp
+    PageDown
+    LineStart
+    LineEnd
+    Start
+    End
+}
+
+@derive(Eq)
+pub enum Edit {
+    Insert { text: str }
+    Backspace
+    Delete
+    /// `extend` keeps the other end of the selection.
+    Move { go: Go, extend: bool }
+    /// The pointer put the caret at a letter of a line. Both may lie behind the end.
+    Point { line: u64, column: u64, extend: bool }
+    SelectLine { line: u64 }
+    SelectAll
+    RemoveAll
+    Undo
+    Redo
+}
+
+/// The text at one time, for undo.
+priv struct Moment {
+    lines: Vec<str>
+    caret: Place
+}
+
+pub const LINE_H: f32 = 20.0
+/// About the width of one letter, to know how many fit. Drawing measures the real one.
+priv const LETTER_W: f32 = 7.62
+/// Letters to keep in view beside the caret.
+priv const LEEWAY: u64 = 6
+
+pub struct Sheet {
+    /// Never empty. An empty text is one empty line.
+    pub lines: Vec<str> = [""]
+    pub caret: Place = Place {}
+    /// The other end of the selection.
+    pub anchor: Place = Place {}
+    /// The first letter of each line in view.
+    pub left: u64 = 0
+    pub pane: Pane = Pane { rows: 1, row_h: LINE_H }
+    pub has_focus: bool = false
+    /// The column that the caret returns to on a longer line.
+    priv goal: Option<u64> = .None
+    /// The last change was a typed letter, so the next one belongs to the same step of undo.
+    priv is_typing: bool = false
+    priv past: Vec<Moment> = []
+    priv future: Vec<Moment> = []
+}
+
+pub fn Sheet.is_empty(s: Sheet) -> bool { s.lines.len() == 1 && s.lines[0].is_empty() }
+
+/// Both ends of the selection, the first one first.
+pub fn Sheet.selection(s: Sheet) -> (Place, Place) { if s.caret.is_before(s.anchor) { (s.caret, s.anchor) } else { (s.anchor, s.caret) } }
+
+pub fn Sheet.selected(s: Sheet) -> str {
+    let (a, b) = s.selection()
+    if a.line == b.line { return s.lines[a.line][a.at..b.at].clone() }
+    let out: str = s.lines[a.line][a.at..].clone()
+    for i in a.line + 1..b.line {
+        out.push("\n")
+        out.push(s.lines[i])
+    }
+    out.push("\n")
+    out.push(s.lines[b.line][..b.at])
+    out
+}
+
+/// How many letters lie before the byte `at`.
+pub fn column_of(text: str, at: u64) -> u64 { std.text.char_count(text[..at]) }
+
+/// The byte at which the letter number `column` starts, or the end of the text.
+pub fn byte_of(text: str, column: u64) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    while n < column && at < text.len() {
+        at += std.text.decode_char(text, at).len
+        n += 1
+    }
+    at
+}
+
+/// Fits the text to a place of `w` by `h`.
+pub fn Sheet.resize(mut s: Sheet, w: f32, h: f32) { s.pane.resize(w, h, LINE_H) }
+
+/// Letters of a line that fit in the box.
+pub fn Sheet.columns(s: Sheet) -> u64 { std.num.max((s.pane.w / LETTER_W).to_u64(), 2 * LEEWAY + 1) }
+
+/// Makes a change, and answers whether the text is another one now.
+pub fn Sheet.apply(mut s: Sheet, edit: Edit) -> bool {
+    let was_typing = std.mem.replace(mut s.is_typing, false)
+    let changed = match edit {
+        .Insert { text } => {
+            let is_letter = text.len() < 8 && !text.contains("\n") && s.caret == s.anchor
+            if !(was_typing && is_letter) { s.keep_moment() }
+            s.is_typing = is_letter
+            s.replace_selected(text)
+            true
+        }
+        .Backspace => {
+            if s.caret == s.anchor { s.anchor = s.next_to(s.caret, .Left) }
+            s.erase()
+        }
+        .Delete => {
+            if s.caret == s.anchor { s.anchor = s.next_to(s.caret, .Right) }
+            s.erase()
+        }
+        .Move { go, extend } => {
+            s.move_caret(go, extend)
+            false
+        }
+        .Point { line, column, extend } => {
+            let line = std.num.min(line, s.lines.len() - 1)
+            s.caret = Place { line, at: byte_of(s.lines[line], column) }
+            if !extend { s.anchor = s.caret }
+            s.goal = .None
+            false
+        }
+        .SelectLine { line } => {
+            let line = std.num.min(line, s.lines.len() - 1)
+            s.anchor = Place { line, at: 0 }
+            s.caret = Place { line, at: s.lines[line].len() }
+            false
+        }
+        .SelectAll => {
+            s.anchor = Place {}
+            s.caret = s.end()
+            // The text stays where it is.
+            return false
+        }
+        .RemoveAll => {
+            s.anchor = Place {}
+            s.caret = s.end()
+            s.erase()
+        }
+        .Undo => s.travel(true)
+        .Redo => s.travel(false)
+    }
+    if changed { s.goal = .None }
+    s.show_caret()
+    changed
+}
+
+/// Adds the lines of `text` behind the last line that is not empty.
+pub fn Sheet.append(mut s: Sheet, text: str) {
+    s.caret = s.end()
+    s.anchor = s.caret
+    let more = if s.lines[s.caret.line].is_empty() { text.clone() } else { "\n$text" }
+    s.is_typing = false
+    let _ = s.apply(.Insert(more))
+}
+
+priv fn Sheet.end(s: Sheet) -> Place { Place { line: s.lines.len() - 1, at: s.lines[s.lines.len() - 1].len() } }
+
+/// Removes what is selected, as one step of undo.
+priv fn Sheet.erase(mut s: Sheet) -> bool {
+    if s.caret == s.anchor { return false }
+    s.keep_moment()
+    s.replace_selected("")
+    true
+}
+
+priv fn Sheet.replace_selected(mut s: Sheet, text: str) {
+    let (a, b) = s.selection()
+    let more = plain_lines(text)
+    let last = more.len() - 1
+    let caret = Place { line: a.line + last, at: more[last].len() + (if last == 0 { a.at } else { 0 }) }
+    let tail: str = s.lines[b.line][b.at..].clone()
+    let head: str = s.lines[a.line][..a.at].clone()
+    head.push(more[0])
+    if a.line == b.line && last == 0 {
+        // Typing must stay quick in a list of any length.
+        head.push(tail)
+        s.lines[a.line] = head
+    } else {
+        let old = std.mem.replace(mut s.lines, [])
+        let new: Vec<str> = Vec.with_capacity(old.len() + last)
+        for i in 0..a.line { new.push(std.mem.take(mut old[i])) }
+        new.push(head)
+        for i in 1..more.len() { new.push(more[i].clone()) }
+        new[caret.line].push(tail)
+        for i in b.line + 1..old.len() { new.push(std.mem.take(mut old[i])) }
+        s.lines = new
+    }
+    s.caret = caret
+    s.anchor = caret
+    s.pane.set_rows(s.lines.len())
+}
+
+/// Splits text at every kind of line break, and drops the letters that cannot be shown.
+priv fn plain_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        let clean = ""
+        for c in part.chars() { if c == '\t' { clean.push(" ") } else if c >= ' ' && c != 127 { clean.push_char(c) } }
+        out.push(clean)
+    }
+    out
+}
+
+/// Stores the text for undo. A long text gets fewer steps, so that they do not fill the memory.
+priv fn Sheet.keep_moment(mut s: Sheet) {
+    s.future.clear()
+    let most = std.num.clamp(1_000_000 / s.lines.len(), 1, 50)
+    while s.past.len() >= most { let _ = try s.past.remove(0) }
+    s.past.push(Moment { lines: s.lines.clone(), caret: s.caret })
+}
+
+/// Goes one step back, or forward again.
+priv fn Sheet.travel(mut s: Sheet, is_back: bool) -> bool {
+    let popped = if is_back { (try s.past.pop()).ok() } else { (try s.future.pop()).ok() }
+    if move popped is .Some(m) {
+        let caret = m.caret
+        let now = Moment { lines: std.mem.replace(mut s.lines, m.lines), caret: s.caret }
+        if is_back { s.future.push(now) } else { s.past.push(now) }
+        s.caret = caret
+        s.anchor = caret
+        s.pane.set_rows(s.lines.len())
+        return true
+    }
+    false
+}
+
+/// The place one letter to the left or the right. The end of a line counts as a letter.
+priv fn Sheet.next_to(s: Sheet, p: Place, go: Go) -> Place {
+    let text: view str = s.lines[p.line]
+    if go is .Left {
+        if p.at > 0 { return Place { line: p.line, at: byte_of(text, column_of(text, p.at) - 1) } }
+        if p.line > 0 { return Place { line: p.line - 1, at: s.lines[p.line - 1].len() } }
+    } else {
+        if p.at < text.len() { return Place { line: p.line, at: p.at + std.text.decode_char(text, p.at).len } }
+        if p.line + 1 < s.lines.len() { return Place { line: p.line + 1, at: 0 } }
+    }
+    p
+}
+
+priv fn Sheet.move_caret(mut s: Sheet, go: Go, extend: bool) {
+    let (first, last) = s.selection()
+    let has_selection = first != last
+    let page = std.num.max((s.pane.h / LINE_H).to_u64(), 2) - 1
+    let line = s.caret.line
+    let end_line = s.lines.len() - 1
+    let to_line: Option<u64> = match go {
+        .Up => .Some(line.saturating_sub(1))
+        .Down => .Some(std.num.min(line + 1, end_line))
+        .PageUp => .Some(line.saturating_sub(page))
+        .PageDown => .Some(std.num.min(line + page, end_line))
+        _ => .None
+    }
+    if to_line is .Some(to) {
+        let column = s.goal ?? column_of(s.lines[line], s.caret.at)
+        s.goal = .Some(column)
+        s.caret = Place { line: to, at: byte_of(s.lines[to], column) }
+    } else {
+        s.goal = .None
+        s.caret = match go {
+            // Without Shift, the caret goes to the end of the selection.
+            .Left => if has_selection && !extend { first } else { s.next_to(s.caret, .Left) }
+            .Right => if has_selection && !extend { last } else { s.next_to(s.caret, .Right) }
+            .LineStart => Place { line, at: 0 }
+            .LineEnd => Place { line, at: s.lines[line].len() }
+            .Start => Place {}
+            _ => s.end()
+        }
+    }
+    if !extend { s.anchor = s.caret }
+}
+
+/// Scrolls as little as possible to show the caret.
+priv fn Sheet.show_caret(mut s: Sheet) {
+    s.pane.reveal(s.caret.line)
+    let column = column_of(s.lines[s.caret.line], s.caret.at)
+    let fit = s.columns()
+    if column < s.left + LEEWAY {
+        s.left = column.saturating_sub(LEEWAY)
+    } else if column + LEEWAY > s.left + fit {
+        s.left = column + LEEWAY - fit
+    }
+}
+
+/// What a key does in the box. Gives nothing for a key that means something else.
+pub fn edit_of(key: ui.KeyIn, mods: ui.Mods) -> Option<Edit> {
+    let command = (mods.ctrl || mods.cmd) && !mods.opt
+    let extend = mods.shift
+    match key {
+        .Enter => if command { .None } else { .Some(.Insert("\n")) }
+        .Space => if command { .None } else { .Some(.Insert(" ")) }
+        .Backspace => .Some(.Backspace)
+        .Delete => .Some(.Delete)
+        .Left => .Some(.Move { go: .Left, extend })
+        .Right => .Some(.Move { go: .Right, extend })
+        .Up => .Some(.Move { go: .Up, extend })
+        .Down => .Some(.Move { go: .Down, extend })
+        .PageUp => .Some(.Move { go: .PageUp, extend })
+        .PageDown => .Some(.Move { go: .PageDown, extend })
+        .Home => .Some(.Move { go: if command { .Start } else { .LineStart }, extend })
+        .End => .Some(.Move { go: if command { .End } else { .LineEnd }, extend })
+        .Char { ch } => if !command { .None } else {
+            match ch | 32 {
+                'a' => .Some(.SelectAll)
+                'z' => .Some(if extend { .Redo } else { .Undo })
+                'y' => .Some(.Redo)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}

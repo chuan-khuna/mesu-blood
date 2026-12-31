@@ -1,0 +1,80 @@
+namespace imgdl
+
+/// 1,000 rows of 100 pt, of which 5 fit.
+priv fn long() -> Pane { Pane { rows: 1000, row_h: 100.0, w: 800.0, h: 500.0 } }
+
+test "a pane builds the visible rows and two spare rows on each side" {
+    let p = long()
+    assert p.built() == Rows { first: 0, end: 8 }
+    p.scroll_to(50_000.0)
+    assert p.visible() == Rows { first: 500, end: 506 }
+    assert p.built() == Rows { first: 498, end: 508 }
+}
+
+test "a pane stays between its first and its last row" {
+    let p = long()
+    p.scroll_by(-40.0)
+    assert p.offset == 0.0
+    p.scroll_by(1.0e9)
+    assert p.offset == 99_500.0
+    assert p.built() == Rows { first: 993, end: 1000 }
+    p.scroll_to(std.f32.NAN)
+    assert p.offset == 99_500.0
+}
+
+test "a pane shows a row by moving as little as possible" {
+    let p = long()
+    p.reveal(3)
+    assert p.offset == 0.0
+    p.reveal(9)
+    assert p.offset == 500.0
+    p.reveal(4)
+    assert p.offset == 400.0
+}
+
+test "a pane stays where it is when rows are added, and moves up when its rows are gone" {
+    let p = long()
+    p.scroll_to(1.0e9)
+    p.set_rows(1200)
+    assert p.offset == 99_500.0
+    p.set_rows(10)
+    assert p.offset == 500.0
+}
+
+test "a pane keeps its top row when the sizes change" {
+    let p = long()
+    p.scroll_to(30_000.0)
+    p.resize(800.0, 200.0, 50.0)
+    assert p.visible().first == 300
+}
+
+test "a pane that was scrolled to its end stays there when the sizes change" {
+    let p = long()
+    p.scroll_to(1.0e9)
+    p.resize(400.0, 200.0, 80.0)
+    assert p.offset == 79_800.0
+}
+
+test "a pane whose rows all fit stays at the top when it shrinks" {
+    let p = Pane { rows: 4, row_h: 100.0, w: 800.0, h: 500.0 }
+    p.resize(800.0, 200.0, 100.0)
+    assert p.offset == 0.0
+}
+
+test "an empty pane builds nothing" {
+    assert (Pane { h: 500.0 }).built() == Rows {}
+}
+
+test "the slider of the scroll bar follows the rows, and the rows follow the slider" {
+    let p = long()
+    let .Some(at_top) = p.slider() else { assert false; return }
+    assert at_top.top == 0.0 && at_top.h == 32.0
+    p.scroll_to(p.offset_at(p.h))
+    assert p.is_at_end()
+    let .Some(at_end) = p.slider() else { assert false; return }
+    assert at_end.top + at_end.h == p.h
+    p.scroll_to(p.offset_at(p.h / 2.0))
+    assert p.offset == p.last_offset() / 2.0
+    let short = Pane { rows: 2, row_h: 100.0, w: 800.0, h: 500.0 }
+    assert short.slider() is .None
+}

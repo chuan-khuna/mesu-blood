@@ -1,0 +1,67 @@
+# Architecture
+
+How the image downloader fits together, and why. The look and the window code come from the sibling project,
+the X likes downloader.
+
+## Parts
+
+One Blood package, `imgdl`, with one namespace. The folders only sort the files, so a move between them needs no
+change in the code.
+
+- `core/run.blood` does a whole run. Commands come in on one channel and events go out on another, so it knows
+  nothing about the window.
+- `core/pictures.blood` makes thumbnails and converts. `avif.blood` and `profile.blood` read the few parts of image
+  files that no package reads, and `windows.blood` names the functions of Windows.
+- `app/state.blood` holds all that is on screen. `update` changes it, `ui/view.blood` only reads it. Work for other
+  threads leaves the state as an `Ask`.
+- `app/window.blood` owns the loop. One task runs downloads, one does chores (dialogs, disk), two make thumbnails.
+
+## Decisions
+
+- **The project has no C.** What only Windows can do, Blood calls through an `extern service`: plain functions,
+  with a handle or a pointer as a number. Blood's own `ui` package still has C inside, because a window needs it.
+- **Downloads use Blood's `http`.** It knows only TLS 1.3, and its TLS code (`tls.Unaudited`) is not audited. On
+  2026-12-31 the image servers of X, Reddit, Instagram, Pinterest, Flickr, Amazon, Unsplash, Wikimedia and GitHub
+  all answered. A server with only TLS 1.2 fails.
+- **Blood's `image` reads and writes pictures, and Windows reads the rest**, above all AVIF. AVIF needs the AV1
+  extension. Very small AVIF pictures (8 by 6) fail there too.
+- **A conversion that fails keeps the original file**, and the window says so. Animations count as failed.
+- **The bytes decide the format**, not the link or the content type. Only known image endings are ever written.
+- **The box for links is our own editor** (`ui/sheet.blood`). `v.field` in Blood's `ui` flattens line breaks, and
+  `v.editor` does not process typing on Windows.
+- **Text files go into the box**, so the box is the only source of links.
+- **`ui.desktop` is not used.** Its functions belong to the window's thread, and a dialog there stops the drawing.
+
+## AVIF and Windows
+
+- Windows drops transparency without a word. The file keeps it as a second picture. `avif_of_opacity` makes a copy
+  of the file that names this second picture as the one to show, and Windows then decodes it as grey.
+- Windows reports one frame for an animation. The brand `avis` at byte 8 tells it apart.
+
+## Drawing while the window is resized
+
+While a person drags the edge of a window, Windows keeps the program inside its own loop. Blood's `ui` can still
+draw then, but only a view that did not ask for the size of the window. `View.width`, `View.height` and `View.list`
+ask for it. With one of them, the new part of the window stays empty until the person lets go.
+
+`draw_rows` in `ui/view.blood` therefore scrolls without `View.list`: a row of fixed height aligns the built rows to
+its end, so they begin above it. A test asserts `!Scene.reads_viewport(..)`.
+
+## The strip at the top
+
+Windows moves the window by the top 36 points, so a control there gets no clicks. `Desk.free_title` tells `ui` which
+place belongs to the settings button, again after each change of the width.
+
+## Dithered bars
+
+`ui/look.blood` draws them on a canvas, which takes at most 256 lines. A dot row is one dashed line: the period is
+four dots and the dash is one. The 4 by 4 matrix of Bayer decides which rows and columns light up. A dot is 2 points,
+rounded to whole pixels, so that the pattern stays sharp at any scale.
+
+## Pitfalls in Blood 0.0.27
+
+- `std.text.ascii_lower_str` can return a view of its argument. Clone a slice before the call.
+- `.clone()` on a `view str` gives another view. `.to_owned()` gives a copy.
+- A `priv layer` is visible only in its own file. A script that two test files share must be `pub`.
+- Only `main` and `test` bodies may provide layers. Helpers name the services in `needs`.
+- A package that is a direct dependency has its `caps` on its `Dep`, and may not have a `Grant` too.

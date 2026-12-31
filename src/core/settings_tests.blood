@@ -1,0 +1,30 @@
+namespace imgdl
+
+test "a choice is remembered, and the rest of the file stays" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("D:\\app")?
+        let path = settings_beside("D:\\app\\imgdl.exe")
+        assert path == "D:\\app\\settings.toml"
+        assert load_choices(path)? == Choices {}
+        remember(path, .Convert(.Jpeg))?
+        remember(path, .AtOnce(10))?
+        remember(path, .JpegQuality(80))?
+        assert load_choices(path)? == Choices { convert: .Jpeg, at_once: 10, jpeg_quality: 80 }
+        std.sys.Fs.write(path, std.bytes.of_str("# mine\nother = 1\nconvert = \"keep\"\n"))?
+        remember(path, .Convert(.Png))?
+        let text = std.sys.Fs.read_text(path)?
+        assert text.contains("# mine") && text.contains("other = 1") && text.contains("\"png\"")
+    }
+}
+
+test "a broken file is explained and not overwritten" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("D:\\app")?
+        for text in ["images_at_once = 0", "images_at_once = 11", "jpeg_quality = 101", "jpeg_quality = \"high\"", "convert = \"gif\"", "convert = 3", "convert = "] {
+            std.sys.Fs.write("D:\\app\\settings.toml", std.bytes.of_str(text))?
+            assert (try load_choices("D:\\app\\settings.toml")) is .Err
+        }
+        assert (try remember("D:\\app\\settings.toml", .Convert(.Png))) is .Err
+        assert std.sys.Fs.read_text("D:\\app\\settings.toml")? == "convert = "
+    }
+}

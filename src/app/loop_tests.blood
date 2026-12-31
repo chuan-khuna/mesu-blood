@@ -1,0 +1,110 @@
+/// Tests of the whole program without a screen: the window's loop, its tasks, a real run, a disk in memory,
+/// scripted servers and a scripted Windows. The person's part presses the controls through the same queue that
+/// Windows fills.
+namespace imgdl
+
+/// Plays Windows, and writes down what it was asked.
+priv layer Desk.Script(log: std.sync.Channel<str>): Desk {
+    fn pick() -> Vec<str> fails { DeskFailed } { ["D:\\list.txt", "D:\\picture.txt"] }
+    fn open(image: SavedImage) fails { DeskFailed } {
+        let _ = log.send("open ${image.path()[image.path().rfind("\\") ?? 0..]}")
+        fail DeskFailed {}
+    }
+    fn show_in_folder(image: SavedImage) fails { DeskFailed } {}
+    fn free_title(window: u64, place: ui.Rect) {}
+}
+
+priv fn event(kind: u32, mods: u32 = 0, a: i32 = 0, b: i32 = 0) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods, a, b, t_ns: 0 } }
+
+/// Presses the control with this label, as a screen reader does. Gives nothing while the control is not there.
+priv fn press(mut r: ui.app.Runner<ui.app.Main, Msg>, label: str) -> Vec<ui.engine.HostEvent> {
+    let .Some(slot) = r.find_slot(ui.app.MAIN) else { return [] }
+    let .Some(w) = r.take_slot(slot) else { return [] }
+    let id = button_in(w.session.scene, label)
+    r.restore_slot(slot, move w)
+    let .Some(id) = id else { return [] }
+    [event(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, (id.bits & 0xffff_ffff).to_u32().to_i32(), (id.bits >> 32).to_u32().to_i32())]
+}
+
+priv const PROGRAM: str = "D:\\app\\imgdl.exe"
+/// Seconds until a test gives up on a screen that does not come.
+priv const PATIENCE: i64 = 20
+
+test "a person adds a text file, converts, runs, retries, opens a file and closes" {
+    let log = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script, Desk.Script(log) } {
+                provide { Engine.Real } {
+                    std.sys.Fs.make_dir_all("D:\\app")?
+                    std.sys.Fs.make_dir_all("D:\\asked")?
+                    std.sys.Fs.write("D:\\list.txt", std.bytes.of_str("https://a.com/a.webp\r\nhttps://a.com/missing.jpg\r\n"))?
+                    std.sys.Fs.write("D:\\picture.txt", [0u8, 1, 2])?
+                    let r = ui.app.Runner<ui.app.Main, Msg>.open_headless(.Scale1x)
+                    defer r.close()
+                    let deadline = std.sys.Clock.wall().ns + PATIENCE * 1_000_000_000
+                    let stage: u64 = 0
+                    let has_notice = false
+                    serve(mut r, PROGRAM) { mut r, s =>
+                        if std.sys.Clock.wall().ns > deadline { r.request_quit() }
+                        // Each step waits until the screen has come so far.
+                        let input = match stage {
+                            0 => press(mut r, "Add text files")
+                            1 => if s.links.links.len() == 2 { has_notice = s.notice.is_some(); press(mut r, "TO JPEG") } else { [] }
+                            2 => press(mut r, "Start")
+                            3 => if s.phase is .Ended && s.loading_thumbs == 0 { press(mut r, "FAILED (1)") } else { [] }
+                            4 => press(mut r, "Retry failed images")
+                            5 => if s.phase is .Ended && s.failed.len() == 1 { press(mut r, "Open a.jpg") } else { [] }
+                            6 => if s.notice.is_some() { [event(ui.engine.EV_QUIT)] } else { [] }
+                            _ => []
+                        }
+                        if !input.is_empty() { stage += 1 }
+                        input
+                    }
+                    assert stage == 7
+                    assert has_notice
+                    assert std.sys.Fs.list("D:\\asked")?.len() == 3
+                    assert load_choices(settings_beside(PROGRAM))?.convert == .Jpeg
+                }
+            }
+        }
+    }
+    let said: Vec<str> = []
+    let _ = log.drain(mut said)
+    assert said == ["open \\a.jpg"]
+}
+
+test "closing the window during a run stops the run first and leaves no part of a file" {
+    let log = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script, Desk.Script(log) } {
+                provide { Engine.Real } {
+                    std.sys.Fs.make_dir_all("D:\\app")?
+                    std.sys.Fs.make_dir_all("D:\\asked")?
+                    std.sys.Fs.write("D:\\list.txt", std.bytes.of_str("https://a.com/endless.jpg"))?
+                    std.sys.Fs.write("D:\\picture.txt", [0u8, 1, 2])?
+                    let r = ui.app.Runner<ui.app.Main, Msg>.open_headless(.Scale1x)
+                    defer r.close()
+                    let deadline = std.sys.Clock.wall().ns + PATIENCE * 1_000_000_000
+                    let stage: u64 = 0
+                    serve(mut r, PROGRAM) { mut r, s =>
+                        if std.sys.Clock.wall().ns > deadline { r.request_quit() }
+                        let input = match stage {
+                            0 => press(mut r, "Add text files")
+                            1 => if s.links.links.len() == 1 { press(mut r, "Start") } else { [] }
+                            2 => if s.transfers.len() == 1 { [event(ui.engine.EV_QUIT)] } else { [] }
+                            _ => []
+                        }
+                        if !input.is_empty() { stage += 1 }
+                        input
+                    }
+                    assert stage == 3
+                    for d in std.sys.Fs.list("D:\\app\\downloads")? { assert std.sys.Fs.list("D:\\app\\downloads\\${d.name}")?.is_empty() }
+                }
+            }
+        }
+    }
+}

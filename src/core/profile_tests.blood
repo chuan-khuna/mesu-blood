@@ -1,0 +1,43 @@
+namespace imgdl
+
+/// A profile for red, green and blue that is too long for one part of a JPEG file.
+priv fn profile() -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(16, 0u8)
+    out.push_bytes(std.bytes.of_str("RGB "))
+    for i in 0..70_000 { out.push((i % 251).to_u8()) }
+    out
+}
+
+priv fn red() -> image.Image { image.Image { w: 1, h: 1, pixels: [255, 0, 0, 255] } }
+
+test "a picture with a profile is still a picture" {
+    let png = with_png_profile(image.png_encode(red())?, profile())
+    assert image.decode(png, image.Caps.default())?.pixels == red().pixels
+    let jpeg = with_jpeg_profile(image.jpeg_encode(red(), 92)?, profile())
+    assert image.decode(jpeg, image.Caps.default())?.w == 1
+}
+
+test "a profile is found in a WebP and in an AVIF file" {
+    let p = profile()
+    let n = p.len()
+    let webp: Vec<u8> = std.bytes.of_str("RIFF....WEBPICCP")
+    webp.push_bytes([(n & 255).to_u8(), (n >> 8 & 255).to_u8(), (n >> 16).to_u8(), 0])
+    webp.push_bytes(p)
+    assert color_profile(webp) == p
+    let avif: Vec<u8> = [0, 0, 0, 16]
+    avif.push_bytes(std.bytes.of_str("ftypavif0000"))
+    push_big_endian(mut avif, (n + 24).to_u32())
+    avif.push_bytes(std.bytes.of_str("meta0000"))
+    push_big_endian(mut avif, (n + 12).to_u32())
+    avif.push_bytes(std.bytes.of_str("colrprof"))
+    avif.push_bytes(p)
+    assert color_profile(avif) == p
+    assert color_profile(std.bytes.of_str("RIFF....WEBPVP8 ....")).is_empty()
+}
+
+test "an animated WebP file is told from a still one" {
+    let bytes: Vec<u8> = std.bytes.of_str("RIFF....WEBPANIM")
+    bytes.push_bytes([2u8, 0, 0, 0, 1, 1])
+    assert is_moving_webp(bytes)
+    assert !is_moving_webp(std.bytes.of_str("RIFF....WEBPVP8 "))
+}

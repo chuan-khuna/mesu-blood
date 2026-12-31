@@ -1,0 +1,520 @@
+/// Draws the state. Nothing here changes it, reads a file or waits.
+namespace imgdl
+
+/// The keys that move through a list.
+priv const SCROLL_KEYS: [(ui.KeyIn, Step); 8] = [
+    (.Left, .Left), (.Right, .Right), (.Up, .Up), (.Down, .Down),
+    (.PageUp, .PageUp), (.PageDown, .PageDown), (.Home, .First), (.End, .Last),
+]
+
+/// The ids of the controls that the keyboard focus is sent to.
+pub fn sheet_id() -> ui.Id { window_id().child("setup").child("sheet") }
+pub fn list_id() -> ui.Id { window_id().child("files").child("list") }
+pub fn tile_id(s: State, file: u64) -> ui.Id {
+    list_id().child("part").child("rows").child("row").index(s.place_of_file(file) / COLUMNS).child("tile").index(file).child("picture").child("open")
+}
+
+pub fn settings_button_id() -> ui.Id { window_id().child("title").child("settings").child("press") }
+/// The choice for `n` images at the same time, or the first one when the settings do not offer `n`.
+pub fn at_once_id(n: u64) -> ui.Id {
+    let at: u64 = 0
+    for i in 0..AT_ONCE.len() { if AT_ONCE[i] == n { at = i } }
+    panel_id().child("at_once").child("choice").index(at).child("press")
+}
+
+/// Everything except the settings.
+priv fn window_id() -> ui.Id { ui.key("root").child("window") }
+priv fn panel_id() -> ui.Id { ui.key("root").child("dialog").child("middle").child("panel") }
+
+/// The settings fit in the smallest window.
+priv const DIALOG_W: f32 = 560.0
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = Palette.sea()
+    let page = v.style(ui.Style { bg: .Some(p.page), pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: MARGIN } })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("window", ui.Box { style: page, w: .Fill, h: .Fill }) { mut v =>
+            v.key(.PageUp, ui.Mods {}, .Paged { step: .PageUp })
+            v.key(.PageDown, ui.Mods {}, .Paged { step: .PageDown })
+            draw_title(p, mut v)
+            draw_setup(s, p, mut v)
+            draw_run(s, p, mut v)
+            draw_tabs(s, p, mut v)
+            draw_list(s, p, mut v)
+        }
+        if s.is_settings_open { draw_settings(s, p, mut v) }
+    }
+}
+
+/// The settings, over a window that takes no input until they are gone. Each choice counts at once.
+priv fn draw_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let c = s.choices()
+    let shade = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.6)) })
+    v.stack("dialog", ui.Box { style: shade, w: .Fill, h: .Fill }) { mut v =>
+        v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let panel = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.page), border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(20.0) })
+            v.col("panel", ui.Box { style: panel, w: .Fixed { pt: DIALOG_W }, gap: 16.0 }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .SettingsLeft)
+                line(mut v, "title", "SETTINGS", 14.0, STRONG, p.blue)
+                v.describe_heading()
+                setting(p, mut v, "at_once", "Images at the same time", "Default: 5") { mut v =>
+                    for i in 0..AT_ONCE.len() { step(mut v, p, i, AT_ONCE[i], c.at_once == AT_ONCE[i], .AtOnce { n: AT_ONCE[i] }) }
+                }
+                setting(p, mut v, "quality", "JPEG quality", "Default: 92") { mut v =>
+                    for i in 0..QUALITIES.len() {
+                        step(mut v, p, i, QUALITIES[i].to_u64(), c.jpeg_quality == QUALITIES[i], .JpegQuality { quality: QUALITIES[i] })
+                    }
+                }
+                v.row("end", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    line(mut v, "when", "They count from the next run.", 13.0, TEXT, p.muted)
+                    button(mut v, p, "close", "Close", .Primary, true, .SettingsLeft)
+                }
+            }
+        }
+    }
+}
+
+/// What the settings offer. The settings file takes other numbers too, and then none of these is on.
+priv const AT_ONCE: [u64; 5] = [1, 3, 5, 8, 10]
+priv const QUALITIES: [u32; 4] = [75, 85, 92, 100]
+
+/// One row of the settings: what it is, its default, and the choices.
+priv fn setting(p: Palette, mut v: ui.View<Msg>, key: str, title: str, usual: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { w: .Fixed { pt: 200.0 }, gap: 1.0 }) { mut v =>
+            line(mut v, "title", title, 13.0, TEXT, p.text)
+            line(mut v, "usual", usual, 12.0, TEXT, p.muted)
+        }
+        body(mut v)
+    }
+}
+
+/// One of the numbers of a setting.
+priv fn step(mut v: ui.View<Msg>, p: Palette, i: u64, n: u64, is_on: bool, choice: Choice) {
+    choice_at(mut v, p, i, "$n", is_on, .Chosen { choice })
+}
+
+/// The name of the program and the settings button, where the title bar would be. Screen readers get it from the window itself.
+priv fn draw_title(p: Palette, mut v: ui.View<Msg>) {
+    let area = v.style(ui.Style { pad: ui.Insets { left: MARGIN, top: 0.0, right: TITLE_END_W, bottom: 0.0 } })
+    v.row("title", ui.Box { style: area, h: .Fixed { pt: TITLE_H }, gap: 10.0, align: .Center }) { mut v =>
+        v.row("words", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+            v.decorative()
+            icon(mut v, "mark", 16.0)
+            line(mut v, "name", "IMAGE DOWNLOADER", 12.0, STRONG, p.blue)
+        }
+        symbol_button(mut v, p, "settings", "Settings", "\u{e713}", .SettingsAsked)
+    }
+}
+
+/// The links, the choices and the buttons for the run. A run hides the box and the choices, because it no longer
+/// reads them, and leaves their room to the files.
+priv fn draw_setup(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let area = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 10.0) })
+    let is_active = s.phase.is_active()
+    v.col("setup", ui.Box { style: area, gap: 10.0 }) { mut v =>
+        if !is_active { draw_sheet(s, p, mut v) }
+        v.row("buttons", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            line(mut v, "count", links_words(s.links), 13.0, TEXT, if s.links.bad > 0 { p.warning } else { p.muted })
+            if is_active {
+                button(mut v, p, "stop", "Stop", .Plain, !(s.phase is .Stopping), .StopAsked)
+            } else {
+                if !s.sheet.is_empty() { button(mut v, p, "clear", "Clear", .Quiet, true, .Edited(.RemoveAll)) }
+                button(mut v, p, "lists", "Add text files", .Plain, true, .ListsAsked)
+                button(mut v, p, "start", "Start", .Primary, !s.is_closing, .StartAsked)
+            }
+        }
+        if s.link_problem is .Some(problem) { draw_problem(p, mut v, "link_problem", problem) }
+        if !is_active { draw_choices(s, p, mut v) }
+        if s.notice is .Some(notice) {
+            v.row("notice", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                draw_problem(p, mut v, "text", notice)
+                button(mut v, p, "read", "Dismiss", .Quiet, true, .NoticeRead)
+            }
+        }
+    }
+}
+
+priv fn draw_problem(p: Palette, mut v: ui.View<Msg>, key: str, problem: str) {
+    let style = ink(mut v, 13.0, TEXT, p.danger)
+    v.text_box(key, problem, .Fill, .Hug, style)
+    v.describe_live_polite()
+}
+
+priv fn draw_choices(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let convert = s.choices().convert
+    v.row("convert", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        side_word(mut v, p, "webp, avif")
+        choice(mut v, p, "keep", "Keep", .Setting, convert is .Keep, .Chosen(.Convert(.Keep)))
+        choice(mut v, p, "jpeg", "To JPEG", .Setting, convert is .Jpeg, .Chosen(.Convert(.Jpeg)))
+        choice(mut v, p, "png", "To PNG", .Setting, convert is .Png, .Chosen(.Convert(.Png)))
+        line(mut v, "meaning", convert_words(convert), 13.0, TEXT, p.muted)
+    }
+    v.row("folder", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        side_word(mut v, p, "save to")
+        line(mut v, "path", in_folder(s.downloads, "<date and time>"), 13.0, TEXT, p.text)
+    }
+}
+
+/// What a row of the setup is for.
+priv fn side_word(mut v: ui.View<Msg>, p: Palette, text: str) {
+    let word = ink(mut v, 13.0, TEXT, p.muted)
+    v.text_box("title", text, .Fixed { pt: 84.0 }, .Fixed { pt: 18.9 }, word)
+}
+
+/// Between the frame of the box for links and its text.
+priv const SHEET_PAD_X: f32 = 12.0
+priv const SHEET_PAD_Y: f32 = 8.0
+priv const SHEET_FONT: ui.Font = ui.Font.sized(13.0, TEXT)
+
+/// The height of the box for links. A low window leaves room for the files.
+priv fn sheet_h(window_h: f32) -> f32 {
+    let lines = std.num.clamp(std.f32.floor(window_h * 0.18 / LINE_H), 3.0, 10.0)
+    lines * LINE_H + 2.0 * SHEET_PAD_Y
+}
+
+/// The place for text in the box for links.
+pub fn sheet_text_size(window: ui.Size) -> ui.Size {
+    ui.Size { w: std.num.max(window.w - 2.0 * MARGIN - 2.0 * SHEET_PAD_X - TRACK_W, 1.0), h: sheet_h(window.h) - 2.0 * SHEET_PAD_Y }
+}
+
+/// The box for links, one on each line. Lines that are no link are red.
+priv fn draw_sheet(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let sheet: view Sheet = s.sheet
+    let pane = sheet.pane
+    let letter_w = std.num.max(v.measure_text("0", SHEET_FONT), 1.0)
+    let border = if s.link_problem.is_some() { p.danger } else if sheet.has_focus { p.blue } else { p.panel }
+    let frame = v.style(ui.Style { bg: .Some(p.panel), border_w: 1.0, border: .Some(border), pad: ui.Insets.xy(SHEET_PAD_X, SHEET_PAD_Y), focus_for: sheet_id() })
+    v.row("sheet", ui.Box { style: frame, w: .Fill, h: .Fixed { pt: sheet_h(s.window.h) } }) { mut v =>
+        draw_rows(pane, mut v, "lines", ui.Insets {}) { mut v, i => draw_sheet_line(s.sheet, p, mut v, i, letter_w) }
+        draw_track(pane, p, mut v)
+    }
+    v.describe(0, "Image links, one on each line. ${links_words(s.links)}")
+    v.on_key(.Enter, ui.Mods { ctrl: true }, .StartAsked)
+    let drag = s.drag
+    let left = sheet.left
+    v.on_input { move e =>
+        let line = std.num.max((pane.offset + e.y - SHEET_PAD_Y) / LINE_H, 0.0).to_u64()
+        let column = left + std.num.max((e.x - SHEET_PAD_X) / letter_w + 0.5, 0.0).to_u64()
+        let bar_y = e.y - SHEET_PAD_Y
+        match e.kind {
+            .Key { key, .. } => {
+                let command = (e.mods.ctrl || e.mods.cmd) && !e.mods.opt
+                if command && key is .Char { ch } {
+                    match ch | 32 {
+                        'c' => return .Send(.CopyAsked { cut: false })
+                        'x' => return .Send(.CopyAsked { cut: true })
+                        'v' => return .Send(.PasteAsked)
+                        _ => {}
+                    }
+                }
+                if edit_of(key, e.mods) is .Some(edit) { .Send(.Edited { edit }) } else { .Pass }
+            }
+            .Text { text } => .Send(.Edited(.Insert(text.clone())))
+            .Down { button: .Left, clicks } => if e.x >= e.rect.w - SHEET_PAD_X - TRACK_W && pane.slider().is_some() {
+                .Send(.SheetDragged { to: pane.offset_at(bar_y) })
+            } else if clicks == 2 { .Send(.SheetPressed(.SelectLine { line })) } else { .Send(.SheetPressed(.Point { line, column, extend: e.mods.shift })) }
+            .Move => match drag {
+                .Selection => .Send(.Edited(.Point { line, column, extend: true }))
+                .SheetBar => .Send(.SheetDragged { to: pane.offset_at(bar_y) })
+                _ => .Pass
+            }
+            .Up { .. } | .Cancel => if drag is .Selection | .SheetBar { .Send(.DragEnded) } else { .Pass }
+            .Wheel { dy, .. } => .Send(.SheetScrolled { dy })
+            .Focus => .Send(.SheetFocused { is_on: true })
+            .Blur => .Send(.SheetFocused { is_on: false })
+            _ => .Pass
+        }
+    }
+}
+
+/// One line of the box, from the first letter in view: the selection, the text and the caret.
+priv fn draw_sheet_line(sheet: Sheet, p: Palette, mut v: ui.View<Msg>, i: u64, letter_w: f32) {
+    let text: view str = sheet.lines[i]
+    let from = byte_of(text, sheet.left)
+    let shown: str = text[from..from + byte_of(text[from..], sheet.columns() + 2)].clone()
+    let (a, b) = sheet.selection()
+    v.row_at("line", i, ui.Box { h: .Fixed { pt: LINE_H } }) { mut v =>
+        v.stack("place", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if a != b && i >= a.line && i <= b.line {
+                let start = if i == a.line { a.at } else { 0 }
+                let end = if i == b.line { b.at } else { text.len() }
+                let x = shown_w(mut v, text, from, start, shown.len(), letter_w)
+                // The line break is selected too when the selection goes on.
+                let w = shown_w(mut v, text, from, end, shown.len(), letter_w) - x + (if i < b.line { letter_w * 0.6 } else { 0.0 })
+                if w > 0.0 { mark_at(mut v, "selected", x, w, ui.Color.over_srgb(p.panel, p.blue, 0.4)) }
+            }
+            if sheet.is_empty() {
+                let hint = ink(mut v, 13.0, TEXT, p.muted)
+                v.text("words", "Paste image links here, one on each line", hint)
+            } else {
+                let is_bad = !text.trim().is_empty() && read_link(text).is_none()
+                let words = v.style(ui.Style { font: SHEET_FONT, color: .Some(if is_bad { p.danger } else { p.text }) })
+                v.text("words", shown, words)
+            }
+            if sheet.has_focus && sheet.caret.line == i {
+                let x = shown_w(mut v, text, from, sheet.caret.at, shown.len(), letter_w)
+                mark_at(mut v, "caret", x, 1.5, p.cyan)
+            }
+        }
+    }
+}
+
+/// How far the byte `at` of a line lies to the right of the first byte in view, `from`.
+priv fn shown_w(mut v: ui.View<Msg>, text: str, from: u64, at: u64, most: u64, letter_w: f32) -> f32 {
+    if at <= from { return 0.0 }
+    let part: view str = text[from..std.num.min(at, from + most)]
+    // Letters of other scripts have other widths.
+    if std.text.char_count(part) == part.len() { part.len().to_f32() * letter_w } else { v.measure_text(part, SHEET_FONT) }
+}
+
+priv fn mark_at(mut v: ui.View<Msg>, key: str, x: f32, w: f32, color: ui.Color) {
+    v.row(key, ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        v.decorative()
+        v.spacer("before", .Fixed { pt: x }, .Fixed { pt: 1.0 })
+        let style = v.style(ui.Style { bg: .Some(color) })
+        v.rect("block", ui.Box { style, w: .Fixed { pt: w }, h: .Fixed { pt: LINE_H - 2.0 } })
+    }
+}
+
+/// How the run goes: a title, totals, a bar and the images that download now.
+priv fn draw_run(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let area = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 10.0) })
+    v.col("run", ui.Box { style: area, gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { gap: 20.0, align: .Start }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                stamp(mut v, p, "title", run_title(s), title_color(s, p))
+                let detail = ink(mut v, 13.0, TEXT, p.muted)
+                v.text_box("detail", run_detail(s), .Fill, .Hug, detail)
+                if s.not_converted > 0 { v.text_box("not_converted", not_converted_words(s.not_converted), .Fill, .Hug, detail) }
+                if !s.folder.is_empty() { line(mut v, "folder", "${if s.phase.is_active() { "Saving to" } else { "Saved to" }} ${s.folder}", 13.0, TEXT, p.muted) }
+            }
+            draw_total(p, mut v, "saved", "saved", s.saved.len(), p.blue)
+            draw_total(p, mut v, "skipped", "skipped", s.skipped, p.text)
+            draw_total(p, mut v, "failed", "failed", s.failed.len(), if s.failed.is_empty() { p.text } else { p.danger })
+        }
+        if s.phase.is_active() {
+            let size = ui.Size { w: std.num.max(s.window.w - 2.0 * MARGIN, 1.0), h: 14.0 }
+            bar(mut v, p, "bar", if s.total == 0 { 0.0 } else { s.done().to_f32() / s.total.to_f32() }, size, s.scale)
+            v.describe_range(s.done().to_f32(), 0.0, std.num.max(s.total, 1).to_f32())
+        }
+        draw_transfers(s, p, mut v)
+    }
+}
+
+priv fn title_color(s: State, p: Palette) -> ui.Color {
+    if s.outcome is .Some(o) {
+        match o {
+            .Finished => if s.failed.is_empty() { p.blue } else { p.warning }
+            .Stopped => p.cyan
+            .Broken { .. } => p.danger
+        }
+    } else {
+        p.blue
+    }
+}
+
+priv fn draw_total(p: Palette, mut v: ui.View<Msg>, key: str, label: str, n: u64, color: ui.Color) {
+    v.col(key, ui.Box { w: .Fixed { pt: 64.0 }, gap: 0.0 }) { mut v =>
+        let number = v.style(ui.Style { font: ui.Font.aligned(20.0, STRONG, .Right), color: .Some(color) })
+        v.text_box("number", "$n", .Fill, .Fixed { pt: 26.0 }, number)
+        let word = v.style(ui.Style { font: ui.Font.aligned(12.0, TEXT, .Right), color: .Some(p.muted) })
+        v.text_box("word", label, .Fill, .Fixed { pt: 17.0 }, word)
+    }
+}
+
+/// The images that download now, in rows like those of the saved files.
+priv fn draw_transfers(s: State, p: Palette, mut v: ui.View<Msg>) {
+    if s.transfers.is_empty() { return }
+    let w = tile_w(s.window.w - 2.0 * MARGIN)
+    for row in 0..(s.transfers.len() + COLUMNS - 1) / COLUMNS {
+        v.row_at("transfers", row, ui.Box { gap: TILE_GAP }) { mut v =>
+            for i in row * COLUMNS..(row + 1) * COLUMNS {
+                v.col_at("transfer", i, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 50.0 }, gap: 4.0 }) { mut v =>
+                    if i < s.transfers.len() && s.transfers[i] is .Some(t) { draw_transfer(p, mut v, w, t, s.scale) }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_transfer(p: Palette, mut v: ui.View<Msg>, w: f32, t: Transfer, scale: f32) {
+    line(mut v, "name", t.item.title, 12.0, TEXT, p.text)
+    let part = if t.total is .Some(total) && total > 0 { t.received.to_f32() / total.to_f32() } else { 0.0 }
+    bar(mut v, p, "bar", part, ui.Size { w, h: 8.0 }, scale)
+    v.describe_range(part * 100.0, 0.0, 100.0)
+    line(mut v, "size", progress_words(t.received, t.total), 12.0, TEXT, p.muted)
+}
+
+priv fn draw_tabs(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let area = v.style(ui.Style { pad: ui.Insets { left: MARGIN, top: 4.0, right: MARGIN, bottom: 0.0 } })
+    v.row("tabs", ui.Box { style: area, gap: 20.0, align: .Center, h: .Fixed { pt: 42.0 } }) { mut v =>
+        choice(mut v, p, "saved", "Saved files", .Tab, s.tab is .Saved, .TabChosen { tab: .Saved })
+        choice(mut v, p, "failed", if s.failed.is_empty() { "Failed" } else { "Failed (${s.failed.len()})" }, .Tab, s.tab is .Failed, .TabChosen { tab: .Failed })
+        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
+        match s.tab {
+            .Saved => {
+                draw_pager(s, p, mut v)
+                if !s.saved.is_empty() { button(mut v, p, "folder", "Open folder", .Plain, true, .FolderAsked) }
+            }
+            .Failed => if !s.failed.is_empty() { button(mut v, p, "retry", "Retry failed images", .Primary, s.phase is .Ended, .RetryAsked) }
+        }
+    }
+}
+
+/// Moves between the pages of saved files, and tells about new files that the open page does not show.
+priv fn draw_pager(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let unseen = s.unseen()
+    if s.pages() == 1 && unseen == 0 { return }
+    v.row("pager", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        button(mut v, p, "newest", if unseen > 0 { "$unseen new" } else { "Newest" }, if unseen > 0 { .Primary } else { .Quiet }, true, .NewestAsked)
+        button(mut v, p, "newer", "Newer", .Quiet, s.page > 0, .NewerAsked)
+        let words = v.style(ui.Style { font: ui.Font.aligned(13.0, TEXT, .Center), color: .Some(p.muted) })
+        v.text_box("range", page_words(s), .Hug, .Fixed { pt: 18.9 }, words)
+        button(mut v, p, "older", "Older", .Quiet, s.page + 1 < s.pages(), .OlderAsked)
+    }
+}
+
+/// The open tab's list. Only the rows near the visible area are drawn.
+priv fn draw_list(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let pane = if s.tab is .Saved { s.grid } else { s.failures }
+    v.row("files", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if pane.built().end == 0 { draw_empty(s, p, mut v) } else {
+            draw_rows(pane, mut v, "list", ui.Insets { left: MARGIN, top: 0.0, right: MARGIN - TRACK_W, bottom: 0.0 }) { mut v, row =>
+                if s.tab is .Saved { draw_tiles(s, p, mut v, row) } else { draw_failure(p, mut v, row, s.failed[row]) }
+            }
+        }
+        draw_track(pane, p, mut v)
+    }
+    if pane.slider().is_some() { draw_scrolling(s, pane, mut v) }
+}
+
+/// Lets the wheel, the scroll bar and the keys move the list. This makes the list one more stop of the Tab key,
+/// so it has a name too.
+priv fn draw_scrolling(s: State, pane: Pane, mut v: ui.View<Msg>) {
+    v.describe(0, if s.tab is .Saved { "List of saved files" } else { "List of failed images" })
+    for (key, step) in SCROLL_KEYS { v.on_key(key, ui.Mods {}, .Paged { step }) }
+    let is_dragging = s.drag is .ListBar
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.Scrolled { dy })
+            .Down { button: .Left, .. } => if e.x >= e.rect.w - TRACK_W { .Send(.Dragged { to: pane.offset_at(e.y) }) } else { .Pass }
+            .Move => if is_dragging { .Send(.Dragged { to: pane.offset_at(e.y) }) } else { .Pass }
+            .Up { .. } | .Cancel => if is_dragging { .Send(.DragEnded) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+/// The built rows of a list, moved up as far as it is scrolled.
+///
+/// `View.list` would do the same, but while a person drags the edge of the window, `ui` can draw only a view
+/// without one. The new part of the window would stay empty until the person lets go.
+priv fn draw_rows(pane: Pane, mut v: ui.View<Msg>, key: str, pad: ui.Insets, draw_one: |mut ui.View<Msg>, u64| -> ()) {
+    let rows = pane.built()
+    let all_h = (rows.end - rows.first).to_f32() * pane.row_h
+    let above = pane.offset - rows.first.to_f32() * pane.row_h
+    let area = v.style(ui.Style { pad, clip_children: true })
+    v.col(key, ui.Box { style: area, w: .Fill, h: .Fill }) { mut v =>
+        // The rows are higher than the box around them and end where it ends, so they begin above it.
+        v.row("part", ui.Box { h: .Fixed { pt: all_h - above }, align: .End }) { mut v =>
+            v.col("rows", ui.Box { h: .Fixed { pt: all_h } }) { mut v => for row in rows.first..rows.end { draw_one(mut v, row) } }
+        }
+    }
+}
+
+/// The scroll bar of the row around it. Its slider shows when that row has the keyboard focus.
+priv fn draw_track(pane: Pane, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(slider) = pane.slider() else {
+        v.spacer("track", .Fixed { pt: TRACK_W }, .Fill)
+        return
+    }
+    let list = v.scope_id()
+    v.col("track", ui.Box { w: .Fixed { pt: TRACK_W }, h: .Fill, align: .Center }) { mut v =>
+        v.spacer("above", .Fill, .Fixed { pt: slider.top })
+        let style = v.style(ui.Style { focus_for: list, bg: .Some(ui.Color.over_srgb(p.page, p.blue, 0.5)) })
+        v.rect("slider", ui.Box { style, w: .Fixed { pt: 5.0 }, h: .Fixed { pt: slider.h } })
+    }
+}
+
+/// Takes the list's place and id, so that the window knows the size before the first file arrives.
+priv fn draw_empty(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let text = match s.tab {
+        .Saved => if s.phase.is_active() { "Images appear here as soon as they are saved." } else { "Images that a run saves appear here." }
+        .Failed => "No image failed."
+    }
+    v.col("list", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let style = v.style(ui.Style { font: ui.Font.aligned(13.0, TEXT, .Center), color: .Some(p.muted) })
+        if s.grid.h >= 40.0 { v.text_box("empty", text, .Hug, .Hug, style) }
+    }
+}
+
+/// One row of the grid.
+priv fn draw_tiles(s: State, p: Palette, mut v: ui.View<Msg>, row: u64) {
+    v.row_at("row", row, ui.Box { h: .Fixed { pt: s.grid.row_h }, gap: TILE_GAP, pad: ui.Insets { left: 0.0, top: TILE_GAP, right: 0.0, bottom: 0.0 } }) { mut v =>
+        for i in 0..COLUMNS {
+            if s.file_at(row * COLUMNS + i) is .Some(file) {
+                v.col_at("tile", file, ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v => draw_tile(s, p, mut v, file, s.saved[file - s.first_file]) }
+            } else {
+                v.col_at("gap", i, ui.Box { w: .Fill }) { mut _v => }
+            }
+        }
+    }
+}
+
+priv fn draw_tile(s: State, p: Palette, mut v: ui.View<Msg>, file: u64, f: SavedFile) {
+    let name = f.name
+    let h = s.grid.row_h - CAPTION_H - TILE_GAP
+    // The frame carries the focus ring, because it would cut the button's own.
+    let frame = v.style(ui.Style { focus_for: tile_id(s, file), clip_children: true })
+    v.stack("picture", ui.Box { style: frame, w: .Fill, h: .Fixed { pt: h } }) { mut v =>
+        let ground = v.style(ui.Style { font: HIDDEN, bg: .Some(p.panel), hover_bg: .Some(ui.Color.over_srgb(p.panel, p.text, 0.08)) })
+        v.button_box("open", "Open $name", .Fill, .Fill, ground, .OpenAsked { file })
+        if f.thumb is .Unreadable { v.describe(0, "No preview") }
+        for (key, step) in SCROLL_KEYS { v.on_key(key, ui.Mods {}, .Moved { file, step }) }
+        // The wheel stops at the innermost handler, so the tile passes it to the list itself.
+        v.on_input { move e =>
+            match e.kind {
+                .Focus => .Send(.Focused { file })
+                .Blur => .Send(.Blurred { file })
+                .Move => if s.hold_s < HOLD_S { .Send(.PointerMoved) } else { .Pass }
+                .Wheel { dy, .. } => .Send(.Scrolled { dy })
+                _ => .Pass
+            }
+        }
+        draw_face(p, mut v, ui.Size { w: h / 0.75, h }, f)
+    }
+    v.row("caption", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+            line(mut v, "name", name, 12.0, TEXT, p.text)
+            line(mut v, "size", size_words(f.bytes), 12.0, TEXT, p.muted)
+        }
+        symbol_button(mut v, p, "show", "Show $name in its folder", "\u{e838}", .ShowAsked { file })
+    }
+}
+
+/// What a tile shows of its file: the picture, or that there is no preview.
+priv fn draw_face(p: Palette, mut v: ui.View<Msg>, size: ui.Size, f: SavedFile) {
+    match f.thumb {
+        .Shown { image } => {
+            v.image("image", size, image)
+            v.decorative()
+        }
+        .Unreadable => centered(mut v, "face") { mut v =>
+            symbol(mut v, "sign", "\u{e91b}", 24.0, p.muted)
+            let word = ink(mut v, 12.0, TEXT, p.muted)
+            v.text("words", "No preview", word)
+        }
+        .Unloaded | .Loading => {}
+    }
+}
+
+priv fn draw_failure(p: Palette, mut v: ui.View<Msg>, row: u64, f: FailedFile) {
+    v.row_at("failure", row, ui.Box { h: .Fixed { pt: FAILURE_ROW_H }, gap: 12.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            line(mut v, "link", f.item.link, 13.0, TEXT, p.text)
+            line(mut v, "reason", f.reason, 13.0, TEXT, p.danger)
+        }
+    }
+}

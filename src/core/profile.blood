@@ -1,0 +1,79 @@
+/// Colour profiles (ICC). A file says with one how its colours are meant, and a converted file needs the same one
+/// to look the same. Blood's `image` package neither reads nor writes them.
+namespace imgdl
+
+/// The profile in a WebP or AVIF file, or nothing. Only a profile for red, green and blue fits the pixels.
+pub fn color_profile(file: [u8]) -> Vec<u8> {
+    let found = if ending_of_bytes(file[..std.num.min(file.len(), HEAD_BYTES)]) == .Some("webp") {
+        webp_chunk(file, "ICCP") ?? []
+    } else {
+        avif_profile(file)
+    }
+    if has_text(found, 16, "RGB ") { found } else { [] }
+}
+
+/// Whether a WebP file is an animation.
+pub fn is_moving_webp(file: [u8]) -> bool { ending_of_bytes(file[..std.num.min(file.len(), HEAD_BYTES)]) == .Some("webp") && webp_chunk(file, "ANIM").is_some() }
+
+/// The first chunk of a WebP file with this name. Each one has a name of 4 letters, a size, and its bytes up to
+/// an even place.
+priv fn webp_chunk(file: [u8], name: str) -> Option<Vec<u8>> {
+    let at: u64 = 12
+    while at + 8 <= file.len() {
+        let len = file[at + 4].to_u64() | file[at + 5].to_u64() << 8 | file[at + 6].to_u64() << 16 | file[at + 7].to_u64() << 24
+        if at + 8 + len > file.len() { return .None }
+        if has_text(file, at, name) { return .Some(owned(file[at + 8..at + 8 + len])) }
+        at += 8 + len + len % 2
+    }
+    .None
+}
+
+/// Puts a profile into a PNG file, behind its first chunk, which always takes 33 bytes with the mark of the file.
+pub fn with_png_profile(move png: Vec<u8>, profile: [u8]) -> Vec<u8> {
+    if profile.is_empty() || png.len() < 33 { return png }
+    // The name of the profile, and 0 for the only way to pack it.
+    let chunk: Vec<u8> = std.bytes.of_str("iCCPicc")
+    chunk.push_bytes([0u8, 0])
+    chunk.push_bytes(std.compress.deflate.deflate_zlib(profile))
+    let out: Vec<u8> = Vec.with_capacity(png.len() + chunk.len() + 8)
+    out.push_bytes(png[..33])
+    push_big_endian(mut out, (chunk.len() - 4).to_u32())
+    out.push_bytes(chunk)
+    push_big_endian(mut out, std.hash.crc32(chunk))
+    out.push_bytes(png[33..])
+    out
+}
+
+/// Bytes of a profile that fit in one segment of a JPEG file.
+priv const SEGMENT: u64 = 65_519
+
+/// Puts a profile into a JPEG file, behind the segment that opens it.
+pub fn with_jpeg_profile(move jpeg: Vec<u8>, profile: [u8]) -> Vec<u8> {
+    let parts = (profile.len() + SEGMENT - 1) / SEGMENT
+    if parts == 0 || parts > 255 || jpeg.len() < 6 { return jpeg }
+    let has_opening = jpeg[2] == 0xff && jpeg[3] == 0xe0
+    let from: u64 = if has_opening { 4 + (jpeg[4].to_u64() << 8 | jpeg[5].to_u64()) } else { 2 }
+    if from > jpeg.len() { return jpeg }
+    let out: Vec<u8> = Vec.with_capacity(jpeg.len() + profile.len() + parts * 18)
+    out.push_bytes(jpeg[..from])
+    for i in 0..parts {
+        let part = profile[i * SEGMENT..std.num.min((i + 1) * SEGMENT, profile.len())]
+        let len = part.len() + 16
+        out.push_bytes([0xffu8, 0xe2, (len >> 8).to_u8(), (len & 255).to_u8()])
+        out.push_bytes(std.bytes.of_str("ICC_PROFILE"))
+        out.push_bytes([0u8, (i + 1).to_u8(), parts.to_u8()])
+        out.push_bytes(part)
+    }
+    out.push_bytes(jpeg[from..])
+    out
+}
+
+priv fn owned(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn big_endian(file: [u8], at: u64) -> u64 { file[at].to_u64() << 24 | file[at + 1].to_u64() << 16 | file[at + 2].to_u64() << 8 | file[at + 3].to_u64() }
+
+priv fn push_big_endian(mut out: Vec<u8>, n: u32) { for shift in [24u32, 16, 8, 0] { out.push((n >> shift & 255).to_u8()) } }

@@ -1,0 +1,26 @@
+[tools]
+bun = "1.4.4"
+"github:anomalyco/blood" = "0.0.27"
+just = "1.59"
+node = "26"
+uv = "0.13"
+
+[tasks.setup-agent-tools]
+description = "Install the agent skills"
+run = [
+  "claude plugin marketplace add anthropics/claude-plugins-official --scope local",
+  "claude plugin install mattpocock-skills@claude-plugins-official --scope local",
+  "bunx skills add thananon/9arm-skills --skill debug-mantra --skill scrutinize --skill post-mortem --skill management-talk",
+  # Keep this tag equal to the blood version in [tools]. --bypass-audit: skills.sh blocks this skill
+  # (Snyk E004). Reviewed at v0.0.27: no hidden instructions, and its only downloads are Blood itself.
+  # Review the skill again before raising the tag.
+  "bunx skills add https://github.com/anomalyco/blood/tree/v0.0.27/skills/blood --bypass-audit",
+]
+
+[tasks.build]
+description = "Build the app, build/imgdl.exe"
+run = "blood build imgdl.main -o build/imgdl.exe"
+
+[tasks.test]
+description = "Run the tests"
+run = "blood test"

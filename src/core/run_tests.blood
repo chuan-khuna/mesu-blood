@@ -1,0 +1,224 @@
+/// Tests of a whole run with scripted servers, a scripted codec and a disk in memory.
+namespace imgdl
+
+/// Plays the servers. A word in the link says what comes back. Leaves a file in `D:\asked` for each request.
+pub layer Web: http.Client needs { std.sys.Fs } {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let opened: std.sync.Atomic<u32> = std.sync.Atomic.new(0u32)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let link = req.url
+        let id = opened.fetch_add(1, .Relaxed) + 1
+        std.sys.Fs.write("D:\\asked\\$id", std.bytes.of_str(link)) catch { std.sys.IoError { .. } => fail refused(link, .Cancelled) }
+        if link.contains("offline") { fail refused(link, .Connect { detail: "the script says so" }) }
+        let status: u16 = if link.contains("missing") { 404 } else if link.contains("busy") && id == 1 { 503 } else { 200 }
+        let kind: u32 = 9
+        for i in 0..KINDS.len() { if link.contains(KINDS[i]) { kind = i.to_u32() } }
+        let headers = http.ClientHeaders.new()
+        if kind == 0 { headers.append("content-type", "text/html") ?? () }
+        if kind == 3 { headers.append("content-length", "100") ?? () }
+        http.OpenedResponse.new(status, headers, http.BodyHandle.mint(cap, id * 10 + kind, 1))
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let _ = max_bytes
+        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else { fail refused("", .Cancelled) }
+        let kind = slot % 10
+        let data: Vec<u8> = match kind {
+            0 => std.bytes.of_str("<!doctype html>")
+            1 => std.bytes.of_str("RIFF1234WEBPVP8 ")
+            2 => std.bytes.of_str("RIFF1234WEBPodd ")
+            _ => [0xff, 0xd8, 0xff, 0xe0]
+        }
+        http.ClientBodyChunk { data, done: kind != 4 }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { let _ = http.BodyHandle.unpack(cap, move handle) }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        [.Err(refused(r.url, .Cancelled)) for r in reqs]
+    }
+}
+
+priv const KINDS: [str; 5] = ["page", "webp", "strange", "cut", "endless"]
+
+priv fn refused(url: str, move kind: http.RequestError) -> http.ClientError { .Request { method: .Get, url: url.clone(), kind } }
+/// Plays the codecs, which know every WebP file but the odd one.
+pub layer Pictures.Script: Pictures needs { std.sys.Fs } {
+    fn small(path: str, size: PixelSize) -> Vec<u8> fails { NoPicture } {
+        if path.ends_with(".jpg") { fail NoPicture {} }
+        Vec.filled(size.w.to_u64() * size.h.to_u64() * 4, 0u8)
+    }
+    fn convert(from_path: str, to_path: str, format: Format) fails { NoPicture } {
+        try {
+            if std.sys.Fs.read_text(from_path)?.contains("odd") { fail NoPicture {} }
+            std.sys.Fs.write(to_path, [1u8, 2, 3, 4])?
+        } catch { _ => fail NoPicture {} }
+    }
+}
+
+priv struct Seen {
+    events: Vec<Event> = []
+    /// Files on the disk after the run.
+    files: Vec<str> = []
+    /// Requests to the servers.
+    asked: u64 = 0
+}
+
+priv fn Seen.last(s: Seen) -> Event { s.events[s.events.len() - 1].clone() }
+
+priv fn Seen.ends(s: Seen) -> u64 {
+    let n: u64 = 0
+    for e in s.events { if e is .RunEnded(_) { n += 1 } }
+    n
+}
+
+priv fn Seen.reasons(s: Seen) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.events { if e is .FileFailed { failed } { out.push(failed.reason.clone()) } }
+    out
+}
+
+/// Runs a job until the run returns. Asks for `retries` retries when it has ended.
+priv fn play(links: Vec<str>, convert: Convert = .Keep, retries: u64 = 0) -> Seen needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("D:\\asked")?
+    let seen = Seen {}
+    let commands = std.sync.Channel.new<Command>(0)
+    let events = std.sync.Channel.new<Event>(0)
+    let job = Job { links: links.clone(), downloads: "D:\\app\\downloads", choices: Choices { convert } }
+    scope {
+        let runner = fork {
+            run(job, commands, events)
+            std.sync.Channel.close(events)
+        }
+        loop {
+            let e = events.recv() catch { std.sync.ChannelClosed {} => break }
+            // An endless download ends only by a stop.
+            if e is .FileStarted { item, .. } && item.link.contains("endless") { let _ = commands.send(.Stop) }
+            let is_end = e is .RunEnded(_)
+            seen.events.push(e)
+            if is_end { let _ = commands.send(if seen.ends() <= retries { .RetryFailed } else { .Stop }) }
+        }
+        std.tasks.Task.join_ok(move runner)
+    }
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move events)
+    for d in std.sys.Fs.list(job.downloads)? {
+        for f in std.sys.Fs.list(in_folder(job.downloads, d.name))? { seen.files.push(f.name.clone()) }
+    }
+    seen.asked = std.sys.Fs.list("D:\\asked")?.len()
+    seen.files.sort()
+    seen
+}
+
+test "a run saves each image under its own name, in a folder with the date and time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script } {
+                let seen = play(["https://a.com/1.jpg", "https://a.com/x/1.jpg", "https://a.com/2"])?
+                assert seen.files == ["1-2.jpg", "1.jpg", "2.jpg"]
+                let .FolderMade { folder } = seen.events[0] else { assert false; return }
+                let name = folder[folder.rfind("\\") ?? 0..]
+                assert name.len() == 16 && name.byte(5) == '-' && name.byte(8) == '-' && name.byte(11) == '-'
+                assert seen.last() == Event.RunEnded(.Finished)
+            }
+        }
+    }
+}
+
+test "a second run in the same minute keeps the files of the first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script } {
+                let _ = play(["https://a.com/1.jpg"])?
+                // Both runs are in one folder, or in two when the minute has just changed.
+                assert play(["https://a.com/1.jpg"])?.files.len() == 2
+            }
+        }
+    }
+}
+
+test "images that fail are told with a reason and leave no file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script } {
+                let seen = play(["https://a.com/missing.jpg", "https://a.com/page.jpg", "https://a.com/offline.jpg", "https://a.com/ok.jpg"])?
+                assert seen.files == ["ok.jpg"]
+                let reasons = seen.reasons()
+                assert reasons.len() == 3
+                assert reasons.any { r => r.contains("HTTP 404") }
+                assert reasons.any { r => r.contains("web page") }
+                assert reasons.any { r => r == "The server could not be reached." }
+            }
+        }
+    }
+}
+
+test "a busy server is asked again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script } {
+                let seen = play(["https://a.com/busy.jpg"])?
+                assert seen.files == ["busy.jpg"] && seen.asked == 2
+            }
+        }
+    }
+}
+
+test "a file that never arrives whole is not kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script } {
+                let seen = play(["https://a.com/cut.jpg"])?
+                assert seen.files.is_empty() && seen.asked == 3
+                assert seen.reasons() == ["The connection was lost."]
+            }
+        }
+    }
+}
+
+test "WebP files stay as they are unless the person wants another format" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script } {
+                assert play(["https://a.com/a.webp"])?.files == ["a.webp"]
+                assert play(["https://a.com/b.webp", "https://a.com/c.jpg"], .Jpeg)?.files == ["a.webp", "b.jpg", "c.jpg"]
+                assert play(["https://a.com/d.webp"], .Png)?.files == ["a.webp", "b.jpg", "c.jpg", "d.png"]
+            }
+        }
+    }
+}
+
+test "a file that cannot be converted is kept as it came" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script } {
+                let seen = play(["https://a.com/strange"], .Png)?
+                assert seen.files == ["strange.webp"]
+                assert seen.events.any { e => e is .FileFinished { not_converted, .. } && not_converted }
+            }
+        }
+    }
+}
+
+test "a stop drops what is not complete" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script } {
+                let seen = play(["https://a.com/endless.jpg"])?
+                assert seen.files.is_empty()
+                assert seen.last() == Event.RunEnded(.Stopped)
+            }
+        }
+    }
+}
+
+test "a retry takes only the images that failed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script } {
+                let seen = play(["https://a.com/ok.jpg", "https://a.com/missing.jpg"], .Keep, 1)?
+                assert seen.asked == 3 && seen.ends() == 2
+                assert seen.files == ["ok.jpg"]
+            }
+        }
+    }
+}

@@ -1,0 +1,166 @@
+/// Which kind of image a server sent, and the name of its file.
+namespace imgdl
+
+/// The endings that a saved file can have. Nothing else is written, so a server cannot make this program save
+/// something that Windows would run.
+priv const ENDINGS: [str; 16] = ["jpg", "jpeg", "jfif", "png", "gif", "webp", "avif", "avifs", "bmp", "svg", "ico", "tif", "tiff", "heic", "jxl", "apng"]
+
+/// Whether a saved file can have this ending, which is in small letters.
+pub fn is_image_ending(ending: str) -> bool {
+    for e in ENDINGS { if e == ending { return true } }
+    false
+}
+
+/// Bytes from the start of a file that `ending_of_bytes` wants to see.
+pub const HEAD_BYTES: u64 = 512
+
+/// Two endings of one format, like `jpg` and `jpeg`, have the same one here.
+priv fn format_of(ending: str) -> str {
+    match ending {
+        "jpeg" | "jfif" => "jpg"
+        "tiff" => "tif"
+        "apng" => "png"
+        "avifs" => "avif"
+        _ => ending.clone()
+    }
+}
+
+/// The ending for the format that the first bytes of a file show.
+pub fn ending_of_bytes(head: [u8]) -> Option<str> {
+    if starts(head, 0, [0xff, 0xd8, 0xff]) { return .Some("jpg") }
+    if starts(head, 0, [0x89, 0x50, 0x4e, 0x47]) { return .Some("png") }
+    if has_text(head, 0, "GIF8") { return .Some("gif") }
+    if has_text(head, 0, "RIFF") && has_text(head, 8, "WEBP") { return .Some("webp") }
+    if has_text(head, 4, "ftyp") {
+        if has_text(head, 8, "avif") || has_text(head, 8, "avis") { return .Some("avif") }
+        for brand in ["heic", "heix", "hevc", "heim", "heis"] { if has_text(head, 8, brand) { return .Some("heic") } }
+        // A general brand first, and the real ones behind it.
+        if has_text(head, 8, "mif1") || has_text(head, 8, "msf1") {
+            for at in 4..16 { if has_text(head, at * 4, "avif") { return .Some("avif") } }
+            return .Some("heic")
+        }
+        return .None
+    }
+    if has_text(head, 0, "BM") && head.len() > 14 && head[6] == 0 && head[7] == 0 { return .Some("bmp") }
+    if starts(head, 0, [0x49, 0x49, 0x2a, 0]) || starts(head, 0, [0x4d, 0x4d, 0, 0x2a]) { return .Some("tif") }
+    if starts(head, 0, [0, 0, 1, 0]) { return .Some("ico") }
+    if starts(head, 0, [0xff, 0x0a]) || starts(head, 0, [0, 0, 0, 0x0c, 0x4a, 0x58, 0x4c, 0x20]) { return .Some("jxl") }
+    .None
+}
+
+priv fn starts(head: [u8], at: u64, mark: [u8]) -> bool { head.len() >= at + mark.len() && head[at..at + mark.len()] == mark }
+
+priv fn has_text(head: [u8], at: u64, mark: str) -> bool { starts(head, at, std.bytes.of_str(mark)) }
+
+/// Whether the text at the start of a file is that of an SVG drawing.
+priv fn is_svg(head: [u8]) -> bool {
+    let text = ""
+    for b in head { if b < 128 && b > 0 { text.push_char(std.text.Char(b.to_u32())) } }
+    let text = std.text.ascii_lower_str(text.trim())
+    text.starts_with("<svg") || (text.starts_with("<?xml") || text.starts_with("<!")) && text.contains("<svg")
+}
+
+/// The ending for a file from `link` that starts with `head`, or a sentence that says why it is no image. The
+/// bytes count most, because servers often send another format than the link names.
+pub fn judge_image(link: str, content_type: str, head: [u8]) -> Result<str, str> {
+    let named = ending_of_link(link)
+    let found = ending_of_bytes(head) ?? (if is_svg(head) { "svg" } else { "" })
+    if !found.is_empty() { return .Ok(if format_of(named) == found { named } else { found }) }
+    let kind = std.text.ascii_lower_str(content_type)
+    if kind.starts_with("text/html") { return .Err("The server sent a web page instead of an image.") }
+    // A format that these rules do not know, which both the server and the link call an image.
+    if kind.starts_with("image/") && !named.is_empty() { return .Ok(named) }
+    .Err("The server sent something that is not an image.")
+}
+
+/// The ending in a link when it is one of an image, in small letters, or an empty text.
+priv fn ending_of_link(link: str) -> str {
+    let (_, ending) = split_name(file_part(link))
+    ending
+}
+
+/// Splits `photo.JPG` into `photo` and `jpg`. A name without the ending of an image stays whole.
+priv fn split_name(name: str) -> (str, str) {
+    let dot = name.rfind(".") ?? return (name.clone(), "")
+    let ending = std.text.ascii_lower_str(name[dot + 1..].clone())
+    if is_image_ending(ending) { (name[..dot].clone(), ending) } else { (name.clone(), "") }
+}
+
+/// The last part of the path of a link that is not empty, with its escapes read. The name of the server when
+/// there is no path.
+priv fn file_part(link: str) -> str {
+    let from = (link.find("://") ?? 0) + 3
+    let to = link.find_from("?", from) ?? link.len()
+    let parts: Vec<str> = link[from..to].clone().split("/")
+    let last: u64 = 0
+    for i in 0..parts.len() { if !parts[i].is_empty() { last = i } }
+    unescape(parts[last])
+}
+
+/// Reads `%20` and the like. Bytes that make no letters stay as they were written.
+priv fn unescape(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 2 < bytes.len() && hex_value(bytes[i + 1]) is .Some(a) && hex_value(bytes[i + 2]) is .Some(b) {
+            out.push(a << 4 | b)
+            i += 3
+        } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    (try std.text.from_utf8(out)).ok() ?? text.clone()
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// The most letters of a name. Windows allows 255 with the ending.
+priv const MOST_LETTERS: u64 = 120
+
+/// The name for the file of `link`, without an ending, in a form that Windows accepts.
+pub fn stem_of(link: str) -> str {
+    let (stem, _) = split_name(file_part(link))
+    let out = ""
+    let letters: u64 = 0
+    for c in stem.chars() {
+        if letters == MOST_LETTERS { break }
+        letters += 1
+        let is_bad = c < ' ' || c == 127 || c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*'
+        if is_bad { out.push("_") } else { out.push_char(c) }
+    }
+    // Windows drops full stops and spaces at the end. One at the start would hide the file from some programs.
+    let from: u64 = 0
+    let to = out.len()
+    while to > 0 && (out.byte(to - 1) == '.' || out.byte(to - 1) == ' ') { to -= 1 }
+    while from < to && (out.byte(from) == '.' || out.byte(from) == ' ') { from += 1 }
+    let clean: str = out[from..to].clone()
+    if clean.is_empty() { return "image" }
+    if is_reserved(clean) { "_$clean" } else { clean }
+}
+
+/// Names that Windows keeps for devices, with any ending.
+priv fn is_reserved(stem: str) -> bool {
+    let base = std.text.ascii_lower_str(stem[..stem.find(".") ?? stem.len()].clone())
+    match base.trim() {
+        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" => true
+        b => b.len() == 4 && (b.starts_with("com") || b.starts_with("lpt")) && b.byte(3) >= '0' && b.byte(3) <= '9'
+    }
+}
+
+/// `photo.jpg`, or `photo-2.jpg` and so on when the folder has that name already. Records the name in `taken`,
+/// which holds small letters because Windows does not tell them from capitals.
+pub fn claim_name(mut taken: Set<str>, stem: str, ending: str) -> str {
+    let n: u64 = 1
+    loop {
+        let name = if n == 1 { "$stem.$ending" } else { "$stem-$n.$ending" }
+        if taken.insert(std.text.lower(name)) { return name }
+        n += 1
+    }
+}

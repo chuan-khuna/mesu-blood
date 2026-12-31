@@ -1,0 +1,324 @@
+/// Downloads the images of a list. It knows nothing about the window: commands come in on one channel, and
+/// messages go out on another.
+namespace imgdl
+
+/// What a run needs to start.
+@derive(Eq)
+pub struct Job {
+    /// From `Links.links`.
+    pub links: Vec<str>
+    /// The folder `downloads`. Each run makes a folder of its own in it.
+    pub downloads: str
+    pub choices: Choices = Choices {}
+}
+
+/// What the window asks of a run that has started.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    Stop
+    /// Try the failed images again. A run that ended with failed images waits for this until it receives `Stop`
+    /// or the command channel closes.
+    RetryFailed
+}
+
+/// One image of the list.
+@derive(Eq)
+pub struct Item {
+    /// The place of its link in `Job.links`.
+    pub number: u64
+    pub link: str
+    /// What to show before the file has its own name.
+    pub title: str
+}
+
+@derive(Eq)
+pub struct FailedFile {
+    pub item: Item
+    /// One sentence for the person.
+    pub reason: str
+}
+
+@derive(Eq)
+pub enum Outcome {
+    Finished
+    /// `Command.Stop` arrived.
+    Stopped
+    /// The run could not begin. `detail` is one sentence.
+    Broken { detail: str }
+}
+
+/// What a run reports, in the order it happens. Files download together, so their messages mix. The number of
+/// the item tells them apart.
+@derive(Eq)
+pub enum Event {
+    /// The folder of this run exists now.
+    FolderMade { folder: str }
+    FileStarted { item: Item, total: Option<u64> }
+    BytesReceived { number: u64, received: u64, total: Option<u64> }
+    /// `not_converted` tells that the file should have another format, and that Windows could not make it.
+    FileFinished { item: Item, path: str, bytes: u64, not_converted: bool }
+    FileFailed { failed: FailedFile }
+    /// Comes once more after each `Command.RetryFailed`.
+    RunEnded { outcome: Outcome }
+}
+
+/// How often a request that may work later is sent again.
+priv const RETRIES: u64 = 2
+priv const CHUNK: u64 = 64 * 1024
+priv const SECOND: i64 = 1_000_000_000
+/// The longest time for which a stop goes unread while a download waits to try again.
+priv const NAP: std.time.Duration = std.time.millis(100)
+
+/// The window's side of a run.
+priv shareable service Front {
+    fn report(move event: Event);
+    /// Reports a number that a later report replaces, so it is dropped when the window is busy.
+    fn report_progress(move event: Event);
+    fn is_stopped() -> bool;
+    /// Waits for `Command.RetryFailed`. Answers `false` when it cannot come any more.
+    fn waits_for_retry() -> bool;
+}
+
+@derive(Copy)
+priv struct Orders {
+    stop: bool = false
+    retry: bool = false
+}
+
+priv fn Orders.follow(mut o: Orders, command: Command) {
+    match command {
+        .Stop => o.stop = true
+        .RetryFailed => o.retry = true
+    }
+}
+
+priv layer LiveFront(commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>): Front {
+    let orders: std.sync.Shared<std.sync.Mutex<Orders>> = std.sync.Shared.new_mutex<Orders>(Orders {})
+
+    fn report(move event: Event) { let _ = events.send(move event) }
+    fn report_progress(move event: Event) { let _ = events.try_send(move event) }
+    fn is_stopped() -> bool {
+        std.sync.Shared.with_mutex(orders) { mut o =>
+            while commands.try_recv() is .Ok(c) { o.follow(c) }
+            if std.tasks.scope_cancelled() { o.stop = true }
+            o.stop
+        }
+    }
+    fn waits_for_retry() -> bool {
+        while true {
+            let (stop, retry) = std.sync.Shared.with_mutex(orders) { mut o => (o.stop, std.mem.replace(mut o.retry, false)) }
+            if stop { return false }
+            if retry { return true }
+            let command = commands.recv() ?? .Stop
+            std.sync.Shared.with_mutex(orders) { mut o => o.follow(command) }
+        }
+        false
+    }
+}
+
+/// How one download ended.
+priv enum Ending {
+    Saved
+    Failed { reason: str }
+    Interrupted
+}
+
+/// How one request ended.
+priv enum Attempt {
+    /// The file with `ending` holds everything.
+    Complete { ending: str, bytes: u64 }
+    /// The same request may work later.
+    Lost { reason: str }
+    Refused { reason: str }
+    Interrupted
+}
+
+/// Downloads every image of `job`. The caller must keep receiving events, because a full channel makes the run
+/// wait. Close `commands` when there is nothing left to ask.
+pub fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>) needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    provide { LiveFront(commands, events) } { go(job) }
+}
+
+priv fn go(job: Job) needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Front } {
+    let folder = in_folder(job.downloads, folder_name(std.sys.Clock.wall()))
+    let taken: Set<str> = Set.new()
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        // Two runs in one minute share a folder.
+        for e in std.sys.Fs.list(folder)? { taken.insert(std.text.lower(e.name)) }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            Front.report(.RunEnded(.Broken("The folder $folder could not be made: ${kind.message()}.")))
+            return
+        }
+    }
+    Front.report(.FolderMade(folder.clone()))
+    let left: Vec<Item> = []
+    for i in 0..job.links.len() {
+        left.push(Item { number: i, link: job.links[i].clone(), title: stem_of(job.links[i]) })
+    }
+    let names = std.sync.Mutex.new(taken)
+    defer { let _ = std.sync.Mutex.into_inner(move names) }
+    loop {
+        let endings = std.tasks.for_n_bounded(left.len(), job.choices.at_once) { i =>
+            let ending = download(folder, left[i], job.choices, names)
+            if ending is .Failed { reason } {
+                Front.report(.FileFailed(FailedFile { item: left[i].clone(), reason: reason.clone() }))
+            }
+            ending
+        }
+        let failed: Vec<Item> = []
+        for i in 0..left.len() { if endings[i] is .Failed(_) { failed.push(left[i].clone()) } }
+        let is_stopped = Front.is_stopped()
+        Front.report(.RunEnded(if is_stopped { .Stopped } else { .Finished }))
+        if is_stopped || failed.is_empty() || !Front.waits_for_retry() { return }
+        left = failed
+    }
+}
+
+/// The name for the folder of a run that starts now, such as `2026-12-31-1619`, in local time.
+priv fn folder_name(now: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let offset = (try std.sys.Clock.zone_offset(now)).ok() ?? 0
+    std.time.format_civil(std.time.at_offset(now, offset), "%Y-%m-%d-%H%M")
+}
+
+/// `name` in `folder`. `std.path.join` alone would not know drive letters.
+pub fn in_folder(folder: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), folder, name) }
+
+/// The folder of a file. `std.path.parent` alone would not see a backslash.
+pub fn folder_of(path: str) -> str { (try std.path.parent_in(std.path.host_flavor(), path)).ok() ?? "." }
+
+/// Where `program` saves its files: `downloads` in its own folder.
+pub fn downloads_beside(program: str) -> str { in_folder(folder_of(program), "downloads") }
+
+/// Downloads one image, converts it if the person wants that, and gives it its name.
+priv fn download(folder: str, item: Item, choices: Choices, names: std.sync.Mutex<Set<str>>) -> Ending needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, Front } {
+    // Another program that runs in the same minute has another time here.
+    let part = in_folder(folder, "${item.number}-${std.sys.Clock.wall().ns}.part")
+    let made = "$part.new"
+    defer {
+        remove_quiet(part)
+        remove_quiet(made)
+    }
+    let tries: u64 = 0
+    loop {
+        if Front.is_stopped() { return .Interrupted }
+        match fetch(part, item) {
+            .Interrupted => return .Interrupted
+            .Refused { reason } => return .Failed(reason.clone())
+            .Lost { reason } => {
+                if tries == RETRIES { return .Failed(reason.clone()) }
+                tries += 1
+                rest(tries.to_i64() * SECOND)
+            }
+            .Complete { ending, bytes } => return save(folder, item, choices, names, part, made, ending, bytes)
+        }
+    }
+}
+
+priv fn save(folder: str, item: Item, choices: Choices, names: std.sync.Mutex<Set<str>>, part: str, made: str, got_ending: str, got_bytes: u64) -> Ending needs { Pictures, std.sys.Fs, Front } {
+    let (file, ending, bytes, not_converted): (str, str, u64, bool) = if choices.convert.new_ending(got_ending) is .Some(new) {
+        // The picture that came is better than none, when Windows cannot convert it.
+        try {
+            Pictures.convert(part, made, if choices.convert is .Png { .Png } else { .Jpeg { quality: choices.jpeg_quality } })?
+            (made.clone(), new, std.sys.Fs.stat(made)?.len, false)
+        } catch { NoPicture {} | std.sys.IoError { .. } => (part.clone(), got_ending.clone(), got_bytes, true) }
+    } else { (part.clone(), got_ending.clone(), got_bytes, false) }
+    let name = names.with { mut taken => claim_name(mut taken, stem_of(item.link), ending) }
+    let path = in_folder(folder, name)
+    try { std.sys.Fs.rename(file, path)? } catch {
+        std.sys.IoError { kind, .. } => return .Failed("The finished file could not be given its name: ${kind.message()}.")
+    }
+    Front.report(.FileFinished { item: item.clone(), path, bytes, not_converted })
+    .Saved
+}
+
+/// Waits before the next try, unless the run stops.
+priv fn rest(ns: i64) needs { std.sys.Clock, Front } {
+    let until = std.sys.Clock.wall().ns + ns
+    while !Front.is_stopped() && std.sys.Clock.wall().ns < until { std.sys.Clock.sleep(NAP) }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// Sends one request and writes its body to `part`.
+priv fn fetch(part: str, item: Item) -> Attempt needs { http.Client, std.sys.Fs, Front } {
+    let .Ok(request) = try image_request(item.link) else { return .Refused("The link is not a web address that can be used.") }
+    let opened = try { http.Client.open(request)? } catch { e => return lost_or_refused(e) }
+    let (status, headers, body) = opened.into_parts()
+    defer body.close_quiet()
+    if status != 200 {
+        let reason = status_words(status)
+        return if status == 408 || status == 429 || status >= 500 { .Lost(reason) } else { .Refused(reason) }
+    }
+    let content_type = headers.get("content-type") ?? ""
+    let total = (try std.num.parse_u64(headers.get("content-length") ?? "")).ok()
+    Front.report(.FileStarted { item: item.clone(), total })
+    try { receive(mut body, part, item, content_type, total)? } catch {
+        std.sys.IoError { kind, .. } => .Refused("The file could not be written: ${kind.message()}.")
+        e => lost_or_refused(e)
+    }
+}
+
+/// A large image may take any time, but a silent server may not, because a stop waits for it.
+priv const TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 20_000, total_ms: 0, idle_ms: 15_000 }
+
+priv fn image_request(link: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.get(link)
+        .with_timeout(TIMEOUT)
+        .with_max_response_bytes(std.u64.MAX)
+        .with_header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ImageDownloader/0.1")?
+        .with_header("Accept", "image/*, */*;q=0.8")?
+}
+
+priv fn receive(mut body: http.BodyHandle, part: str, item: Item, content_type: str, total: Option<u64>) -> Attempt needs { http.Client, std.sys.Fs, Front } fails { http.ClientError, std.sys.IoError } {
+    let file = std.sys.Fs.open(part, .Truncate)?
+    defer std.sys.Fs.close_quiet(file)
+    let head: Vec<u8> = []
+    let received: u64 = 0
+    loop {
+        if Front.is_stopped() { return .Interrupted }
+        let chunk = http.Client.read_body(mut body, CHUNK)?
+        if head.len() < HEAD_BYTES {
+            head.push_bytes(chunk.data[..std.num.min(chunk.data.len(), HEAD_BYTES - head.len())])
+            // A large file that is no image need not arrive.
+            if head.len() >= HEAD_BYTES && judge_image(item.link, content_type, head) is .Err(reason) { return .Refused(reason.clone()) }
+        }
+        std.sys.Fs.write_all(file, chunk.data)?
+        received += chunk.data.len()
+        Front.report_progress(.BytesReceived { number: item.number, received, total })
+        if chunk.done { break }
+    }
+    if received == 0 { return .Refused("The server sent an empty file.") }
+    if total is .Some(size) && received < size { return .Lost("The connection was lost.") }
+    match judge_image(item.link, content_type, head) {
+        .Ok(ending) => .Complete { ending: ending.clone(), bytes: received }
+        .Err(reason) => .Refused(reason.clone())
+    }
+}
+
+/// What a failed request means for the person.
+priv fn lost_or_refused(e: http.ClientError) -> Attempt {
+    let .Request { kind, .. } = e else { return .Refused("The server sent an answer that is not valid.") }
+    match kind {
+        .InvalidUrl { .. } | .InvalidHeader { .. } | .BadRedirect { .. } => .Refused("The link is not a web address that can be used.")
+        .TooManyRedirects { .. } | .Downgrade { .. } => .Refused("The server sent the request in circles, or from https to http.")
+        .Tls { kind, .. } => .Refused(match kind {
+            .BadCert | .UnknownCa | .HostnameMismatch | .Expired => "The certificate of the server is not valid."
+            _ => "A safe connection is not possible. The server may be too old for TLS 1.3."
+        })
+        .Dns { .. } => .Lost("There is no server with this name, or the internet connection is down.")
+        .Connect { .. } => .Lost("The server could not be reached.")
+        .Timeout { .. } => .Lost("The server did not answer in time.")
+        _ => .Lost("The connection was lost.")
+    }
+}
+
+priv fn status_words(status: u16) -> str {
+    match status {
+        401 | 403 => "The server does not allow this download (HTTP $status)."
+        404 | 410 => "The server does not have this image (HTTP $status)."
+        429 => "The server gets too many requests (HTTP 429)."
+        _ => "The server answered HTTP $status."
+    }
+}

@@ -1,0 +1,30 @@
+namespace imgdl
+
+test "a list keeps each link once and counts the other lines" {
+    let l = Links.read(["https://a.com/1.jpg", "", "  hello ", " HTTP://b.com/2.png\t", "https://a.com/1.jpg", "https://a.com/1.jpg#top"])
+    assert l.links == ["https://a.com/1.jpg", "http://b.com/2.png"]
+    assert l.bad == 1
+    assert l.repeated == 2
+}
+
+test "a link is made ready for a request" {
+    assert read_link("https://a.com/my cat.jpg?x=1 2") == .Some("https://a.com/my%20cat.jpg?x=1%202")
+    assert read_link("https://a.com/%20แมว.jpg") == .Some("https://a.com/%20%E0%B9%81%E0%B8%A1%E0%B8%A7.jpg")
+    assert read_link("https://a.com?id=3") == .Some("https://a.com?id=3")
+    assert read_link("https://แมว.com/a") == .Some("https://แมว.com/a")
+}
+
+test "other texts are no links" {
+    for text in ["", "a.com/1.jpg", "ftp://a.com/1.jpg", "https://", "https:///1.jpg", "https://a b.com/1.jpg", "file:///C:/a.jpg", "แมวแมวแมว"] {
+        assert read_link(text).is_none()
+    }
+}
+
+test "a text file may be UTF-8 or UTF-16" {
+    assert decode_text(std.bytes.of_str("abc")) == .Some("abc")
+    assert decode_text([0xefu8, 0xbb, 0xbf, 97, 98]) == .Some("ab")
+    assert decode_text([0xffu8, 0xfe, 97, 0, 10, 0, 0x3d, 0xd8, 0, 0xde]) == .Some("a\n\u{1f600}")
+    assert decode_text([0xfeu8, 0xff, 0, 97]) == .Some("a")
+    assert decode_text([97u8, 0, 98]).is_none()
+    assert decode_text([0xffu8, 0xd8, 0xff, 0xe0]).is_none()
+}

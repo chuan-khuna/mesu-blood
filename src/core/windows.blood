@@ -1,0 +1,138 @@
+/// Functions of Windows that this program calls itself, for what no Blood package does: a dialog that does
+/// not stop the window, opening a file, and reading the image formats that Blood's `image` package does not know, above all AVIF.
+///
+/// Windows offers its image codecs (WIC) as objects, and `windowscodecs.dll` has a plain function for each
+/// method. An object is a number here, and 0 is none.
+namespace imgdl
+
+pub shareable extern service WindowsC {
+    fn start_com(reserved: u64, mode: u32) -> i32 = "CoInitializeEx"
+    fn end_com() = "CoUninitialize"
+    /// Lets go of an object and sets it to 0.
+    fn release(mut thing: u64) = "IUnknown_AtomicRelease"
+
+    fn new_factory(version: u32, mut factory: u64) -> i32 = "WICCreateImagingFactory_Proxy"
+    /// Copies the bytes. Answers 0 when there is no memory for them.
+    fn new_stream(@ptr bytes: [u8], len: u32) -> u64 = "SHCreateMemStream"
+    fn open_stream(factory: u64, stream: u64, vendor: u64, options: u32, mut decoder: u64) -> i32 = "IWICImagingFactory_CreateDecoderFromStream_Proxy"
+    fn count_frames(decoder: u64, mut count: u32) -> i32 = "IWICBitmapDecoder_GetFrameCount_Proxy"
+    fn first_frame(decoder: u64, number: u32, mut frame: u64) -> i32 = "IWICBitmapDecoder_GetFrame_Proxy"
+    fn convert(@ptr format: [u8], frame: u64, mut converted: u64) -> i32 = "WICConvertBitmapSource"
+    fn size(frame: u64, mut w: u32, mut h: u32) -> i32 = "IWICBitmapSource_GetSize_Proxy"
+    fn copy_pixels(frame: u64, part: u64, stride: u32, len: u32, @ptr mut out: [u8]) -> i32 = "IWICBitmapSource_CopyPixels_Proxy"
+
+    /// Shows the dialog and waits for the person. Answers 0 when they cancelled or something went wrong, and only
+    /// then `dialog_problem` is above 0 for the second.
+    fn open_dialog(mut dialog: OpenDialog) -> i32 = "GetOpenFileNameW"
+    fn dialog_problem() -> u32 = "CommDlgExtendedError"
+    fn allocate(flags: u32, len: u64) -> u64 = "GlobalAlloc"
+    /// Answers 0.
+    fn free(memory: u64) -> u64 = "GlobalFree"
+    fn copy_in(memory: u64, @ptr from: [u16], len: u64) = "RtlMoveMemory"
+    fn copy_out(@ptr mut to: [u16], memory: u64, len: u64) = "RtlCopyMemory"
+
+    fn find_item(@ptr path: [u16], context: u64, mut item: u64, asked: u32, attributes: u64) -> i32 = "SHParseDisplayName"
+    fn show_item(item: u64, count: u32, others: u64, flags: u32) -> i32 = "SHOpenFolderAndSelectItems"
+    fn free_item(item: u64) = "ILFree"
+
+    /// Answers a number above 32 when it worked.
+    fn shell_execute(window: u64, @ptr verb: [u16], @ptr file: [u16], arguments: u64, folder: u64, show: i32) -> i64 = "ShellExecuteW"
+}
+
+/// `OPENFILENAMEW`. A pointer is a number here, to memory from `allocate`.
+@repr(C)
+pub struct OpenDialog {
+    len: u32 = 152
+    owner: u64 = 0
+    program: u64 = 0
+    filter: u64 = 0
+    own_filter: u64 = 0
+    own_filter_len: u32 = 0
+    filter_number: u32 = 1
+    file: u64 = 0
+    file_len: u32 = 0
+    file_title: u64 = 0
+    file_title_len: u32 = 0
+    folder: u64 = 0
+    title: u64 = 0
+    flags: u32 = 0
+    name_at: u16 = 0
+    ending_at: u16 = 0
+    ending: u64 = 0
+    hook_data: u64 = 0
+    hook: u64 = 0
+    template: u64 = 0
+    reserved: u64 = 0
+    reserved_too: u32 = 0
+    more_flags: u32 = 0
+}
+
+/// The first picture of a file, as Windows decodes it.
+pub struct WindowsPicture {
+    pub image: image.Image
+    /// Pictures in the file. An animation has more than one.
+    pub frames: u32
+}
+
+/// The objects behind one picture.
+priv struct Objects {
+    factory: u64 = 0
+    stream: u64 = 0
+    decoder: u64 = 0
+    frame: u64 = 0
+    converted: u64 = 0
+}
+
+priv const WIC_VERSION: u32 = 0x236
+/// `GUID_WICPixelFormat32bppRGBA`.
+priv const RGBA: [u8; 16] = [0x2d, 0xad, 0xc7, 0xf5, 0x8d, 0x6a, 0xdd, 0x43, 0xa7, 0xa8, 0xa2, 0x99, 0x35, 0x26, 0x1a, 0xe9]
+
+/// Reads the picture in the bytes of a file with the codecs that this Windows has.
+pub fn read_with_windows(file: [u8]) -> WindowsPicture needs { WindowsC } fails { NoPicture } {
+    let picture = decode_once(file)?
+    // Windows does not tell which parts of an AVIF picture are transparent.
+    if avif_of_opacity(file) is .Some(other) {
+        let opacity = decode_once(other)?.image
+        if opacity.w != picture.image.w || opacity.h != picture.image.h { fail NoPicture {} }
+        for i in 0..opacity.pixels.len() / 4 { picture.image.pixels[i * 4 + 3] = opacity.pixels[i * 4] }
+    }
+    picture
+}
+
+priv fn decode_once(file: [u8]) -> WindowsPicture needs { WindowsC } fails { NoPicture } {
+    if WindowsC.start_com(0, 0) < 0 { fail NoPicture {} }
+    let o = Objects {}
+    let read = try read_objects(mut o, file)
+    if o.converted != 0 { WindowsC.release(mut o.converted) }
+    if o.frame != 0 { WindowsC.release(mut o.frame) }
+    if o.decoder != 0 { WindowsC.release(mut o.decoder) }
+    if o.stream != 0 { WindowsC.release(mut o.stream) }
+    if o.factory != 0 { WindowsC.release(mut o.factory) }
+    WindowsC.end_com()
+    match move read {
+        .Ok(picture) => picture
+        .Err(e) => fail e
+    }
+}
+
+priv fn read_objects(mut o: Objects, file: [u8]) -> WindowsPicture needs { WindowsC } fails { NoPicture } {
+    if file.len() > std.u32.MAX.to_u64() { fail NoPicture {} }
+    check(WindowsC.new_factory(WIC_VERSION, mut o.factory))?
+    o.stream = WindowsC.new_stream(file, file.len().to_u32())
+    if o.stream == 0 { fail NoPicture {} }
+    check(WindowsC.open_stream(o.factory, o.stream, 0, 0, mut o.decoder))?
+    let frames: u32 = 0
+    check(WindowsC.count_frames(o.decoder, mut frames))?
+    check(WindowsC.first_frame(o.decoder, 0, mut o.frame))?
+    check(WindowsC.convert(RGBA, o.frame, mut o.converted))?
+    let w: u32 = 0
+    let h: u32 = 0
+    check(WindowsC.size(o.converted, mut w, mut h))?
+    if w == 0 || h == 0 || w.to_u64() * h.to_u64() > image.MAX_RASTER_PIXELS { fail NoPicture {} }
+    let pixels: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    check(WindowsC.copy_pixels(o.converted, 0, w * 4, w * h * 4, mut pixels))?
+    WindowsPicture { image: image.Image { w, h, pixels }, frames }
+}
+
+/// Windows answers below 0 when something went wrong.
+priv fn check(answer: i32) fails { NoPicture } { if answer < 0 { fail NoPicture {} } }

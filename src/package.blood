@@ -1,0 +1,28 @@
+/// The image downloader, a Windows desktop window. All of it is Blood: `ffi` names functions that Windows itself
+/// brings, see `core/windows.blood`.
+Package {
+    name: "imgdl"
+    version: "0.1.0"
+    entry: "imgdl.main"
+    windows: Windows { icon: "assets/imgdl.ico", product: "Image downloader", description: "Image downloader" }
+    ffi: Ffi {
+        symbols: [
+            "CoInitializeEx", "CoUninitialize", "CommDlgExtendedError", "GetOpenFileNameW", "GlobalAlloc", "GlobalFree", "ILFree",
+            "IUnknown_AtomicRelease", "IWIC*", "RtlCopyMemory", "RtlMoveMemory", "SHCreateMemStream", "SHOpenFolderAndSelectItems", "SHParseDisplayName",
+            "ShellExecuteW", "WIC*", "blood_win_hwnd_for_host", "blood_win_set_titlebar",
+        ]
+        windows: Link {
+            libs: ["comdlg32", "kernel32", "ole32", "shell32", "shlwapi", "windowscodecs"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

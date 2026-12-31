@@ -1,0 +1,248 @@
+/// Opens the window, and joins it to the run and to the tasks that may wait.
+///
+/// The window's thread owns the state. It sends work to three kinds of tasks and never waits for them: one runs
+/// the downloads, one asks Windows and the disk, and two make small pictures.
+namespace imgdl
+
+/// What performs a run. A test may put a scripted run in its place.
+pub service Engine {
+    /// Like `imgdl.run`.
+    fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>)
+}
+
+pub layer Engine.Real: Engine needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn run(job: Job, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>) { imgdl.run(job, commands, events) }
+}
+
+/// What a task tells the window's thread. Each `Ask` that goes to a task has one `Note` as its answer.
+priv enum Note {
+    RunReturned
+    Say { msg: Msg }
+    Small { file: u64, size: PixelSize, pixels: Vec<u8> }
+    /// Done, and there is nothing to show.
+    Done
+}
+
+/// Messages of the run that may wait before the run does.
+priv const EVENT_ROOM: u64 = 1024
+/// Messages of the run to take in before the next frame.
+priv const EVENTS_A_FRAME: u64 = 400
+/// How long the window waits for the person before it looks for messages from the tasks.
+priv const BUSY_WAIT_MS: u64 = 25
+priv const IDLE_WAIT_MS: u64 = 60_000
+/// A text file above this size is no list of links.
+priv const MOST_LIST_BYTES: u64 = 16 * 1024 * 1024
+
+/// Shows the window until the person closes it. A run that still goes on is stopped cleanly first. The settings
+/// file and the downloads are beside `program`.
+pub fn show(program: str) needs { http.Client, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, Desk } {
+    provide { Engine.Real } {
+        let r = ui.app.Runner<ui.app.Main, Msg>.open()
+        defer r.close()
+        r.font(SYMBOLS, "Segoe Fluent Icons")
+        r.font(STRONG, "Cascadia Mono", ui.FACE_SEMIBOLD)
+        serve(mut r, program) { _, _ => [] }
+    }
+}
+
+/// Runs an opened window together with its tasks. Asks `more_input` after each frame for events to put in the
+/// window's queue. A test plays the person there, and the program has none.
+pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |mut ui.app.Runner<ui.app.Main, Msg>, State| -> Vec<ui.engine.HostEvent>) needs { Engine, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, Desk } {
+    let settings_path = settings_beside(program)
+    let jobs = std.sync.Channel.new<Job>(0)
+    let commands = std.sync.Channel.new<Command>(0)
+    let events = std.sync.Channel.new<Event>(EVENT_ROOM)
+    let chores = std.sync.Channel.new<Ask>(0)
+    let pictures = std.sync.Channel.new<Ask>(0)
+    let notes = std.sync.Channel.new<Note>(0)
+    scope {
+        let runner = fork { run_jobs(jobs, commands, events, notes) }
+        let helper = fork { do_chores(chores, notes, settings_path) }
+        let painter_1 = fork { make_pictures(pictures, notes) }
+        let painter_2 = fork { make_pictures(pictures, notes) }
+        drive(mut r, State.new(downloads_beside(program)), jobs, commands, events, chores, pictures, notes, more_input)
+        // The run may still wait for a retry, or for room for its last messages.
+        let _ = commands.send(.Stop)
+        std.sync.Channel.close(commands)
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(chores)
+        std.sync.Channel.close(pictures)
+        loop { let _ = events.recv() catch { std.sync.ChannelClosed {} => break } }
+        std.tasks.Task.join_ok(move runner)
+        std.tasks.Task.join_ok(move helper)
+        std.tasks.Task.join_ok(move painter_1)
+        std.tasks.Task.join_ok(move painter_2)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move pictures)
+    std.sync.Channel.release(move notes)
+}
+
+/// The window's own loop: one frame, then what the tasks said, then the work that this leads to.
+priv fn drive(
+    mut r: ui.app.Runner<ui.app.Main, Msg>,
+    move s: State,
+    jobs: std.sync.Channel<Job>,
+    commands: std.sync.Channel<Command>,
+    events: std.sync.Channel<Event>,
+    chores: std.sync.Channel<Ask>,
+    pictures: std.sync.Channel<Ask>,
+    notes: std.sync.Channel<Note>,
+    more_input: |mut ui.app.Runner<ui.app.Main, Msg>, State| -> Vec<ui.engine.HostEvent>,
+) needs { std.sys.Clock, ui.WindowHost, Desk } {
+    // Asks that have no answer yet.
+    let open_asks: u64 = 0
+    // The run's task returned, but its last messages may still wait.
+    let run_returned = false
+    // The width of the window for which the settings button takes the pointer.
+    let button_for: f32 = 0.0
+    while r.next(mut s, { _, mut sh => shell(mut sh) }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) }) {
+        loop {
+            let .Ok(note) = notes.try_recv() else { break }
+            match move note {
+                .RunReturned => run_returned = true
+                .Say { msg } => {
+                    open_asks -= 1
+                    tell(mut r, mut s, move msg)
+                }
+                .Small { file, size, pixels } => {
+                    open_asks -= 1
+                    let image = ui.ImageId.none()
+                    let _ = r.with_window(ui.app.MAIN) { mut w => image = w.upload_image(pixels, size.w.to_u64(), size.h.to_u64()) }
+                    tell(mut r, mut s, if image.is_none() { .ThumbUnreadable { file } } else { .ThumbReady { file, image } })
+                }
+                .Done => open_asks -= 1
+            }
+        }
+        for _ in 0..EVENTS_A_FRAME {
+            let .Ok(event) = events.try_recv() else { break }
+            tell(mut r, mut s, .Run { event })
+        }
+        if run_returned && events.len() == 0 {
+            run_returned = false
+            tell(mut r, mut s, .RunReturned)
+        }
+        if s.window.w != button_for {
+            button_for = s.window.w
+            Desk.free_title(r.window_handle(ui.app.MAIN), settings_button_place(button_for))
+        }
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        if s.needs_time() && s.now != now { tell(mut r, mut s, .Ticked { now }) }
+        if list_size(mut r) is .Some(at) && (at.w != s.grid.w || at.h != s.grid.h) { tell(mut r, mut s, .ListPlaced { w: at.w, h: at.h }) }
+        for ask in std.mem.take(mut s.asks) {
+            match ask {
+                .Start { job } => {
+                    // What is left was for a run that ended before it could look.
+                    let _ = commands.drain(mut [])
+                    let _ = jobs.send(job.clone())
+                }
+                .Tell { command } => { let _ = commands.send(command) }
+                .Copy { text } => { let _ = ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), text) }
+                .Paste => { if ui.engine.host_clipboard_read(r.window_handle(ui.app.MAIN)) is .Some(text) { tell(mut r, mut s, .Pasted(text)) } }
+                .Release { image } => { let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(image) } }
+                .LoadThumb { .. } => { if pictures.send(ask.clone()).is_ok() { open_asks += 1 } }
+                _ => { if chores.send(ask.clone()).is_ok() { open_asks += 1 } }
+            }
+        }
+        r.set_idle_wait_ms(if s.phase.is_active() || open_asks > 0 || s.needs_time() { BUSY_WAIT_MS } else { IDLE_WAIT_MS })
+        for ev in more_input(mut r, s) {
+            let _ = ui.WindowHost.post_event(r.window_handle(ui.app.MAIN), ev.kind.to_u64(), ev.mods.to_u64(), ev.a.to_i64(), ev.b.to_i64())
+        }
+    }
+}
+
+priv fn shell(mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let size = ui.Size.new(1080.0, 800.0)
+    sh.window_with(ui.app.MAIN, "Image downloader", ui.app.WindowSpec {
+        kind: .Standard { initial_size: size, min: .Some(ui.Size.new(640.0, 520.0)), toolbar: .Unified {} }
+        theme: .Dark
+    })
+    sh.on_close(.CloseAsked)
+    sh.on_change { info => .Resized { window: ui.Size { w: info.w, h: info.h }, scale: info.scale } }
+}
+
+priv fn tell(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, move msg: Msg) needs { ui.WindowHost } {
+    let _ = r.send(mut s, ui.app.MAIN, move msg, { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) })
+    r.wake_now()
+}
+
+priv fn list_size(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<ui.Size> {
+    let slot = r.find_slot(ui.app.MAIN)?
+    let w = r.take_slot(slot)?
+    let size = list_place(w.session.scene)
+    r.restore_slot(slot, move w)
+    size
+}
+
+/// The size that the last frame gave to the open tab's list, without its margins.
+priv fn list_place(scene: ui.Scene<Msg>) -> Option<ui.Size> {
+    let at = scene.rect_of(list_id())?
+    .Some(ui.Size { w: at.w - 2.0 * MARGIN + TRACK_W, h: at.h })
+}
+
+priv fn run_jobs(jobs: std.sync.Channel<Job>, commands: std.sync.Channel<Command>, events: std.sync.Channel<Event>, notes: std.sync.Channel<Note>) needs { Engine } {
+    defer std.sync.Channel.close(events)
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        Engine.run(job, commands, events)
+        let _ = notes.send(.RunReturned)
+    }
+}
+
+/// Does the work that waits for a person, for Windows or for a file, one after the other.
+priv fn do_chores(chores: std.sync.Channel<Ask>, notes: std.sync.Channel<Note>, settings_path: str) needs { Desk, std.sys.Fs } {
+    loop {
+        let ask = chores.recv() catch { std.sync.ChannelClosed {} => break }
+        let _ = notes.send(if chore(ask, settings_path) is .Some(msg) { .Say { msg } } else { .Done })
+    }
+}
+
+priv fn chore(ask: Ask, settings_path: str) -> Option<Msg> needs { Desk, std.sys.Fs } {
+    match ask {
+        .ReadSettings => .Some(try { .SettingsRead(load_choices(settings_path)?) } catch { BadSettings { problem } => .Trouble(problem.clone()) })
+        .Remember { choice } => try { remember(settings_path, choice)?; .None } catch {
+            BadSettings { problem } => .Some(.Trouble("Your choice was not saved for the next time. $problem"))
+        }
+        .PickLists => .Some(try { .ListsPicked(Desk.pick()?) } catch { DeskFailed {} => .Trouble("Windows could not show the dialog.") })
+        .ReadLists { paths } => .Some(read_lists(paths))
+        .Open { image } => try { Desk.open(image)?; .None } catch { DeskFailed {} => .Some(.Trouble("Windows could not open ${image.path()}.")) }
+        .ShowInFolder { image } => try { Desk.show_in_folder(image)?; .None } catch {
+            DeskFailed {} => .Some(.Trouble("Windows could not show ${image.path()} in its folder."))
+        }
+        _ => .None
+    }
+}
+
+/// Reads text files into one text.
+priv fn read_lists(paths: Vec<str>) -> Msg needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    let bad: Vec<str> = []
+    for path in paths { if read_list(path) is .Some(text) { parts.push(text.trim()) } else { bad.push(path.clone()) } }
+    .ListsRead {
+        text: std.text.join(parts, "\n")
+        problem: if bad.is_empty() { .None } else { .Some("Not a text file that can be read: ${std.text.join(bad, ", ")}.") }
+    }
+}
+
+priv fn read_list(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.stat(path)?.len > MOST_LIST_BYTES { return .None }
+        decode_text(std.sys.Fs.read(path)?)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn make_pictures(pictures: std.sync.Channel<Ask>, notes: std.sync.Channel<Note>) needs { Pictures } {
+    loop {
+        let ask = pictures.recv() catch { std.sync.ChannelClosed {} => break }
+        if ask is .LoadThumb { file, image, size } {
+            let path = image.path().to_owned()
+            let note: Note = try { .Small { file, size, pixels: Pictures.small(path, size)? } } catch {
+                NoPicture {} => .Say { msg: .ThumbUnreadable { file } }
+            }
+            let _ = notes.send(move note)
+        }
+    }
+}
