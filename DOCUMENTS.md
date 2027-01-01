@@ -6,13 +6,15 @@ How to use each tool of the program. To build and start it, read [the README](RE
 - [Save images](#save-images)
 - [Read web pages](#read-web-pages)
 - [Save your likes from X](#save-your-likes-from-x)
+- [Save videos from YouTube](#save-videos-from-youtube)
+- [The saved files](#the-saved-files)
 - [Settings](#settings)
 - [Keys](#keys)
 - [If something goes wrong](#if-something-goes-wrong)
 
 ## The window
 
-The list at the left has the tools: **Images**, **Firecrawl** and **X likes**. Click one to open it.
+The list at the left has the tools: **Images**, **Firecrawl**, **X likes** and **YouTube**. Click one to open it.
 
 - All tools can work at the same time. A small square marks a tool that is working.
 - The settings button at the top shows the settings of the open tool.
@@ -26,6 +28,7 @@ settings.toml      your choices
 downloads\         images, one folder for each run
 pages\             web pages, one folder for each run
 likes\             photos and videos from X, until you choose another folder
+videos\            videos from YouTube, until you choose another folder
 ```
 
 ## Save images
@@ -158,11 +161,47 @@ The program remembers the id, the cookie file and the folder. The next time, you
 - The files whose names begin with `.twdl` hold the history of the folder. Without them, a run cannot know what you moved.
 - To go on with a folder of `twdl`, the older program for X likes, choose that folder. Its history counts here too.
 
-### The saved files
+## Save videos from YouTube
 
-**Images** and **X likes** show their files in the same way.
+This tool saves public videos, with or without their sound, or only the sound.
 
-- Click a picture to open the file. Click the folder beside its name to show the file in its folder.
+> **Note:** The terms of YouTube do not allow downloads in general. Save only what you may keep.
+
+1. Click **YouTube**.
+2. Paste the link to a video. For more videos, type a space between the links.
+3. Choose what to keep:
+   - **VIDEO** saves an MP4 file with picture and sound.
+   - **ONLY SOUND** saves an M4A file.
+   - **WITHOUT SOUND** saves an MP4 file that is silent.
+4. If you want another folder for the files, click **Choose folder**.
+5. Click **Start**.
+
+The videos load one after the other.
+
+### During and after a run
+
+- To save more videos during a run, paste their links and click **Add**.
+- After **Stop**, click **Continue** to go on. The program keeps what arrived.
+- If you close the window, the list is gone, but not what arrived. Paste the same link the next time, and it goes on.
+- **Clear list** removes the videos that wait.
+- If a video failed, open **FAILED** to read why, and click **Retry failed videos**.
+- When the connection or YouTube itself has a problem, the whole list stops. Click **Continue** to try again.
+
+### Good to know
+
+- The choices count for the links that you add after them.
+- The picture has at most 1080p until you choose another limit in the [settings](#youtube). Up to 1080p the file is in H.264,
+  which plays everywhere. Above that YouTube has only AV1, which not every player can show.
+- For some videos H.264 ends at 720p. To get a larger picture in AV1, choose 1440p in the settings.
+- When the folder already has the video, the program does not load it again.
+- A file whose name ends with `.part` belongs to a video that is not complete. If you no longer want that video, delete it.
+- The tool does not save playlists, live videos, videos for members or videos with an age limit.
+
+## The saved files
+
+**Images**, **X likes** and **YouTube** show their files in the same way.
+
+- Click a picture or a video to open the file. Click the folder beside its name to show the file in its folder.
 - One page shows 100 files, the newest first. **Older** and **Newer** change the page.
 - While you look through the list, new files do not move it. A button such as **12 new** then shows them.
 
@@ -210,12 +249,23 @@ These are in the table `[x_likes]` of the file.
 | Save from liked quotes | Also saves their photos and videos | Off | `quotes` |
 | Save from liked replies | Also saves their photos and videos | Off | `replies` |
 
+### YouTube
+
+These are in the table `[youtube]` of the file.
+
+| Setting | What it does | Default | In the file |
+| --- | --- | --- | --- |
+| Largest picture | From 360p to 2160p. The file takes any number from 144 to 4320. | 1080p | `quality` |
+
+The table `[youtube.client]` repairs the tool when YouTube closes the program that Mesu pretends to be.
+[The note about the tool](docs/wiki/notes/hirudin.md#when-youtube-changes) tells how.
+
 ## Keys
 
 | Key | What it does |
 | --- | --- |
 | Ctrl+Enter | Starts the run of **Images**, from the box with the links |
-| Enter | Starts the run of **Firecrawl** or **X likes**, from the address or the id |
+| Enter | Starts the run of **Firecrawl**, **X likes** or **YouTube**, from the address, the id or the links |
 | Tab | Goes to the next control |
 | Arrow keys, Home, End | Go through the saved files or pages |
 | Page Up, Page Down | Scroll the list |
@@ -235,4 +285,9 @@ These are in the table `[x_likes]` of the file.
 | Waiting for X | Wait. The run goes on by itself. |
 | Another run is using this folder | Stop the other program, or choose another folder |
 | The run could not go on | X probably changed its site. [The note about the tool](docs/wiki/notes/x-likes.md#when-x-changes) tells how to update the program. |
+| YouTube takes this computer for a robot | Wait an hour, then click **Continue**. Or use another network. |
+| YouTube does not give this video to visitors | Read its sentence. The video can be private, removed, for members, or behind an age limit. |
+| YouTube probably changed | [The note about the tool](docs/wiki/notes/hirudin.md#when-youtube-changes) tells how to repair the program. |
+| Mesu cannot save this video, although others work | Nothing helps now. The message names what is missing. |
+| A saved video does not play | If it has more than 1080p, your player does not know AV1. Use another player, or choose 1080p and save it again. |
 | The settings file has a mistake | Correct the line that the message names, and start the program again. Or delete `settings.toml` to go back to the defaults. |

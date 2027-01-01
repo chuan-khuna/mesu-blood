@@ -1,0 +1,56 @@
+/// The sentences of the YouTube tool.
+namespace mesu
+
+/// What the run does, in a few words.
+pub fn videos_title(s: State) -> str {
+    if s.is_closing { return "Stopping. The window closes after that." }
+    let l: view Videos = s.videos
+    match l.phase {
+        .Looking => "Asking YouTube"
+        .Loading => "Downloading"
+        .Building => "Building the file"
+        .Stopping => "Stopping"
+        .Idle => if !l.waiting.is_empty() { "Stopped" } else if l.files.done() == 0 { "Ready" } else if l.files.failed.is_empty() { "Finished" } else { "Finished, but not every video was saved" }
+    }
+}
+
+/// One line that explains the title.
+pub fn videos_detail(s: State) -> str {
+    let l: view Videos = s.videos
+    if l.problem is .Some(problem) { return problem.clone() }
+    match l.phase {
+        .Looking => if l.job is .Some(job) { job.link.address() } else { "" }
+        .Loading | .Building => "${video_words(l)} ${progress_words(l.received, .Some(l.total))}."
+        .Stopping => "What arrived is kept, so the next run can continue it."
+        .Idle => if !l.waiting.is_empty() { "Click Continue to go on where it stopped." }
+            else if l.files.done() == 0 { "Paste the link to a YouTube video, then click Start." }
+            else if l.files.failed.is_empty() { "Every video is saved." }
+            else { "Open the Failed tab to see why, and to try those videos again." }
+    }
+}
+
+/// Such as "A day at sea by Ada, 1080p."
+priv fn video_words(l: Videos) -> str { "${l.title} by ${l.author}, ${if l.quality == 0 { "sound" } else { "${l.quality}p" }}." }
+
+/// What the choices mean for the next link.
+pub fn wish_words(wish: mesu.hirudin.Wish) -> str {
+    match wish.keep {
+        .Everything => "An MP4 file of up to ${wish.quality}p."
+        .Sound => "An M4A file with the sound."
+        .Picture => "An MP4 file of up to ${wish.quality}p that is silent."
+    }
+}
+
+/// Why a video was not saved, and what the person can do.
+pub fn trouble_words(t: mesu.hirudin.Trouble) -> str {
+    match t {
+        .Refused { reason } => "YouTube does not give this video to visitors. It says: $reason"
+        .Blocked => "YouTube takes this computer for a robot and wants a login. Wait an hour, or use another network."
+        .Live => "This video is live, or it has not begun. Try again some hours after its end."
+        .NothingFits => "YouTube has no MP4 file for this choice."
+        .Changed { lacks } => "YouTube probably changed, and Mesu needs an update. Missing: $lacks."
+        .OnlyThisVideo { lacks } => "Mesu cannot save this video, although others work. Missing: $lacks."
+        .Offline { reason } => reason.clone()
+        .Disk { reason } => "The file could not be written: $reason."
+    }
+}

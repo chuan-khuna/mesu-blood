@@ -6,13 +6,15 @@
 > Korea and China, and people still say it in operating rooms today.
 
 Mesu puts your tools in your hand like a nurse in an operating room: call for one, and it is there. It is one window for
-Windows with three tools, and it is written in [Blood](https://github.com/anomalyco/blood), hence the knife:
+Windows with four tools, and it is written in [Blood](https://github.com/anomalyco/blood), hence the knife:
 
 - **Images** saves the images behind a list of links.
 - **Firecrawl** reads web pages and saves them as text. It is
   [firecrawl-blood](https://github.com/firecrawl/firecrawl-blood), built into the program. This computer does all the
   work: there is no account, no key and no command line.
 - **X likes** saves the photos and videos of the posts that you liked on X. It uses your own X login.
+- **YouTube** saves videos, or only their sound. It is the beginning of a rewrite of
+  [yt-dlp](https://github.com/yt-dlp/yt-dlp) in Blood, and it starts no other program.
 
 All of them can work at the same time. [DOCUMENTS.md](DOCUMENTS.md) tells how to use each tool.
 
@@ -72,15 +74,17 @@ winget install Microsoft.VCRedist.2015+.x64
 ## Before you use it
 
 > **Warning:** Links with https go through the TLS code of Blood. Nobody has audited that code yet. **X likes** also sends
-> your X login through it, so a fault could expose your account. A spare account lowers the risk.
+> your X login through it, so a fault could expose your account. A spare account lowers the risk. **YouTube** uses the TLS
+> of Windows, and no login.
 
 X does not support programs like this one. A change at X can stop it, and X can limit or lock an account that makes many
-requests. Save only what you may keep, and respect the people who made it.
+requests. The terms of YouTube do not allow downloads in general, and a change there can stop the program too. Save only
+what you may keep, and respect the people who made it.
 
 ## Test
 
 ```powershell
-mise run test             # the app and the X tool
+mise run test             # the app, the X tool and the YouTube tool
 mise run test-firecrawl   # the copy of Firecrawl
 ```
 
@@ -92,6 +96,7 @@ mise run test-firecrawl   # the copy of Firecrawl
 | `src/app/` | The state of the window, its loop and tasks, its sentences, and what it asks of Windows |
 | `src/ui/` | Drawing: the screen, colours and dithered bars, the box for links, scrolling, the icon |
 | `src/x/` | The run of the X tool: signing, requests, history and downloads. `src/x/sim/` is a made-up X for its tests. |
+| `src/hirudin/` | The run of the YouTube tool: its answers, the download and the MP4 file. `src/hirudin/sim/` is a made-up YouTube for its tests. |
 | `vendor/firecrawl-blood/` | Firecrawl, with [the list of changes](vendor/firecrawl-blood/README.md) |
 | `src/assets/` | The icon of the program, made by `src/tools/icon.py` from `src/ui/icon.blood` |
 
@@ -105,8 +110,9 @@ Tests are beside the file that they test, in `*_tests.blood`. See also
 | [Firecrawl](https://github.com/firecrawl/firecrawl-blood) | The tool with its name. See the licence below. |
 | [gallery-dl](https://github.com/mikf/gallery-dl) by Mike Fährmann | What to save from X, and how X's lists behave, was learned from it. It is GPL-2.0-only, and none of its code is here. |
 | [XClientTransaction](https://github.com/iSarabjitDhiman/XClientTransaction) by Sarabjit Dhiman | The way to sign requests to X, rewritten in Blood. MIT licence, see [the notice](src/x/NOTICE.md). |
+| [yt-dlp](https://github.com/yt-dlp/yt-dlp) | How to ask YouTube, and what its answers mean, was learned from it. It is in the public domain (Unlicense). |
 
-This project has no connection to X Corp.
+This project has no connection to X Corp., Google or YouTube.
 
 ## Licence of Firecrawl
 

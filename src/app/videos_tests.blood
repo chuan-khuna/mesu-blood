@@ -1,0 +1,164 @@
+/// Tests of the YouTube tool as a person meets it. No network: the tests play the run's part.
+namespace mesu
+
+priv const SEA: str = "https://youtu.be/aaaaaaaaaaa"
+priv const HILL: str = "https://www.youtube.com/watch?v=bbbbbbbbbbb"
+
+/// The YouTube tool in a new window.
+priv fn videos_opened(w: f32 = NEW_W, h: f32 = 760.0) -> Play {
+    let p = opened(w, h)
+    p.click("YouTube")
+    p.asked.clear()
+    p
+}
+
+priv fn Play.type_links(mut p: Play, text: str) {
+    p.input(.Focus { id: video_links_id() })
+    p.input(.Commit { text: text.clone() })
+}
+
+/// A window in which the run for `SEA` has just begun, and `HILL` waits.
+priv fn saving(w: f32 = NEW_W, h: f32 = 760.0) -> Play {
+    let p = videos_opened(w, h)
+    p.type_links("$SEA $HILL")
+    p.click("Start")
+    p.asked.clear()
+    p
+}
+
+priv fn Play.saw(mut p: Play, move event: mesu.hirudin.Event) { p.tell(.Videos(.Run { event })) }
+priv fn Play.saw_end(mut p: Play, move ending: mesu.hirudin.Ending) { p.saw(.Ended { ending }) }
+
+/// The ids of the videos that the window began with.
+priv fn Play.begun(p: Play) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in p.asked { if a is .StartVideo { job } { out.push(job.link.id().to_owned()) } }
+    out
+}
+
+priv fn found() -> mesu.hirudin.Event { .Found { title: "A day at sea", author: "Ada", quality: 1080, bytes: 20_000_000 } }
+priv fn video_saved(name: str) -> mesu.hirudin.Ending { .Saved { path: "D:\\app\\videos\\$name", bytes: 19_000_000, is_new: true } }
+
+test "several links load one after the other, and the window tells how far they are" {
+    let p = videos_opened()
+    assert p.shows("Paste the link to a YouTube video, then click Start.") && p.shows("An MP4 file of up to 1080p.") && p.shows("D:\\app\\videos")
+    p.type_links("$SEA\n$HILL $SEA")
+    p.key(.Enter)
+    assert p.asked == [Ask.StartVideo { job: mesu.hirudin.Job { link: mesu.hirudin.Link.parse(SEA)?, folder: "D:\\app\\videos" } }]
+    assert p.s.videos.links.is_empty() && p.s.videos.waiting.len() == 1
+    assert p.shows("Asking YouTube")
+    p.saw(found())
+    p.saw(.Received { bytes: 5_000_000 })
+    assert p.shows("Downloading") && p.shows("A day at sea by Ada, 1080p. 5.0 of 20.0 MB.") && p.s.videos.part() == 0.25
+    p.saw(.Building)
+    assert p.shows("Building the file")
+    p.saw_end(video_saved("Sea.mp4"))
+    assert p.begun() == ["aaaaaaaaaaa", "bbbbbbbbbbb"]
+    assert p.shows("Sea.mp4") && p.shows("19.0 MB") && p.shows("Asking YouTube")
+    p.saw_end(.Saved { path: "D:\\app\\videos\\Hill.mp4", bytes: 1, is_new: false })
+    assert p.shows("Finished") && p.shows("Every video is saved.") && p.shows("Was there already")
+    p.asked.clear()
+    p.click("Open Sea.mp4, by Ada")
+    assert p.asked.len() == 1 && p.asked[0] is .Open { media } && media.path() == "D:\\app\\videos\\Sea.mp4"
+}
+
+test "what is no link stays in the field with a reason" {
+    let p = videos_opened()
+    p.click("Start")
+    assert p.shows("Paste the link to a YouTube video first.") && p.ses.scene.focused() == video_links_id() && p.asked.is_empty()
+    p.type_links("$SEA https://youtube.com/@ada")
+    p.click("Start")
+    assert p.shows("This is no link to a YouTube video.") && p.s.videos.links == "https://youtube.com/@ada"
+    assert p.begun() == ["aaaaaaaaaaa"]
+    p.type_links("x")
+    assert !p.shows("This is no link")
+}
+
+test "the choices count for the next link, and are remembered" {
+    let p = videos_opened()
+    p.click("ONLY SOUND")
+    assert p.shows("An M4A file with the sound.")
+    p.click("Choose folder")
+    p.click("Settings")
+    assert p.shows("YOUTUBE SETTINGS") && p.ses.scene.focused() == video_quality_id(1080)
+    p.click("720p")
+    p.key(.Escape)
+    assert p.asked == [Ask.RememberVideos { choice: .Keep { keep: .Sound } }, Ask.PickPath { what: .VideosFolder }, Ask.RememberVideos { choice: .Quality { quality: 720 } }]
+    p.tell(.Videos(.Chosen(.Folder { path: "D:\\clips" })))
+    p.type_links(SEA)
+    p.click("Start")
+    assert p.asked[p.asked.len() - 1] == Ask.StartVideo { job: mesu.hirudin.Job { link: mesu.hirudin.Link.parse(SEA)?, folder: "D:\\clips", wish: mesu.hirudin.Wish { keep: .Sound, quality: 720 } } }
+    // The same video in another form is another file.
+    p.click("VIDEO")
+    p.type_links("$SEA $SEA")
+    p.click("Add")
+    assert p.s.videos.waiting.len() == 1
+}
+
+test "Stop keeps the list, Continue goes on with it, and Clear empties it" {
+    let p = saving()
+    p.saw(found())
+    p.click("Stop")
+    assert p.asked == [Ask.StopVideo] && p.shows("Stopping")
+    p.saw_end(.Stopped)
+    assert p.shows("Stopped") && p.s.videos.waiting.len() == 2 && p.begun().is_empty()
+    p.click("Continue")
+    assert p.begun() == ["aaaaaaaaaaa"]
+    // The stop comes too late for this video, and still counts for the next one.
+    p.click("Stop")
+    p.saw_end(video_saved("Sea.mp4"))
+    assert p.s.videos.files.saved.len() == 1 && p.begun().len() == 1 && p.shows("Stopped")
+    p.click("Clear list")
+    assert p.s.videos.waiting.is_empty() && p.shows("Finished")
+}
+
+test "a problem of one video lets the list go on, and Retry asks again" {
+    let p = saving()
+    p.saw_end(.Failed(.Refused { reason: "Private video" }))
+    assert p.begun() == ["bbbbbbbbbbb"]
+    p.saw_end(.Failed(.NothingFits))
+    assert p.shows("Finished, but not every video was saved")
+    p.click("FAILED (2)")
+    assert p.shows("https://www.youtube.com/watch?v=aaaaaaaaaaa") && p.shows("It says: Private video")
+    // The same link again takes its line away.
+    p.type_links(HILL)
+    p.click("Start")
+    assert p.s.videos.files.failed.len() == 1 && p.s.videos.failed_jobs.len() == 1
+    p.click("Retry failed videos")
+    assert p.s.videos.files.failed.is_empty() && p.s.videos.waiting.len() == 1
+}
+
+test "a problem of the network or of YouTube stops the list" {
+    for trouble in [mesu.hirudin.Trouble.Offline { reason: "YouTube cannot be reached." }, .Blocked, .Changed { lacks: "the title" }, .Disk { reason: "disk full" }] {
+        let p = saving()
+        p.saw_end(.Failed(trouble.clone()))
+        assert p.begun().is_empty() && p.s.videos.waiting.len() == 2 && p.s.videos.files.failed.is_empty()
+        assert p.shows("Stopped") && p.shows(trouble_words(trouble))
+        p.click("Continue")
+        assert p.begun() == ["aaaaaaaaaaa"] && !p.shows(trouble_words(trouble))
+    }
+}
+
+test "closing waits for the run, and the other tools go on beside it" {
+    let p = saving()
+    p.click("Images")
+    assert p.shows("No links yet.")
+    p.tell(.CloseAsked)
+    assert p.asked == [Ask.StopVideo] && !p.ses.quit()
+    p.saw_end(.Stopped)
+    assert p.ses.quit()
+}
+
+test "the smallest window keeps room for the files and shows every button whole" {
+    let p = saving(LEAST_W, 520.0)
+    p.saw(.Found { title: "A title that is so long that no window has room for all of it, and then it still goes on", author: "Somebody with a long name", quality: 2160, bytes: 20_000_000_000 })
+    assert p.s.videos.files.grid.h >= 60.0
+    for label in ["Add", "Stop", "Choose folder"] {
+        let .Some(id) = button_in(p.ses.scene, label) else { assert false; return }
+        let .Some(at) = p.ses.scene.rect_of(id) else { assert false; return }
+        assert at.w > 40.0 && at.x >= NAV_W && at.x + at.w <= LEAST_W
+    }
+    p.click("Settings")
+    let .Some(at) = p.ses.scene.rect_of(panel_id()) else { assert false; return }
+    assert at.x >= 0.0 && at.y >= 0.0 && at.x + at.w <= LEAST_W && at.y + at.h <= 520.0
+}

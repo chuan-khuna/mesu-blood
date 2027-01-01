@@ -1,0 +1,206 @@
+/// A whole run against the made-up YouTube, with a disk in memory and a clock that moves only while the run sleeps.
+namespace mesu.hirudin
+
+priv const ID: str = "aaaaaaaaaaa"
+/// Small enough that a film has several.
+priv const SMALL: u64 = 700
+priv const NAME: str = "D:/videos/A day at sea (1080p) [aaaaaaaaaaa].mp4"
+
+priv layer Machine = { std.sys.MemFs, std.sys.Clock.Test, std.tasks.PoolTasks }
+
+priv fn long_film(is_video: bool) -> mesu.hirudin.sim.Film {
+    mesu.hirudin.sim.Film { is_video, fragments: if is_video { [20, 20, 20, 20] } else { [30, 30, 30] } }
+}
+
+/// A video with a picture of 1080p, one of 360p, and sound.
+priv fn video(id: str) -> mesu.hirudin.sim.Video {
+    mesu.hirudin.sim.Video { id: id.clone(), files: [
+        mesu.hirudin.sim.picture(137, 1080, long_film(true).file()), mesu.hirudin.sim.picture(134, 360, film(true).file()),
+        mesu.hirudin.sim.sound(140, long_film(false).file()),
+    ] }
+}
+
+/// The made-up YouTube with the video of the tests and the known one.
+priv fn site() -> mesu.hirudin.sim.Site { mesu.hirudin.sim.Site { videos: [video(ID), video(KNOWN_VIDEO)] } }
+
+priv fn job(wish: Wish = Wish {}) -> Job { Job { link: Link { id: ID }, folder: FOLDER, wish } }
+
+priv fn go(job: Job, stop: std.sync.Channel<()>) -> Vec<Event> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let events = quiet()
+    run_in_pieces(job, SMALL, stop, events)
+    events.close()
+    events.into_vec()
+}
+
+/// Runs without a stop, and answers how it ended.
+priv fn ending(job: Job) -> Ending needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let stop: std.sync.Channel<()> = std.sync.Channel.new(0)
+    defer stop.release()
+    let told = go(job, stop)
+    if told[told.len() - 1] is .Ended { ending } { ending.clone() } else { .Stopped }
+}
+
+priv fn is_saved(e: Ending, wanted: str) -> bool { if e is .Saved { path, is_new, .. } { path.replace("\\", "/") == wanted && is_new } else { false } }
+
+/// The names in the folder, in order.
+priv fn names() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = [e.name.clone() for e in std.sys.Fs.list(FOLDER)?]
+    out.sort()
+    out
+}
+
+/// Whether the file holds the picture and the sound of the long film, and nothing else is left in the folder.
+priv fn is_whole() -> bool needs { std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    names()?.len() == 1 && samples_in(std.sys.Fs.read(NAME)?)? == [long_film(true).samples(), long_film(false).samples()]
+}
+
+priv fn asked(part: str) -> Vec<str> needs { mesu.hirudin.sim.Control } {
+    let out: Vec<str> = []
+    for s in mesu.hirudin.sim.Control.seen() { if s.url.contains(part) { out.push(s.range.clone()) } }
+    out
+}
+
+test "a video arrives in pieces and becomes one file" {
+    let stop: std.sync.Channel<()> = std.sync.Channel.new(0)
+    defer stop.release()
+    provide { Machine, mesu.hirudin.sim.Web(site()) } {
+        let told = go(job(), stop)
+        let size = long_film(true).file().len()
+        let all = size + long_film(false).file().len()
+        assert told[0] == .Found { title: "A day at sea", author: "Ada", quality: 1080, bytes: all }
+        assert told[told.len() - 3] == .Received { bytes: all } && told[told.len() - 2] == .Building
+        assert told[told.len() - 1] is .Ended { ending } && is_saved(ending, NAME)
+        assert is_whole()?
+        let ranges = asked("/$ID/0")
+        assert ranges[0] == "bytes=${size - 1000}-${size - 1}" && ranges[1] == "bytes=0-699" && ranges[2] == "bytes=700-1399"
+        assert ranges[ranges.len() - 1] == "bytes=${size / SMALL * SMALL}-${size - 1}"
+        // The second time, the file is there.
+        let again = go(job(), stop)
+        assert again.len() == 1 && again[0] is .Ended { ending: .Saved { is_new: false, .. } }
+    }
+}
+
+test "sound alone, and a picture without sound" {
+    provide { Machine, mesu.hirudin.sim.Web(site()) } {
+        assert is_saved(ending(job(Wish { keep: .Sound })), "D:/videos/A day at sea [aaaaaaaaaaa].m4a")
+        assert is_saved(ending(job(Wish { keep: .Picture, quality: 480 })), "D:/videos/A day at sea (360p, no sound) [aaaaaaaaaaa].mp4")
+        assert samples_in(std.sys.Fs.read("D:/videos/A day at sea (360p, no sound) [aaaaaaaaaaa].mp4")?)? == [film(true).samples()]
+        assert samples_in(std.sys.Fs.read("D:/videos/A day at sea [aaaaaaaaaaa].m4a")?)? == [long_film(false).samples()]
+    }
+}
+
+test "a limited visitor gives way to a new one before anything is loaded" {
+    provide { Machine, mesu.hirudin.sim.Web(mesu.hirudin.sim.Site { limited: [1, 2], ..site() }) } {
+        assert is_saved(ending(job()), NAME) && is_whole()?
+        assert asked("visitor=1").len() == 1 && asked("visitor=2").len() == 1
+    }
+}
+
+test "a visitor that YouTube takes for a robot gives way to a new one" {
+    provide { Machine, mesu.hirudin.sim.Web(mesu.hirudin.sim.Site { robots: [1], ..site() }) } { assert is_saved(ending(job()), NAME) }
+    provide { Machine, mesu.hirudin.sim.Web(mesu.hirudin.sim.Site { robots: [1, 2, 3, 4], ..site() }) } {
+        assert ending(job()) == .Failed(.Blocked)
+        assert asked("/player").len() == 4
+    }
+}
+
+test "an address that ends in the middle gives way to a new one at the same byte" {
+    let rules: Vec<mesu.hirudin.sim.Rule> = [mesu.hirudin.sim.Rule { url: "/$ID/0", skip: 3, answer: .Status { code: 403 } }]
+    provide { Machine, mesu.hirudin.sim.Web(mesu.hirudin.sim.Site { rules, ..site() }) } {
+        assert is_saved(ending(job()), NAME) && is_whole()?
+        let ranges = asked("/$ID/0")
+        assert ranges[3] == "bytes=1400-2099" && ranges[5] == "bytes=1400-2099"
+        assert asked("visitor=1&").len() == 5
+    }
+}
+
+test "a lost connection goes on with the next byte, and a busy server gets time" {
+    let rules: Vec<mesu.hirudin.sim.Rule> = [
+        mesu.hirudin.sim.Rule { url: "/$ID/0", skip: 2, answer: .Drop { after: 300 } },
+        mesu.hirudin.sim.Rule { url: "/$ID/1", skip: 1, times: 2, answer: .Status { code: 503 } },
+        mesu.hirudin.sim.Rule { url: "/$ID/2", skip: 1, times: 2, answer: .Status { code: 503 } },
+        mesu.hirudin.sim.Rule { url: "/player", answer: .NoConnection },
+    ]
+    provide { Machine, mesu.hirudin.sim.Web(mesu.hirudin.sim.Site { rules, ..site() }) } {
+        assert is_saved(ending(job()), NAME) && is_whole()?
+        // 256 of the 300 bytes came in a whole part, and the rest in a second one.
+        assert asked("/$ID/0")[3] == "bytes=1000-1399"
+        assert std.sys.Clock.wall().ns >= 5_000_000_000
+    }
+}
+
+test "without a connection the run ends after a few tries and keeps what it has" {
+    let rules: Vec<mesu.hirudin.sim.Rule> = [mesu.hirudin.sim.Rule { url: "/$ID/0", skip: 3, times: 1000, answer: .NoConnection }]
+    provide { Machine, mesu.hirudin.sim.Web(mesu.hirudin.sim.Site { rules, ..site() }) } {
+        assert ending(job()) == .Failed(.Offline { reason: "The connection was lost." })
+        assert asked("/$ID/0").len() == 3 + TRIES
+        assert names()? == ["$ID.137.${long_film(true).file().len()}.part"]
+    }
+}
+
+test "a stopped run goes on with its whole pieces" {
+    let stop: std.sync.Channel<()> = std.sync.Channel.new(0)
+    defer stop.release()
+    provide { Machine, mesu.hirudin.sim.Web(site()), StopAt("/$ID/0", 4, stop) } {
+        let told = go(job(), stop)
+        assert told[told.len() - 1] == .Ended { ending: .Stopped }
+        let part = "$FOLDER/$ID.137.${long_film(true).file().len()}.part"
+        // The last bytes can be zeros after a power failure.
+        let have = std.sys.Fs.read(part)?
+        have.append_move(Vec.filled(50, 0u8))
+        std.sys.Fs.write(part, have)?
+        let before = asked("/$ID/0").len()
+        assert is_saved(ending(job()), NAME) && is_whole()?
+        assert asked("/$ID/0")[before + 1] == "bytes=1400-2099"
+    }
+}
+
+/// Stops the run when request number `n` for `url` is sent.
+priv layer StopAt(url: str, n: u64, stop: std.sync.Channel<()>): http.Client needs { http.Client } {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if req.url.contains(url) {
+            let nth = std.sync.Shared.with_mutex(count) { mut c => c += 1; c }
+            if nth == n { let _ = stop.send(()) }
+        }
+        http.Client.open(req)?
+    }
+    ..
+}
+
+test "the problem names its cause" {
+    let cases: Vec<(str, str, Trouble)> = [
+        (r#"{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm your age"}"#, "", .Refused { reason: "Sign in to confirm your age" }),
+        (r#"{"status":"UNPLAYABLE"}"#, "", .Refused { reason: "UNPLAYABLE" }),
+        (r#"{"status":"OK"}"#, ",\"isLive\":true", .Live),
+        (r#"{"status":"LIVE_STREAM_OFFLINE","reason":"Soon"}"#, "", .Live),
+        ("7", "", .OnlyThisVideo { lacks: "a known answer about the video" }),
+    ]
+    for (state, details, trouble) in cases {
+        let site = mesu.hirudin.sim.Site { videos: [mesu.hirudin.sim.Video { state: state.clone(), details: details.clone(), ..video(ID) }, video(KNOWN_VIDEO)] }
+        provide { Machine, mesu.hirudin.sim.Web(site) } { assert ending(job()) == .Failed(trouble.clone()) }
+    }
+    provide { Machine, mesu.hirudin.sim.Web(mesu.hirudin.sim.Site { videos: [video(KNOWN_VIDEO)] }) } { assert ending(job()) == .Failed(.Refused { reason: "Video unavailable" }) }
+}
+
+test "a client that YouTube closed is a change at YouTube, and another one repairs it" {
+    let closed = job()
+    closed.client.name = "CLOSED"
+    provide { Machine, mesu.hirudin.sim.Web(site()) } {
+        assert ending(closed) == .Failed(.Changed { lacks: "an address for any file" })
+        assert is_saved(ending(job()), NAME)
+    }
+    let unfit = job()
+    unfit.client.number = "1\r\nCookie: x"
+    provide { Machine, mesu.hirudin.sim.Web(site()) } { assert ending(unfit) is .Failed { trouble: .Changed { .. } } }
+}
+
+test "a file that is no MP4 is not tried again from the disk" {
+    let bad = video(ID)
+    bad.files[0].data = Vec.filled(3000, 7u8)
+    provide { Machine, mesu.hirudin.sim.Web(mesu.hirudin.sim.Site { videos: [bad, video(KNOWN_VIDEO)] }) } {
+        assert ending(job()) is .Failed { trouble: .OnlyThisVideo { .. } }
+        assert names()?.is_empty()
+    }
+}

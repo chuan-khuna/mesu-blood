@@ -1,0 +1,105 @@
+/// The values that a window exchanges with a run. The app depends on this file, `link.blood`, `run` and
+/// `WindowsWeb`, and on nothing else in this package.
+namespace mesu.hirudin
+
+/// What to keep of a video.
+@derive(Copy, Eq, Show)
+pub enum Keep {
+    Everything
+    Sound
+    /// The picture without its sound.
+    Picture
+}
+
+/// What the person wants of a video.
+@derive(Copy, Eq, Show)
+pub struct Wish {
+    pub keep: Keep = .Everything
+    /// The shorter side of the picture, so 1080 also for an upright video. A video with nothing that small gives
+    /// the smallest that it has. Up to `USUAL_QUALITY` a picture that plays everywhere comes before a larger one.
+    pub quality: u64 = USUAL_QUALITY
+}
+
+/// The most that YouTube has in H.264.
+pub const USUAL_QUALITY: u64 = 1080
+
+/// One video to save.
+@derive(Eq)
+pub struct Job {
+    pub link: Link
+    pub folder: str
+    pub wish: Wish = Wish {}
+    pub client: Client = Client.usual()
+}
+
+/// The program that YouTube believes to talk to. YouTube closes one of them every few months, so the person can
+/// replace it without a new version of this program.
+@derive(Eq)
+pub struct Client {
+    pub name: str
+    /// The number that YouTube has for `name`.
+    pub number: str
+    pub version: str
+    pub user_agent: str
+    /// More that this client says about itself, by the names that YouTube uses.
+    pub device: Vec<Detail>
+}
+
+@derive(Eq)
+pub struct Detail {
+    pub name: str
+    pub value: str
+}
+
+/// The one client whose addresses need no JavaScript. From yt-dlp 2026.12.12, `extractor/youtube/_base.py`.
+pub fn Client.usual() -> Client {
+    Client {
+        name: "VISIONOS"
+        number: "101"
+        version: "1.02"
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+        device: [
+            Detail { name: "deviceMake", value: "Apple" }, Detail { name: "deviceModel", value: "RealityDevice17,1" },
+            Detail { name: "osName", value: "visionOS" }, Detail { name: "osVersion", value: "26.5.23O471" },
+        ]
+    }
+}
+
+/// What a run reports, in the order it happens. `Ended` is the last one.
+@derive(Eq)
+pub enum Event {
+    /// YouTube told what the video is. `quality` is 0 for sound alone, and `bytes` is what the run loads.
+    Found { title: str, author: str, quality: u64, bytes: u64 }
+    /// This much of `Found.bytes` is on the disk.
+    Received { bytes: u64 }
+    /// Everything arrived, and becomes one file now.
+    Building
+    Ended { ending: Ending }
+}
+
+@derive(Eq)
+pub enum Ending {
+    /// The file was there before, or it is new.
+    Saved { path: str, bytes: u64, is_new: bool }
+    Failed { trouble: Trouble }
+    /// What arrived stays on the disk, and the next run for the same video goes on with it.
+    Stopped
+}
+
+/// Why a video was not saved.
+@derive(Eq, Show)
+pub enum Trouble {
+    /// YouTube does not show this video to a visitor. `reason` is its own sentence.
+    Refused { reason: str }
+    /// YouTube takes this computer for a robot and wants a login.
+    Blocked
+    Live
+    /// The video has nothing that fits the wish.
+    NothingFits
+    /// YouTube answers in another way than this program knows. `lacks` names what is missing.
+    Changed { lacks: str }
+    /// As `Changed`, but another video works.
+    OnlyThisVideo { lacks: str }
+    Offline { reason: str }
+    Disk { reason: str }
+}

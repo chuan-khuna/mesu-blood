@@ -1,0 +1,177 @@
+namespace mesu.hirudin.sim
+
+/// A request that arrived.
+@derive(Eq)
+pub struct Seen {
+    pub url: str
+    /// The header `Range`, or nothing.
+    pub range: str
+}
+
+/// Looks at the made-up YouTube while it runs.
+pub shareable service Control {
+    /// Every request since the start, in order.
+    fn seen() -> Vec<Seen>;
+}
+
+/// Serves `site` in place of YouTube and its media servers. Nothing leaves the process.
+pub layer Web(move site: Site): http.Client, Control {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = store_of(move site)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let answer = std.sync.Shared.with_mutex(state) { mut s => s.answer(req) }
+        let Reply { status, headers, body } = move answer
+        if status == 0 { fail lost(req.url) }
+        let handle = std.sync.Shared.with_mutex(state) { mut s =>
+            s.bodies.push(move body)
+            http.BodyHandle.mint(s.cap, (s.bodies.len() - 1).to_u32(), 1)
+        }
+        http.OpenedResponse.new(status, headers, handle)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let part: Option<http.ClientBodyChunk> = std.sync.Shared.with_mutex(state) { mut s =>
+            if http.BodyHandle.parts(s.cap, handle) is .Some((slot, _)) { s.next_part(slot.to_u64(), max_bytes) } else { .None }
+        }
+        part ?? fail lost("")
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let is_mine = std.sync.Shared.with_mutex(state) { mut s => http.BodyHandle.unpack(s.cap, move handle).is_some() }
+        if !is_mine { fail lost("") }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        [.Err(lost(r.url)) for r in reqs]
+    }
+
+    fn seen() -> Vec<Seen> { std.sync.Shared.with_mutex(state) { mut s => s.seen.clone() } }
+}
+
+priv fn store_of(move site: Site) -> std.sync.Shared<std.sync.Mutex<State>> {
+    std.sync.Shared.new_mutex<State>(State { used: Vec.filled(site.rules.len(), 0u64), site, cap: http.next_client_issuer() })
+}
+
+/// A body on its way out.
+priv struct Body {
+    data: Vec<u8>
+    sent: u64 = 0
+    /// The connection breaks when this much was sent.
+    breaks_at: Option<u64> = .None
+}
+
+/// Status 0 is no connection.
+priv struct Reply {
+    status: u16
+    headers: http.ClientHeaders = http.ClientHeaders.new()
+    body: Body
+}
+
+priv struct State {
+    site: Site
+    cap: http.BodyMintCap
+    seen: Vec<Seen> = []
+    /// How many requests each rule has seen.
+    used: Vec<u64>
+    bodies: Vec<Body> = []
+    visitors: u64 = 0
+}
+
+/// The most bytes in one part of a body.
+priv const PART: u64 = 256
+
+priv fn State.next_part(mut s: State, slot: u64, max: u64) -> Option<http.ClientBodyChunk> {
+    let from = s.bodies[slot].sent
+    let all = s.bodies[slot].data.len()
+    let end = std.num.min(s.bodies[slot].breaks_at ?? all, all)
+    if from >= end && s.bodies[slot].breaks_at.is_some() { return .None }
+    let to = std.num.min(end, from + std.num.min(max, PART))
+    s.bodies[slot].sent = to
+    .Some(http.ClientBodyChunk { data: s.bodies[slot].data.slice(from, to), done: to == all })
+}
+
+priv fn State.answer(mut s: State, req: http.ClientRequest) -> Reply {
+    s.seen.push(Seen { url: req.url.clone(), range: req.headers.get("range") ?? "" })
+    match s.rule_for(req.url) {
+        .Some(.NoConnection) => text(0, "")
+        .Some(.Status { code }) => text(code, "")
+        .Some(.Drop { after }) => {
+            let reply = s.usual(req)
+            reply.body.breaks_at = .Some(after)
+            reply
+        }
+        .None => s.usual(req)
+    }
+}
+
+priv fn State.rule_for(mut s: State, url: str) -> Option<Answer> {
+    for i in 0..s.site.rules.len() {
+        if !url.contains(s.site.rules[i].url) { continue }
+        let nth = s.used[i]
+        s.used[i] = nth + 1
+        let skip = s.site.rules[i].skip
+        if nth >= skip && nth - skip < s.site.rules[i].times { return .Some(s.site.rules[i].answer) }
+    }
+    .None
+}
+
+priv fn State.usual(mut s: State, req: http.ClientRequest) -> Reply {
+    let url = req.url
+    if url.starts_with("https://www.youtube.com/watch?v=") {
+        s.visitors += 1
+        return text(200, "<html><script>ytcfg.set({\"VISITOR_DATA\":\"visitor-${s.visitors}\",\"X\":1})</script></html>")
+    }
+    if url.starts_with("https://www.youtube.com/youtubei/v1/player") { return s.player(req) }
+    if url.starts_with("https://media.example/") { return s.media(url, req.headers.get("range") ?? "") }
+    text(404, "")
+}
+
+/// The part of `text` between `before` and `after`.
+priv fn between(text: str, before: str, after: str) -> str {
+    let from = (text.find(before) ?? return "") + before.len()
+    text[from..text.find_from(after, from) ?? text.len()].clone()
+}
+
+priv fn State.player(s: State, req: http.ClientRequest) -> Reply {
+    let .Json { data } = req.body else { return text(400, "") }
+    let visitor = between(data, "\"visitorData\":\"visitor-", "\"")
+    let number = std.num.parse_u64(visitor) ?? 0
+    if (req.headers.get("x-goog-visitor-id") ?? "") != "visitor-$visitor" || s.site.robots.contains(number) {
+        return text(200, r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}}"#)
+    }
+    let id = between(data, "\"videoId\":\"", "\"")
+    let at = s.site.videos.find_index({ v => v.id == id }) ?? return text(200, r#"{"playabilityStatus":{"status":"ERROR","reason":"Video unavailable"}}"#)
+    let v: view Video = s.site.videos[at]
+    let is_known = between(data, "\"clientName\":\"", "\"") == CLIENT
+    let files: Vec<str> = []
+    for i in 0..v.files.len() {
+        let f: view File = v.files[i]
+        // Each answer has other addresses.
+        let address = if f.has_address && is_known { ",\"url\":\"https://media.example/$id/$i?visitor=$number&nth=${s.seen.len()}\"" } else { "" }
+        files.push("{\"itag\":${f.itag},\"mimeType\":\"${f.mime}\",\"bitrate\":1000,\"width\":${f.quality * 16 / 9},\"height\":${f.quality},\"contentLength\":\"${f.data.len()}\",\"approxDurationMs\":\"${v.seconds * 1000}\"$address${f.more}}")
+    }
+    text(200, "{\"playabilityStatus\":${v.state},\"videoDetails\":{\"title\":${std.json.encode(v.title)},\"author\":${std.json.encode(v.author)},\"lengthSeconds\":\"${v.seconds}\"${v.details}},\"streamingData\":{\"adaptiveFormats\":[${std.text.join(files, ",")}]}}")
+}
+
+priv fn State.media(s: State, url: str, range: str) -> Reply {
+    let id = between(url, "https://media.example/", "/")
+    let at = s.site.videos.find_index({ v => v.id == id }) ?? return text(404, "")
+    let n = std.num.parse_u64(between(url, "$id/", "?")) ?? return text(404, "")
+    let data: view Vec<u8> = s.site.videos[at].files[n].data
+    let from = std.num.parse_u64(between(range, "bytes=", "-")) ?? return text(400, "")
+    let last = std.num.parse_u64(range[(range.rfind("-") ?? 0) + 1..].clone()) ?? return text(400, "")
+    let visitor = std.num.parse_u64(between(url, "visitor=", "&")) ?? 0
+    if s.site.limited.contains(visitor) && last >= LIMIT { return text(403, "") }
+    if from >= data.len() { return text(416, "") }
+    let to = std.num.min(last + 1, data.len())
+    let reply = Reply { status: 206, body: Body { data: data.slice(from, to) } }
+    reply.headers.append("Content-Range", "bytes $from-${to - 1}/${data.len()}") ?? ()
+    reply
+}
+
+priv fn text(status: u16, body: str) -> Reply { Reply { status, body: Body { data: std.bytes.of_str(body) } } }
+
+priv fn lost(url: str) -> http.ClientError {
+    .Request { method: .Get, url: url.clone(), kind: .Transport { detail: "the made-up connection broke" } }
+}

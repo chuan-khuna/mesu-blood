@@ -1,0 +1,97 @@
+/// Draws the YouTube tool: the links and the choices, the run, and the files that it saves.
+namespace mesu
+
+pub fn video_links_id() -> ui.Id { tool_id().child("setup").child("go").child("links") }
+/// The choice for this quality, or the first one when the settings do not offer it.
+pub fn video_quality_id(quality: u64) -> ui.Id {
+    let at: u64 = 0
+    for i in 0..VIDEO_QUALITIES.len() { if VIDEO_QUALITIES[i] == quality { at = i } }
+    panel_id().child("quality").child("choices").child("choice").index(at).child("press")
+}
+
+/// What the settings offer. The settings file takes other numbers too, and then none of these is on.
+priv const VIDEO_QUALITIES: [u64; 6] = [360, 480, 720, 1080, 1440, 2160]
+priv const KEEPS: [(str, str, mesu.hirudin.Keep); 3] = [("everything", "Video", .Everything), ("sound", "Only sound", .Sound), ("picture", "Without sound", .Picture)]
+
+priv const VIDEO_FILES: GalleryWords = GalleryWords {
+    coming: "Videos appear here as soon as they are saved."
+    none_saved: "Videos that you save appear here."
+    none_failed: "No video failed."
+    failed_list: "List of failed videos"
+    retry: "Retry failed videos"
+}
+
+priv fn draw_videos(s: State, p: Palette, mut v: ui.View<Msg>) {
+    draw_videos_setup(s, p, mut v)
+    draw_videos_run(s, p, mut v)
+    draw_gallery(s.videos.files, p, mut v, VIDEO_FILES, s.videos.phase.is_active(), !s.is_closing, .Videos(.RetryAsked))
+}
+
+/// The links, the buttons and the choices. All of it works during a run too, for the videos that come after.
+priv fn draw_videos_setup(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let l: view Videos = s.videos
+    let is_active = l.phase.is_active()
+    let area = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 10.0) })
+    v.col("setup", ui.Box { style: area, gap: 10.0 }) { mut v =>
+        v.row("go", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            let spec = field_spec(mut v, p, 0.0, l.links, l.link_problem.is_some())
+            spec.w = .Fill
+            v.field("links", "Links to YouTube videos, with a space between them", l.links, spec) { move text => .Videos(.LinksEdited { text }) }
+            v.on_key(.Enter, ui.Mods {}, .Videos(.StartAsked))
+            let label = if is_active { "Add" } else if !l.waiting.is_empty() && l.links.is_empty() { "Continue" } else { "Start" }
+            button(mut v, p, "start", label, .Primary, !s.is_closing, .Videos(.StartAsked))
+            if is_active { button(mut v, p, "stop", "Stop", .Plain, !(l.phase is .Stopping), .Videos(.StopAsked)) }
+            else if !l.waiting.is_empty() { button(mut v, p, "clear", "Clear list", .Quiet, true, .Videos(.ClearAsked)) }
+        }
+        if l.link_problem is .Some(problem) { draw_problem(p, mut v, "link_problem", problem) }
+        v.row("keep", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+            side_word(mut v, p, "keep")
+            for (key, label, keep) in KEEPS { choice(mut v, p, key, label, .Setting, l.choices.wish.keep == keep, .Videos(.Chosen(.Keep { keep }))) }
+            line(mut v, "meaning", wish_words(l.choices.wish), 13.0, TEXT, p.muted)
+        }
+        draw_path(p, mut v, "folder", "save to", l.next_folder(), p.text, "Choose folder", .Videos(.FolderAsked))
+        draw_notice(s, p, mut v)
+    }
+}
+
+/// How the run goes: a title, totals, and a bar for the video that loads now.
+priv fn draw_videos_run(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let l: view Videos = s.videos
+    let w = std.num.max(s.tool_w() - 2.0 * MARGIN, 1.0)
+    let area = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 10.0) })
+    v.col("run", ui.Box { style: area, gap: 12.0 }) { mut v =>
+        v.row("head", ui.Box { gap: 20.0, align: .Start }) { mut v =>
+            v.col("words", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                stamp(mut v, p, "title", videos_title(s), videos_color(l, p))
+                let detail = ink(mut v, 13.0, TEXT, if l.problem.is_some() { p.danger } else { p.muted })
+                v.text_box("detail", videos_detail(s), .Fill, .Hug, detail)
+            }
+            draw_total(p, mut v, "saved", "saved", l.files.saved.len(), p.blue)
+            draw_total(p, mut v, "waiting", "waiting", l.waiting.len(), p.text)
+            draw_total(p, mut v, "failed", "failed", l.files.failed.len(), if l.files.failed.is_empty() { p.text } else { p.danger })
+        }
+        if l.phase.is_active() {
+            bar(mut v, p, "bar", l.part(), ui.Size { w, h: 14.0 }, s.scale)
+            v.describe_range(l.part() * 100.0, 0.0, 100.0)
+        }
+    }
+}
+
+priv fn videos_color(l: Videos, p: Palette) -> ui.Color {
+    if l.problem.is_some() { p.danger } else if l.phase.is_active() { p.blue } else if !l.waiting.is_empty() { p.cyan } else if l.files.failed.is_empty() { p.blue } else { p.warning }
+}
+
+/// The settings of this tool. Each choice counts at once.
+priv fn draw_videos_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let quality = s.videos.choices.wish.quality
+    dialog(s, p, mut v, "YOUTUBE SETTINGS") { mut v =>
+        setting(p, mut v, "quality", "Largest picture", "Default: 1080p") { mut v =>
+            segments(mut v, p, "choices") { mut v =>
+                for i in 0..VIDEO_QUALITIES.len() { segment(mut v, p, i, "${VIDEO_QUALITIES[i]}p", quality == VIDEO_QUALITIES[i], .Videos(.Chosen(.Quality { quality: VIDEO_QUALITIES[i] }))) }
+            }
+        }
+        let plain = ink(mut v, 12.0, TEXT, p.muted)
+        v.text_box("format", "Up to 1080p the file is in H.264, which plays everywhere. Above that YouTube has only AV1, which not every player can show.", .Fill, .Hug, plain)
+        line(mut v, "when", "Changes are saved at once and count from the next link.", 12.0, TEXT, p.muted)
+    }
+}

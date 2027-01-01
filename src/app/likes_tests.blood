@@ -7,7 +7,7 @@ priv const LOGIN: str = "D:\\keys\\cookies.txt"
 /// The X tool in a new window, with what the settings file holds for it.
 priv fn likes_opened(move choices: LikesChoices, w: f32 = NEW_W, h: f32 = 760.0) -> Play {
     let p = opened(w, h)
-    p.tell(.SettingsRead { choices: Choices {}, likes: choices })
+    p.tell(.SettingsRead { choices: Choices {}, likes: choices, videos: VideoChoices {} })
     p.click("X likes")
     p.asked.clear()
     p
@@ -82,7 +82,7 @@ test "Start explains what is missing" {
     p.asked.clear()
     p.click("Choose cookie file")
     p.click("Choose folder")
-    assert p.asked == [Ask.PickPath { what: .CookieFile }, Ask.PickPath { what: .Folder }]
+    assert p.asked == [Ask.PickPath { what: .CookieFile }, Ask.PickPath { what: .LikesFolder }]
     p.tell(.Likes(.Chosen(.CookieFile { path: LOGIN })))
     assert p.asked[2] == Ask.RememberLikes { choice: .CookieFile { path: LOGIN } } && p.shows(LOGIN) && !p.shows("Choose the file first.")
 }

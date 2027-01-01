@@ -1,0 +1,57 @@
+/// Chooses what to load. It asks nobody, so a table of cases can test all of it.
+namespace mesu.hirudin
+
+/// What YouTube has for a link.
+@derive(Eq)
+priv struct Post {
+    title: str
+    author: str
+    formats: Vec<Format>
+}
+
+/// One file of a video: its picture or its sound, never both. All are MP4, because this program builds no other kind.
+@derive(Eq)
+priv struct Format {
+    /// The same in every answer of YouTube about this video.
+    id: str
+    address: str
+    is_video: bool
+    codec: str
+    /// The shorter side of the picture. 0 for sound.
+    quality: u64 = 0
+    bitrate: u64 = 0
+    bytes: u64
+    /// Higher is better: for sound the original language, for a picture the usual colours.
+    worth: i64 = 0
+}
+
+/// The files that give the person what they want: the picture first, then the sound.
+priv fn choose(post: Post, wish: Wish) -> Vec<Format> fails { Trouble } {
+    let out: Vec<Format> = []
+    if !(wish.keep is .Sound) { out.push(best(post.formats, true, wish.quality)?) }
+    if !(wish.keep is .Picture) { out.push(best(post.formats, false, wish.quality)?) }
+    out
+}
+
+priv fn best(formats: Vec<Format>, is_video: bool, quality: u64) -> Format fails { Trouble } {
+    let found: Option<Format> = .None
+    for f in formats {
+        if f.is_video != is_video { continue }
+        let is_better = if found is .Some(old) { rank(f, quality) > rank(old, quality) } else { true }
+        if is_better { found = .Some(f.clone()) }
+    }
+    found ?? fail Trouble.NothingFits
+}
+
+/// Compared from left to right. Above the wish, the smallest is the best.
+///
+/// H.264 and AAC play everywhere. AV1 does not, and YouTube has nothing else above 1080p. So a wish for more than that
+/// takes AV1, and another one takes it only when there is no H.264: a smaller picture that plays is better than a larger
+/// one that does not.
+priv fn rank(f: Format, wish: u64) -> (bool, i64, i64, (i64, u64)) {
+    let fits = f.quality <= wish
+    let size = if fits { f.quality.to_i64() } else { -f.quality.to_i64() }
+    let plays: i64 = if f.codec.starts_with("avc1") || f.codec.starts_with("mp4a") { 1 } else { 0 }
+    let (first, second) = if wish > USUAL_QUALITY { (size, plays) } else { (plays, size) }
+    (fits, first, second, (f.worth, f.bitrate))
+}

@@ -1,5 +1,5 @@
-/// The files of one tool: those that download now, those that a run saved, and those that failed. The image tool and
-/// the X tool have one each.
+/// The files of one tool: those that download now, those that a run saved, and those that failed. Each tool that
+/// saves pictures or videos has one.
 namespace mesu
 
 /// A file that downloads now.
@@ -31,7 +31,7 @@ pub struct SavedFile {
     pub media: Option<SavedMedia>
     /// The line under the name, such as the size of the file.
     pub note: str
-    /// `Photo`, `Video` or `GIF`, when the tool tells them apart.
+    /// Such as `Photo`, `Video` or `GIF`, when the tool tells them apart.
     pub kind: str = ""
     /// What the file is and who made it, such as "Photo by @ada_l".
     pub about: str = ""
@@ -249,6 +249,12 @@ pub fn Gallery.add_failed(mut g: Gallery, key: str, move file: FailedLine) {
     g.failures.set_rows(g.failed.len())
 }
 
+/// Forgets a failed file, because its tool tries it again.
+pub fn Gallery.drop_failed(mut g: Gallery, at: u64) {
+    let _ = try g.failed.remove(at)
+    g.failures.set_rows(g.failed.len())
+}
+
 pub fn Gallery.update(mut g: Gallery, move msg: GalleryMsg, mut asks: Vec<Ask>, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         .TabChosen { tab } => { g.tab = tab }
@@ -353,7 +359,7 @@ priv fn Gallery.load_thumbs(mut g: Gallery, size: PixelSize, mut asks: Vec<Ask>)
             if g.loading_thumbs >= MAX_LOADING { return }
             let file = files.end - 1 - i
             let f: view SavedFile = g.saved[file - g.first_file]
-            if f.thumb is .Unloaded && f.media is .Some(media) && !media.is_video() {
+            if f.thumb is .Unloaded && f.media is .Some(media) && media.has_picture() {
                 let media = media.clone()
                 if !g.make_room(near, size, mut asks) { return }
                 g.saved[file - g.first_file].thumb = .Loading

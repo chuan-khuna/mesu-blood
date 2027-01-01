@@ -1,0 +1,137 @@
+/// Reads a finished file as a player does, by its tables alone, and compares every sample with the made-up film.
+namespace mesu.hirudin
+
+priv const FOLDER: str = "D:/videos"
+
+priv fn film(is_video: bool) -> mesu.hirudin.sim.Film { mesu.hirudin.sim.Film { is_video, fragments: if is_video { [5, 5, 3] } else { [9, 9, 9, 2] } } }
+
+/// The list in a table: `width` numbers for each entry, which start `skip` bytes behind the version.
+priv fn entries(b: Vec<u8>, track: Span, kind: str, width: u64, size: u64 = 4, skip: u64 = 4) -> Vec<Vec<u64>> fails { Trouble } {
+    let at = child(b, child(b, child(b, child(b, track, "mdia")?, "minf")?, "stbl")?, kind)?.body + skip
+    let count = number(b, at, 4)?
+    let out: Vec<Vec<u64>> = []
+    for i in 0..count {
+        let entry: Vec<u64> = []
+        for j in 0..width { entry.push(number(b, at + 4 + (i * width + j) * size, size)?) }
+        out.push(entry)
+    }
+    out
+}
+
+/// The tracks of a file, each with all its samples.
+priv fn samples_in(b: Vec<u8>) -> Vec<Vec<mesu.hirudin.sim.Sample>> fails { Trouble } {
+    let moov = child(b, Span { start: 0, body: 0, end: b.len() }, "moov")?
+    let out: Vec<Vec<mesu.hirudin.sim.Sample>> = []
+    let at = moov.body
+    while at < moov.end {
+        let track = box_at(b, at, moov.end)?
+        if is_kind(b, at, "trak") { out.push(samples_of(b, track)?) }
+        at = track.end
+    }
+    out
+}
+
+priv fn samples_of(b: Vec<u8>, track: Span) -> Vec<mesu.hirudin.sim.Sample> fails { Trouble } {
+    let sizes = entries(b, track, "stsz", 1, 4, 8)?
+    let keys = (try entries(b, track, "stss", 1)).ok()
+    let shifts = (try entries(b, track, "ctts", 2)).ok() ?? [[sizes.len(), 0]]
+    let times: Vec<u64> = []
+    let time: u64 = 0
+    for run in entries(b, track, "stts", 2)? { for _ in 0..run[0] { times.push(time); time += run[1] } }
+    let shift_of: Vec<u64> = []
+    for run in shifts { for _ in 0..run[0] { shift_of.push(run[1]) } }
+    let steps = entries(b, track, "stsc", 3)?
+    let places = entries(b, track, "stco", 1)?
+    let out: Vec<mesu.hirudin.sim.Sample> = []
+    for c in 0..places.len() {
+        let per_chunk: u64 = 0
+        for s in steps { if s[0] <= c + 1 { per_chunk = s[1] } }
+        let at = places[c][0]
+        for _ in 0..per_chunk {
+            let n = out.len()
+            let is_key = if keys is .Some(list) { list.contains([n + 1]) } else { true }
+            out.push(mesu.hirudin.sim.Sample { time: times[n], shift: shift_of[n].to_i64(), is_key, data: b.slice(at, at + sizes[n][0]) })
+            at += sizes[n][0]
+        }
+    }
+    assert out.len() == sizes.len() && out.len() == times.len()
+    out
+}
+
+priv fn quiet() -> std.sync.Channel<Event> { std.sync.Channel.new(0) }
+
+test "picture and sound become one file with every sample, time and key picture" {
+    let stop: std.sync.Channel<()> = std.sync.Channel.new(0)
+    let events = quiet()
+    defer stop.release()
+    defer events.release()
+    provide { std.sys.MemFs, LiveFront(stop, events) } {
+        std.sys.Fs.make_dir_all(FOLDER)?
+        std.sys.Fs.write("$FOLDER/v", film(true).file())?
+        std.sys.Fs.write("$FOLDER/a", film(false).file())?
+        build(["$FOLDER/v", "$FOLDER/a"], "$FOLDER/out.mp4")?
+        let b = std.sys.Fs.read("$FOLDER/out.mp4")?
+        let tracks = samples_in(b)?
+        assert tracks.len() == 2
+        assert tracks[0] == film(true).samples()
+        assert tracks[1] == film(false).samples()
+
+        // The way the picture lies, its description and the time at the start that is not shown.
+        let trak = child(b, child(b, Span { start: 0, body: 0, end: b.len() }, "moov")?, "trak")?
+        let tkhd = child(b, trak, "tkhd")?
+        assert number(b, tkhd.end - 2, 2)? == 58 * 256 + 59
+        let elst = child(b, child(b, trak, "edts")?, "elst")?
+        // 13 samples of 3,000 in 90,000 are 433 milliseconds.
+        assert number(b, elst.body + 8, 4)? == 433 && number(b, elst.body + 12, 4)? == 6000
+        // No fragment is left, and the data fills the rest.
+        assert (try child(b, Span { start: 0, body: 0, end: b.len() }, "moof")).is_err()
+    }
+}
+
+test "sound alone becomes a file for sound" {
+    let stop: std.sync.Channel<()> = std.sync.Channel.new(0)
+    let events = quiet()
+    defer stop.release()
+    defer events.release()
+    provide { std.sys.MemFs, LiveFront(stop, events) } {
+        std.sys.Fs.make_dir_all(FOLDER)?
+        std.sys.Fs.write("$FOLDER/a", film(false).file())?
+        build(["$FOLDER/a"], "$FOLDER/out.m4a")?
+        let b = std.sys.Fs.read("$FOLDER/out.m4a")?
+        assert std.text.from_utf8_slice(b[4..12])? == "ftypM4A "
+        assert samples_in(b)? == [film(false).samples()]
+    }
+}
+
+/// Builds from these bytes, and answers whether that worked.
+priv fn builds(bytes: Vec<u8>) -> bool needs { std.sys.Fs, Front } fails { Trouble, Stopped, std.sys.IoError } {
+    std.sys.Fs.write("$FOLDER/v", bytes)?
+    try { build(["$FOLDER/v"], "$FOLDER/out.mp4")?; true } catch {
+        Trouble.Changed { .. } => false
+        _ => ?
+    }
+}
+
+test "a file that is cut or changed is refused or built, and never a trap" {
+    let stop: std.sync.Channel<()> = std.sync.Channel.new(0)
+    let events = quiet()
+    defer stop.release()
+    defer events.release()
+    provide { std.sys.MemFs, LiveFront(stop, events) } {
+        std.sys.Fs.make_dir_all(FOLDER)?
+        let whole = film(true).file()
+        assert builds(whole)?
+        for len in 0..whole.len() - 1 {
+            // Whole fragments at the start are a shorter film.
+            let _ = builds(whole.slice(0, len))?
+        }
+        assert !builds(whole.slice(0, whole.len() - 1))?
+        for at in 0..whole.len() {
+            for value in [0u8, 1, 127, 255] {
+                let other = whole.clone()
+                other[at] = value
+                let _ = builds(other)?
+            }
+        }
+    }
+}

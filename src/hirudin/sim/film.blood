@@ -1,0 +1,121 @@
+/// Files as YouTube has them: one track, cut into fragments.
+namespace mesu.hirudin.sim
+
+/// One picture, or a few milliseconds of sound.
+@derive(Eq, Show)
+pub struct Sample {
+    /// When it is decoded, and how much later it is shown.
+    pub time: u64
+    pub shift: i64
+    pub is_key: bool
+    pub data: Vec<u8>
+}
+
+/// A track of 90,000 units in a second. Each sample lasts 3,000 of them.
+pub struct Film {
+    pub is_video: bool
+    /// How many samples each fragment has.
+    pub fragments: Vec<u64>
+}
+
+pub const SCALE: u32 = 90_000
+pub const SAMPLE_TIME: u64 = 3_000
+/// What the edit list of the picture skips.
+pub const SKIP: u32 = 6_000
+
+/// The samples of a film. Their bytes follow from the number, so a mixed or lost one is wrong.
+pub fn Film.samples(f: Film) -> Vec<Sample> {
+    let out: Vec<Sample> = []
+    for count in f.fragments {
+        for i in 0..count {
+            let n = out.len()
+            let size = 40 + n * 13 % 37
+            let seed: u64 = if f.is_video { 3 } else { 101 }
+            out.push(Sample {
+                time: n * SAMPLE_TIME
+                shift: if f.is_video { [6_000i64, 12_000, 3_000][n % 3] } else { 0 }
+                is_key: !f.is_video || i == 0
+                data: [((seed + n * 31 + j * 7) % 256).to_u8() for j in 0..size]
+            })
+        }
+    }
+    out
+}
+
+pub fn Film.file(f: Film) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    box(mut out, "ftyp") { mut b => b.push_str("dash\0\0\0\0iso6mp41") }
+    box(mut out, "moov") { mut b => push_moov(mut b, f) }
+    // An index that a player on a page uses.
+    box(mut out, "sidx") { mut b => zeros(mut b, 24) }
+    let all = f.samples()
+    let first: u64 = 0
+    for count in f.fragments {
+        let part = all.slice(first, first + count)
+        // The data lies behind the table and the 8 bytes of its own head.
+        let data_at = fragment(f.is_video, part, 0).len() + 8
+        out.push_bytes(fragment(f.is_video, part, data_at))
+        box(mut out, "mdat") { mut b => for s in part { b.push_bytes(s.data) } }
+        first += count
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn box(mut out: std.bytes.Bytes, kind: str, body: |mut std.bytes.Bytes| -> ()) {
+    let inner = std.bytes.Bytes.new()
+    body(mut inner)
+    out.push_u32_be(inner.len().to_u32() + 8)
+    out.push_str(kind)
+    out.push_bytes(inner)
+}
+
+priv fn zeros(mut b: std.bytes.Bytes, n: u64) { for _ in 0..n { b.push_byte(0) } }
+
+priv fn numbers(mut b: std.bytes.Bytes, list: Vec<u32>) { for v in list { b.push_u32_be(v) } }
+
+priv fn push_moov(mut out: std.bytes.Bytes, f: Film) {
+    let is_video = f.is_video
+    box(mut out, "mvhd") { mut b => zeros(mut b, 100) }
+    box(mut out, "mvex") { mut b => box(mut b, "trex") { mut b => numbers(mut b, [0, 1, 1, 0, 0, 0]) } }
+    box(mut out, "trak") { mut b =>
+        // Version, times, number, nothing, length, then the 60 bytes for how the picture lies.
+        box(mut b, "tkhd") { mut b =>
+            numbers(mut b, [3, 0, 0, 1, 0, 0])
+            for i in 0..60 { b.push_byte(i.to_u8()) }
+        }
+        if is_video { box(mut b, "edts") { mut b => box(mut b, "elst") { mut b => numbers(mut b, [0, 1, 0, SKIP, 0x1_0000]) } } }
+        box(mut b, "mdia") { mut b =>
+            box(mut b, "mdhd") { mut b => numbers(mut b, [0, 0, 0, SCALE, 0, 0x55c4_0000]) }
+            box(mut b, "hdlr") { mut b => b.push_str(if is_video { "\0\0\0\0\0\0\0\0vide" } else { "\0\0\0\0\0\0\0\0soun" }) }
+            box(mut b, "minf") { mut b =>
+                box(mut b, "dinf") { mut b => b.push_str("made up") }
+                box(mut b, "stbl") { mut b => box(mut b, "stsd") { mut b => b.push_str(if is_video { "made up avc1" } else { "made up mp4a" }) } }
+                box(mut b, if is_video { "vmhd" } else { "smhd" }) { mut b => zeros(mut b, 12) }
+            }
+        }
+    }
+}
+
+/// The table before the data of a fragment.
+priv fn fragment(is_video: bool, part: Vec<Sample>, data_at: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    box(mut out, "moof") { mut b =>
+        box(mut b, "mfhd") { mut b => zeros(mut b, 8) }
+        box(mut b, "traf") { mut b =>
+            // Names the description, the usual length, and for sound the usual flags.
+            box(mut b, "tfhd") { mut b => numbers(mut b, if is_video { [0x2_000a, 1, 1, SAMPLE_TIME.to_u32()] } else { [0x2_002a, 1, 1, SAMPLE_TIME.to_u32(), 0] }) }
+            box(mut b, "tfdt") { mut b =>
+                b.push_u32_be(0x100_0000)
+                b.push_u64_be(part[0].time)
+            }
+            box(mut b, "trun") { mut b =>
+                numbers(mut b, [if is_video { 0xe01 } else { 0x201 }, part.len().to_u32(), data_at.to_u32()])
+                for s in part {
+                    b.push_u32_be(s.data.len().to_u32())
+                    if is_video { numbers(mut b, [if s.is_key { 0 } else { 0x1_0000 }, s.shift.to_u32()]) }
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

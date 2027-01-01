@@ -1,0 +1,137 @@
+/// Loads the files of a video. Each arrives in a `.part` file.
+namespace mesu.hirudin
+
+/// YouTube sends a long answer slowly and a piece of this size at full speed.
+priv const PIECE: u64 = 10 * 1024 * 1024
+/// New visitors for one address that does not work.
+priv const MOST_VISITORS: u64 = 4
+/// The end that `reads_to_end` asks for.
+priv const END_BYTES: u64 = 1000
+/// News for the window after this many bytes.
+priv const NEWS_BYTES: u64 = 256 * 1024
+
+/// A video, and the files that the person wants of it.
+priv struct Found {
+    post: Post
+    tracks: Vec<Format>
+}
+
+/// Finds addresses that work to the end of each file. `before` holds the files that the run has begun to load, and
+/// then only the same ones will do.
+priv fn find(link: Link, wish: Wish, client: Client, before: Vec<Format>) -> Found needs { http.Client, std.sys.Clock, Front } fails { Trouble, Stopped } {
+    let problem = Trouble.Blocked
+    for n in 0..MOST_VISITORS {
+        if n > 0 { nap(pause_before(n))? }
+        let post = look_up(link, client) catch {
+            Trouble.Blocked => {
+                problem = .Blocked
+                continue
+            }
+            _ => ?
+        }
+        let tracks: Option<Vec<Format>> = if before.is_empty() { .Some(choose(post, wish)?) } else { same_files(post, before) }
+        if move tracks is .Some(tracks) {
+            if read_to_end(tracks)? { return Found { post, tracks } }
+            problem = .Changed { lacks: "an address that works to the end of the file" }
+        } else {
+            problem = .Changed { lacks: "the file that it had before" }
+        }
+    }
+    fail problem
+}
+
+/// The files of `before` with their new addresses.
+priv fn same_files(post: Post, before: Vec<Format>) -> Option<Vec<Format>> {
+    let out: Vec<Format> = []
+    for old in before {
+        let at = post.formats.find_index({ f => f.id == old.id && f.bytes == old.bytes }) ?? return .None
+        out.push(post.formats[at].clone())
+    }
+    .Some(out)
+}
+
+/// Whether the last bytes can be read. For a limited visitor the first megabytes arrive and the rest does not.
+priv fn read_to_end(tracks: Vec<Format>) -> bool needs { http.Client, std.sys.Clock, Front } fails { Trouble, Stopped } {
+    for f in tracks {
+        let request = part_request(f.address, f.bytes.saturating_sub(END_BYTES), f.bytes) ?? return false
+        if ask(request, END_BYTES)?.status != 206 { return false }
+    }
+    true
+}
+
+/// The bytes from `from` up to, and without, `to`.
+priv fn part_request(address: str, from: u64, to: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.get(address)
+        .with_timeout(TIMEOUT)
+        .with_max_response_bytes(std.u64.MAX)
+        .with_header("Accept", "*/*")?
+        .with_header("Range", "bytes=$from-${to - 1}")?
+}
+
+/// How one request for a piece ended.
+priv enum Attempt {
+    Complete
+    /// The same request may work later.
+    Lost { reason: str }
+    /// The address does not work any more, or not for this visitor.
+    Refused
+}
+
+/// Loads file `n` of the video into `part`, and goes on with what is there already. `before` is the size of the files
+/// that are complete.
+priv fn load(job: Job, mut found: Found, n: u64, part: str, piece: u64, before: u64) needs { http.Client, std.sys.Fs, std.sys.Clock, Front } fails { Trouble, Stopped, std.sys.IoError } {
+    let size = found.tracks[n].bytes
+    let have = trim(part, piece)?
+    let file = std.sys.Fs.open(part, .Append)?
+    defer std.sys.Fs.close_quiet(file)
+    Front.report_progress(.Received { bytes: before + have })
+    let tries: u64 = 0
+    while have < size {
+        let was = have
+        let end = std.num.min((have / piece + 1) * piece, size)
+        match fetch(file, found.tracks[n].address, mut have, end, before)? {
+            .Complete => std.sys.Fs.sync(file, .Stable)?
+            .Lost { reason } => {
+                tries = if have > was { 1 } else { tries + 1 }
+                if tries == TRIES { fail Trouble.Offline { reason: reason.clone() } }
+                nap(pause_before(tries))?
+            }
+            .Refused => { found = find(job.link, job.wish, job.client, found.tracks)? }
+        }
+    }
+}
+
+/// Keeps the whole pieces of an earlier run, and answers how much that is. Each one was safely on the disk before the
+/// next began. Behind them, a power failure can leave zeros.
+priv fn trim(part: str, piece: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(part, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(file)
+    let keep = std.sys.Fs.size(file)?.saturating_sub(1) / piece * piece
+    std.sys.Fs.truncate(file, keep)?
+    keep
+}
+
+/// Appends what arrives of the bytes from `have` to `end`, and moves `have` on.
+priv fn fetch(file: std.os.Fd, address: str, mut have: u64, end: u64, before: u64) -> Attempt needs { http.Client, std.sys.Fs, Front } fails { Stopped, std.sys.IoError } {
+    go_on()?
+    let request = part_request(address, have, end) ?? return .Refused
+    let opened = try { http.Client.open(request)? } catch { e => return .Lost(lost_words(e)) }
+    let (status, headers, body) = opened.into_parts()
+    defer body.close_quiet()
+    if is_busy(status) { return .Lost(status_words(status)) }
+    if status != 206 || !(headers.get("content-range") ?? "").starts_with("bytes $have-") { return .Refused }
+    let told = have
+    while have < end {
+        go_on()?
+        let chunk = http.Client.read_body(mut body, CHUNK) catch { e => return .Lost(lost_words(e)) }
+        let fresh = std.num.min(chunk.data.len(), end - have)
+        std.sys.Fs.write_all(file, chunk.data[..fresh])?
+        have += fresh
+        if have - told >= NEWS_BYTES || have == end {
+            told = have
+            Front.report_progress(.Received { bytes: before + have })
+        }
+        if chunk.done && have < end { return .Lost("The connection was lost.") }
+    }
+    .Complete
+}

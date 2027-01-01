@@ -1,0 +1,12 @@
+/// Saves videos of YouTube. It has no window, starts no other program, and reaches the network, disk and clock only
+/// through services, so tests can replace all three.
+Package {
+    name: "mesu.hirudin"
+    ffi: Ffi { symbols: ["WinHttp*"], windows: Link { libs: ["winhttp"] } }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "mesu.hirudin.sim", source: .Path { path: "sim" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

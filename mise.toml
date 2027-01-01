@@ -23,7 +23,7 @@ run = "blood build mesu.main -o build/mesu.exe"
 
 [tasks.test]
 description = "Run the tests of the app"
-run = "blood test src src/x"
+run = "blood test src src/x src/hirudin"
 
 [tasks.test-firecrawl]
 description = "Run the tests of the Firecrawl copy in vendor/"

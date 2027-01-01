@@ -18,9 +18,9 @@ priv const LEAST_W: f32 = 736.0
 
 /// A new window whose settings file was read.
 priv fn opened(w: f32 = NEW_W, h: f32 = 760.0) -> Play {
-    let p = Play { s: State.new("D:\\app\\downloads", "D:\\app\\pages", "D:\\app\\likes"), ses: ui.Session.open<Msg>(256, w, h) }
+    let p = Play { s: State.new("D:\\app\\downloads", "D:\\app\\pages", "D:\\app\\likes", "D:\\app\\videos"), ses: ui.Session.open<Msg>(256, w, h) }
     p.tell(.Resized { window: ui.Size { w, h }, scale: 1.0 })
-    p.tell(.SettingsRead { choices: Choices {}, likes: LikesChoices {} })
+    p.tell(.SettingsRead { choices: Choices {}, likes: LikesChoices {}, videos: VideoChoices {} })
     p.asked.clear()
     p
 }

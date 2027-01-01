@@ -1,0 +1,30 @@
+namespace mesu
+
+priv const VIDEO_SETTINGS: str = "D:\\app\\settings.toml"
+
+test "the choices for videos are kept beside those of the other tools" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("D:\\app")?
+        assert load_video_choices(VIDEO_SETTINGS)? == VideoChoices {}
+        std.sys.Fs.write(VIDEO_SETTINGS, std.bytes.of_str("retries = 1 # mine\n\n[x_likes]\nlink = \"ada_l\"\n"))?
+        for choice in [VideoChoice.Folder { path: "D:\\clips" }, .Keep { keep: .Sound }, .Quality { quality: 720 }] { remember_video_choice(VIDEO_SETTINGS, choice)? }
+        assert load_video_choices(VIDEO_SETTINGS)? == VideoChoices { folder: "D:\\clips", wish: mesu.hirudin.Wish { keep: .Sound, quality: 720 } }
+        assert load_choices(VIDEO_SETTINGS)?.retries == 1 && load_likes_choices(VIDEO_SETTINGS)?.link == "ada_l"
+        assert std.sys.Fs.read_text(VIDEO_SETTINGS)?.contains("# mine")
+    }
+}
+
+test "the settings file can replace the client, and a mistake in it is named" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("D:\\app")?
+        std.sys.Fs.write(VIDEO_SETTINGS, std.bytes.of_str("[youtube]\noutput_dir = \"clips\"\n[youtube.client]\nname = \"OTHER\"\nnumber = \"7\"\n[youtube.client.device]\nosName = \"Thing\"\n"))?
+        let c = load_video_choices(VIDEO_SETTINGS)?
+        assert c.folder == "D:\\app\\clips"
+        assert c.client.name == "OTHER" && c.client.number == "7" && c.client.version == mesu.hirudin.Client.usual().version
+        assert c.client.device == [mesu.hirudin.Detail { name: "osName", value: "Thing" }]
+        for (text, word) in [("[youtube]\nkeep = \"all\"", "`keep`"), ("[youtube]\nquality = 7", "`quality`"), ("youtube = 1", "`youtube`"), ("[youtube]\nclient = 1", "`client`")] {
+            std.sys.Fs.write(VIDEO_SETTINGS, std.bytes.of_str(text))?
+            assert (try load_video_choices(VIDEO_SETTINGS)) is .Err(e) && e.problem.contains(word)
+        }
+    }
+}

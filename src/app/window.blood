@@ -1,7 +1,7 @@
 /// Opens the window, and joins it to the run and to the tasks that may wait.
 ///
-/// The window's thread owns the state. It sends work to five kinds of tasks and never waits for them: one for the
-/// runs of each tool, one that asks Windows and the disk, and two that make small pictures.
+/// The window's thread owns the state. It sends work to tasks and never waits for them: one for the runs of each tool, one
+/// that asks Windows and the disk, and two that make small pictures.
 namespace mesu
 
 /// What performs a run. A test may put a scripted run in its place.
@@ -48,6 +48,19 @@ pub layer LikesEngine.Real: LikesEngine needs { tls.Tls, std.sys.Fs, std.sys.Clo
     }
 }
 
+/// What saves a video. A test may put a scripted run in its place.
+pub service VideoEngine {
+    /// Like `mesu.hirudin.run`.
+    fn run(job: mesu.hirudin.Job, stop: std.sync.Channel<()>, events: std.sync.Channel<mesu.hirudin.Event>)
+}
+
+/// The YouTube tool's own way to the network, through Windows.
+pub layer VideoEngine.Real: VideoEngine needs { mesu.hirudin.WinHttp, std.sys.Fs, std.sys.Clock } {
+    fn run(job: mesu.hirudin.Job, stop: std.sync.Channel<()>, events: std.sync.Channel<mesu.hirudin.Event>) {
+        provide { mesu.hirudin.WindowsWeb } { mesu.hirudin.run(job, stop, events) }
+    }
+}
+
 /// What a task tells the window's thread. Each `Ask` that goes to a task has one `Note` as its answer.
 priv enum Note {
     RunReturned
@@ -70,8 +83,8 @@ priv const MOST_LIST_BYTES: u64 = 16 * 1024 * 1024
 
 /// Shows the window until the person closes it. A run that still goes on is stopped cleanly first. The settings
 /// file and the downloads are beside `program`.
-pub fn show(program: str) needs { http.Client, Pictures, tls.Tls, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, Desk } {
-    provide { Engine.Real, PageEngine.Real, LikesEngine.Real } {
+pub fn show(program: str) needs { http.Client, Pictures, tls.Tls, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, mesu.hirudin.WinHttp, ui.WindowHost, Desk } {
+    provide { Engine.Real, PageEngine.Real, LikesEngine.Real, VideoEngine.Real } {
         let r = ui.app.Runner<ui.app.Main, Msg>.open()
         defer r.close()
         r.font(SYMBOLS, "Segoe Fluent Icons")
@@ -82,7 +95,7 @@ pub fn show(program: str) needs { http.Client, Pictures, tls.Tls, std.sys.Fs, st
 
 /// Runs an opened window together with its tasks. Asks `more_input` after each frame for events to put in the
 /// window's queue. A test plays the person there, and the program has none.
-pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |mut ui.app.Runner<ui.app.Main, Msg>, State| -> Vec<ui.engine.HostEvent>) needs { Engine, PageEngine, LikesEngine, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, Desk } {
+pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |mut ui.app.Runner<ui.app.Main, Msg>, State| -> Vec<ui.engine.HostEvent>) needs { Engine, PageEngine, LikesEngine, VideoEngine, Pictures, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, Desk } {
     let settings_path = settings_beside(program)
     let jobs = std.sync.Channel.new<Job>(0)
     let commands = std.sync.Channel.new<Command>(0)
@@ -93,6 +106,9 @@ pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |
     let likes_jobs = std.sync.Channel.new<LikesJob>(0)
     let likes_commands = std.sync.Channel.new<mesu.x.Command>(0)
     let likes_events = std.sync.Channel.new<mesu.x.Event>(EVENT_ROOM)
+    let video_jobs = std.sync.Channel.new<mesu.hirudin.Job>(0)
+    let video_stop = std.sync.Channel.new<()>(0)
+    let video_events = std.sync.Channel.new<mesu.hirudin.Event>(EVENT_ROOM)
     let chores = std.sync.Channel.new<Ask>(0)
     let pictures = std.sync.Channel.new<Ask>(0)
     let notes = std.sync.Channel.new<Note>(0)
@@ -100,27 +116,32 @@ pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |
         let runner = fork { run_jobs(jobs, commands, events, notes) }
         let scraper = fork { run_page_jobs(page_jobs, halt, page_events) }
         let liker = fork { run_likes_jobs(likes_jobs, likes_commands, likes_events, notes) }
+        let saver = fork { run_video_jobs(video_jobs, video_stop, video_events) }
         let helper = fork { do_chores(chores, notes, settings_path) }
         let painter_1 = fork { make_pictures(pictures, notes) }
         let painter_2 = fork { make_pictures(pictures, notes) }
-        drive(mut r, State.new(downloads_beside(program), pages_beside(program), likes_beside(program)), jobs, commands, events, page_jobs, halt, page_events, likes_jobs, likes_commands, likes_events, chores, pictures, notes, more_input)
+        drive(mut r, State.new(downloads_beside(program), pages_beside(program), likes_beside(program), videos_beside(program)), jobs, commands, events, page_jobs, halt, page_events, likes_jobs, likes_commands, likes_events, video_jobs, video_stop, video_events, chores, pictures, notes, more_input)
         // A run may still wait for a retry, or for room for its last messages.
         let _ = commands.send(.Stop)
         let _ = likes_commands.send(.Stop)
+        let _ = video_stop.send(())
         std.sync.Channel.close(likes_commands)
         std.sync.Channel.close(likes_jobs)
         std.sync.Channel.close(commands)
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(halt)
         std.sync.Channel.close(page_jobs)
+        std.sync.Channel.close(video_jobs)
         std.sync.Channel.close(chores)
         std.sync.Channel.close(pictures)
         loop { let _ = events.recv() catch { std.sync.ChannelClosed {} => break } }
         loop { let _ = page_events.recv() catch { std.sync.ChannelClosed {} => break } }
         loop { let _ = likes_events.recv() catch { std.sync.ChannelClosed {} => break } }
+        loop { let _ = video_events.recv() catch { std.sync.ChannelClosed {} => break } }
         std.tasks.Task.join_ok(move runner)
         std.tasks.Task.join_ok(move scraper)
         std.tasks.Task.join_ok(move liker)
+        std.tasks.Task.join_ok(move saver)
         std.tasks.Task.join_ok(move helper)
         std.tasks.Task.join_ok(move painter_1)
         std.tasks.Task.join_ok(move painter_2)
@@ -134,6 +155,9 @@ pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |
     std.sync.Channel.release(move likes_jobs)
     std.sync.Channel.release(move likes_commands)
     std.sync.Channel.release(move likes_events)
+    std.sync.Channel.release(move video_jobs)
+    std.sync.Channel.release(move video_stop)
+    std.sync.Channel.release(move video_events)
     std.sync.Channel.release(move chores)
     std.sync.Channel.release(move pictures)
     std.sync.Channel.release(move notes)
@@ -152,6 +176,9 @@ priv fn drive(
     likes_jobs: std.sync.Channel<LikesJob>,
     likes_commands: std.sync.Channel<mesu.x.Command>,
     likes_events: std.sync.Channel<mesu.x.Event>,
+    video_jobs: std.sync.Channel<mesu.hirudin.Job>,
+    video_stop: std.sync.Channel<()>,
+    video_events: std.sync.Channel<mesu.hirudin.Event>,
     chores: std.sync.Channel<Ask>,
     pictures: std.sync.Channel<Ask>,
     notes: std.sync.Channel<Note>,
@@ -199,6 +226,10 @@ priv fn drive(
             } else { 0 }
             tell(mut r, mut s, .Likes(.Run { event, utc_offset }))
         }
+        for _ in 0..EVENTS_A_FRAME {
+            let .Ok(event) = video_events.try_recv() else { break }
+            tell(mut r, mut s, .Videos(.Run { event }))
+        }
         if likes_returned && likes_events.len() == 0 {
             likes_returned = false
             tell(mut r, mut s, .Likes(.RunReturned))
@@ -233,6 +264,12 @@ priv fn drive(
                     let _ = likes_jobs.send(job.clone())
                 }
                 .TellLikes { command } => { let _ = likes_commands.send(command) }
+                .StartVideo { job } => {
+                    // A stop that came when the last run was over.
+                    let _ = video_stop.drain(mut [])
+                    let _ = video_jobs.send(job.clone())
+                }
+                .StopVideo => { let _ = video_stop.send(()) }
                 .Copy { text } => { let _ = ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), text) }
                 .Paste => { if ui.engine.host_clipboard_read(r.window_handle(ui.app.MAIN)) is .Some(text) { tell(mut r, mut s, .Pasted(text)) } }
                 .Release { image } => { let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(image) } }
@@ -240,7 +277,7 @@ priv fn drive(
                 _ => { if chores.send(ask.clone()).is_ok() { open_asks += 1 } }
             }
         }
-        r.set_idle_wait_ms(if s.phase.is_active() || s.scraper.phase.is_active() || s.likes.phase.is_active() || open_asks > 0 || s.needs_time() { BUSY_WAIT_MS } else { IDLE_WAIT_MS })
+        r.set_idle_wait_ms(if s.phase.is_active() || s.scraper.phase.is_active() || s.likes.phase.is_active() || s.videos.phase.is_active() || open_asks > 0 || s.needs_time() { BUSY_WAIT_MS } else { IDLE_WAIT_MS })
         for ev in more_input(mut r, s) {
             let _ = ui.WindowHost.post_event(r.window_handle(ui.app.MAIN), ev.kind.to_u64(), ev.mods.to_u64(), ev.a.to_i64(), ev.b.to_i64())
         }
@@ -291,7 +328,7 @@ pub fn Places.of(scene: ui.Scene<Msg>) -> Places {
 /// What to tell the state about places that it does not know yet.
 pub fn Places.changes(p: Places, s: State) -> Vec<Msg> {
     let out: Vec<Msg> = []
-    let grid = if s.tool is .Likes { s.likes.files.grid } else { s.files.grid }
+    let grid = match s.tool { .Likes => s.likes.files.grid, .Videos => s.videos.files.grid, .Images | .Pages => s.files.grid }
     if p.files is .Some(at) && (at.w != grid.w || at.h != grid.h) { out.push(.Files { tool: s.tool, msg: .Placed { w: at.w, h: at.h } }) }
     let list = s.scraper.list
     if p.pages is .Some(at) && (at.w != list.w || at.h != list.h) { out.push(.Scraper(.Placed { place: .Pages, w: at.w, h: at.h })) }
@@ -326,6 +363,14 @@ priv fn run_likes_jobs(jobs: std.sync.Channel<LikesJob>, commands: std.sync.Chan
     }
 }
 
+priv fn run_video_jobs(jobs: std.sync.Channel<mesu.hirudin.Job>, stop: std.sync.Channel<()>, events: std.sync.Channel<mesu.hirudin.Event>) needs { VideoEngine } {
+    defer std.sync.Channel.close(events)
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        VideoEngine.run(job, stop, events)
+    }
+}
+
 /// Does the work that waits for a person, for Windows or for a file, one after the other.
 priv fn do_chores(chores: std.sync.Channel<Ask>, notes: std.sync.Channel<Note>, settings_path: str) needs { Desk, std.sys.Fs } {
     loop {
@@ -336,16 +381,23 @@ priv fn do_chores(chores: std.sync.Channel<Ask>, notes: std.sync.Channel<Note>, 
 
 priv fn chore(ask: Ask, settings_path: str) -> Option<Msg> needs { Desk, std.sys.Fs } {
     match ask {
-        .ReadSettings => .Some(try { .SettingsRead { choices: load_choices(settings_path)?, likes: load_likes_choices(settings_path)? } } catch { BadSettings { problem } => .Trouble(problem.clone()) })
+        .ReadSettings => .Some(try { .SettingsRead { choices: load_choices(settings_path)?, likes: load_likes_choices(settings_path)?, videos: load_video_choices(settings_path)? } } catch { BadSettings { problem } => .Trouble(problem.clone()) })
         .Remember { choice } => try { remember(settings_path, choice)?; .None } catch {
             BadSettings { problem } => .Some(.Trouble("Your choice was not saved for the next time. $problem"))
         }
         .RememberLikes { choice } => try { remember_likes(settings_path, choice)?; .None } catch {
             BadSettings { problem } => .Some(.Trouble("Your choice was not saved for the next time. $problem"))
         }
+        .RememberVideos { choice } => try { remember_video_choice(settings_path, choice)?; .None } catch {
+            BadSettings { problem } => .Some(.Trouble("Your choice was not saved for the next time. $problem"))
+        }
         .PickPath { what } => {
             let path = Desk.pick_path(what) catch { DeskFailed {} => return .Some(.Trouble("Windows could not show the dialog.")) }
-            path.map { move path => .Likes(.Chosen(if what is .CookieFile { .CookieFile { path } } else { .Folder { path } })) }
+            path.map { move path => match what {
+                .CookieFile => .Likes(.Chosen(.CookieFile { path }))
+                .LikesFolder => .Likes(.Chosen(.Folder { path }))
+                .VideosFolder => .Videos(.Chosen(.Folder { path }))
+            } }
         }
         .PickLists => .Some(try { .ListsPicked(Desk.pick()?) } catch { DeskFailed {} => .Trouble("Windows could not show the dialog.") })
         .ReadLists { paths } => .Some(read_lists(paths))

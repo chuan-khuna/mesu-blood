@@ -60,6 +60,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                         }
                         .Pages => draw_scraper(s, p, mut v)
                         .Likes => draw_likes(s, p, mut v)
+                        .Videos => draw_videos(s, p, mut v)
                     }
                 }
             }
@@ -70,6 +71,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 .Images => draw_settings(s, p, mut v)
                 .Pages => draw_scraper_settings(s, p, mut v)
                 .Likes => draw_likes_settings(s, p, mut v)
+                .Videos => draw_videos_settings(s, p, mut v)
             }
             .Generator => draw_generator(s, p, mut v)
         }
@@ -251,7 +253,7 @@ priv fn draw_title(p: Palette, mut v: ui.View<Msg>) {
 }
 
 /// The tools of the app, in the order of the list at the left.
-priv const TOOLS: [(str, str, Tool); 3] = [("images", "Images", .Images), ("pages", "Firecrawl", .Pages), ("likes", "X likes", .Likes)]
+priv const TOOLS: [(str, str, Tool); 4] = [("images", "Images", .Images), ("pages", "Firecrawl", .Pages), ("likes", "X likes", .Likes), ("videos", "YouTube", .Videos)]
 priv const NAV_ROW_H: f32 = 74.0
 /// Two points for each pixel of an icon, so that its pixels are all of one size.
 priv const NAV_ICON: f32 = 32.0
@@ -266,7 +268,7 @@ priv fn draw_nav(s: State, p: Palette, mut v: ui.View<Msg>) {
     v.col("nav", ui.Box { style: area, w: .Fixed { pt: NAV_W - 1.0 }, h: .Fill, gap: 2.0 }) { mut v =>
         for (key, label, tool) in TOOLS {
             let is_open = s.tool == tool
-            let is_working = match tool { .Images => s.phase.is_active(), .Pages => s.scraper.phase.is_active(), .Likes => s.likes.phase.is_active() }
+            let is_working = match tool { .Images => s.phase.is_active(), .Pages => s.scraper.phase.is_active(), .Likes => s.likes.phase.is_active(), .Videos => s.videos.phase.is_active() }
             v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: NAV_ROW_H } }) { mut v =>
                 let bg = if is_open { p.panel } else { p.page }
                 let ground = v.style(ui.Style { font: HIDDEN, bg: .Some(bg), hover_bg: .Some(ui.Color.over_srgb(bg, p.text, 0.08)) })

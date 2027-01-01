@@ -69,16 +69,16 @@ priv fn draw_likes_choices(l: Likes, p: Palette, mut v: ui.View<Msg>) {
     }
     let file = l.choices.cookie_file
     let (words, color) = if !file.is_empty() { (file.clone(), p.text) } else if l.needs_cookie_file { ("Choose the file first.", p.danger) } else { ("Not chosen yet. It holds your X login.", p.muted) }
-    draw_path(p, mut v, "cookies", "login", words, color, "Choose cookie file", .CookieFile)
-    draw_path(p, mut v, "folder", "save to", l.next_folder(), p.text, "Choose folder", .Folder)
+    draw_path(p, mut v, "cookies", "login", words, color, "Choose cookie file", .Likes(.PickAsked { what: .CookieFile }))
+    draw_path(p, mut v, "folder", "save to", l.next_folder(), p.text, "Choose folder", .Likes(.PickAsked { what: .LikesFolder }))
 }
 
 /// One line for a path: what it is for, the path, and the button to choose another one.
-priv fn draw_path(p: Palette, mut v: ui.View<Msg>, key: str, title: str, path: str, color: ui.Color, label: str, what: LikesPath) {
+priv fn draw_path(p: Palette, mut v: ui.View<Msg>, key: str, title: str, path: str, color: ui.Color, label: str, move pick: Msg) {
     v.row(key, ui.Box { gap: 20.0, align: .Center }) { mut v =>
         side_word(mut v, p, title)
         line(mut v, "path", path, 13.0, TEXT, color)
-        button(mut v, p, "choose", label, .Plain, true, .Likes(.PickAsked { what }))
+        button(mut v, p, "choose", label, .Plain, true, move pick)
     }
 }
 

@@ -1,0 +1,60 @@
+namespace mesu.hirudin
+
+/// A free film that YouTube has had since 2014, Big Buck Bunny. When it does not work either, YouTube changed.
+priv const KNOWN_VIDEO: str = "aqz-KE-bpKQ"
+
+/// Saves one video. Reports every step on `events`, ending with `Event.Ended`. The caller must keep receiving, because
+/// a full channel makes the run wait. A message on `stop` ends the run soon.
+pub fn run(job: Job, stop: std.sync.Channel<()>, events: std.sync.Channel<Event>) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    run_in_pieces(job, PIECE, stop, events)
+}
+
+/// A test takes small pieces.
+priv fn run_in_pieces(job: Job, piece: u64, stop: std.sync.Channel<()>, events: std.sync.Channel<Event>) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    provide { LiveFront(stop, events) } {
+        let ending = try { save(job, piece)? } catch {
+            Stopped {} => .Stopped
+            std.sys.IoError { kind, .. } => .Failed(.Disk { reason: kind.message() })
+            e => .Failed(explain(job, e))
+        }
+        Front.report(.Ended { ending })
+    }
+}
+
+priv fn save(job: Job, piece: u64) -> Ending needs { http.Client, std.sys.Fs, std.sys.Clock, Front } fails { Trouble, Stopped, std.sys.IoError } {
+    let found = find(job.link, job.wish, job.client, [])?
+    let id = job.link.id
+    let path = in_folder(job.folder, file_name(found.post, id, found.tracks))
+    if (try std.sys.Fs.stat(path)).ok() is .Some(old) { return .Saved { path, bytes: old.len, is_new: false } }
+    std.sys.Fs.make_dir_all(job.folder)?
+    let bytes: u64 = 0
+    for f in found.tracks { bytes += f.bytes }
+    Front.report(.Found { title: found.post.title.clone(), author: found.post.author.clone(), quality: found.tracks[0].quality, bytes })
+    // The size is in the name, so what is there already is a part of the same file.
+    let parts = [in_folder(job.folder, "$id.${f.id}.${f.bytes}.part") for f in found.tracks]
+    let before: u64 = 0
+    for n in 0..parts.len() {
+        load(job, mut found, n, parts[n], piece, before)?
+        before += found.tracks[n].bytes
+    }
+    Front.report(.Building)
+    let whole = in_folder(job.folder, "$id.part")
+    let built: Option<str> = try { build(parts, whole)?; .None } catch {
+        // The same bytes would give the same answer next time.
+        Trouble.Changed { lacks } => .Some(lacks.clone())
+        _ => ?
+    }
+    if built is .None { std.sys.Fs.rename(whole, path)? } else { let _ = try std.sys.Fs.remove(whole) }
+    for part in parts { let _ = try std.sys.Fs.remove(part) }
+    if built is .Some(lacks) { fail Trouble.Changed { lacks } }
+    .Saved { path, bytes: std.sys.Fs.stat(path)?.len, is_new: true }
+}
+
+/// Tells a change at YouTube from a problem with one video.
+priv fn explain(job: Job, trouble: Trouble) -> Trouble needs { http.Client, std.sys.Clock, Front } {
+    let .Changed { lacks } = trouble else { return trouble.clone() }
+    let works = try { let _ = find(Link { id: KNOWN_VIDEO }, Wish {}, job.client, [])?; true } catch { _ => false }
+    if works { .OnlyThisVideo { lacks: lacks.clone() } } else { trouble.clone() }
+}
+
+priv fn in_folder(folder: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), folder, name) }

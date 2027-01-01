@@ -1,0 +1,121 @@
+/// Asks YouTube what it has for a link, as one of its own programs does. What the answers mean was learned from
+/// yt-dlp, `extractor/youtube/_video.py`.
+namespace mesu.hirudin
+
+priv const PLAYER: str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+/// More than any page or answer has.
+priv const MOST_TEXT: u64 = 32 * 1024 * 1024
+
+/// Asks as a visitor who was never there before. YouTube limits some visitors, and then only a new one helps.
+priv fn look_up(link: Link, client: Client) -> Post needs { http.Client, std.sys.Clock, Front } fails { Trouble, Stopped } {
+    let visitor = new_visitor(link, client)?
+    let answer = ask(player_request(link, client, visitor) ?? fail Trouble.Changed { lacks: "a client that can be named in a request" }, MOST_TEXT)?
+    if answer.status != 200 { fail Trouble.Changed { lacks: "an answer about the video, and sends HTTP ${answer.status}" } }
+    read_player(text_of(answer)) catch {
+        std.json.Bad { .. } => fail Trouble.Changed { lacks: "a known answer about the video" }
+        _ => ?
+    }
+}
+
+/// The name that YouTube's page gives to each new visitor. Without one, the player asks for a login.
+priv fn new_visitor(link: Link, client: Client) -> str needs { http.Client, std.sys.Clock, Front } fails { Trouble, Stopped } {
+    let request = page_request(link, client) ?? fail Trouble.Changed { lacks: "a client that can be named in a request" }
+    let page = text_of(ask(request, MOST_TEXT)?)
+    between(page, "\"VISITOR_DATA\":\"", "\"") ?? fail Trouble.Changed { lacks: "a name for a new visitor" }
+}
+
+priv fn page_request(link: Link, client: Client) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.get(link.address())
+        .with_timeout(TIMEOUT)
+        .with_header("User-Agent", client.user_agent)?
+        .with_header("Accept-Language", "en")?
+        // In Europe, YouTube shows a question about cookies in place of the page without this answer to it.
+        .with_header("Cookie", "SOCS=CAI")?
+}
+
+priv fn player_request(link: Link, client: Client, visitor: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let who = "\"clientName\":${quoted(client.name)},\"clientVersion\":${quoted(client.version)},\"userAgent\":${quoted(client.user_agent)},\"visitorData\":${quoted(visitor)}"
+    for d in client.device { who.push(",${quoted(d.name)}:${quoted(d.value)}") }
+    let data = "{\"context\":{\"client\":{$who,\"hl\":\"en\",\"timeZone\":\"UTC\",\"utcOffsetMinutes\":0}},\"videoId\":${quoted(link.id)},\"playbackContext\":{\"contentPlaybackContext\":{\"html5Preference\":\"HTML5_PREF_WANTS\"}},\"contentCheckOk\":true,\"racyCheckOk\":true}"
+    http.ClientRequest { method: .Post, url: PLAYER, body: .Json { data } }
+        .with_timeout(TIMEOUT)
+        .with_header("Content-Type", "application/json")?
+        .with_header("User-Agent", client.user_agent)?
+        .with_header("Origin", "https://www.youtube.com")?
+        .with_header("X-YouTube-Client-Name", client.number)?
+        .with_header("X-YouTube-Client-Version", client.version)?
+        .with_header("X-Goog-Visitor-Id", visitor)?
+}
+
+priv fn quoted(text: str) -> str { std.json.encode(text) }
+
+priv fn text_of(answer: Answer) -> str { std.text.from_utf8_lossy(answer.body) }
+
+priv fn between(text: str, before: str, after: str) -> Option<str> {
+    let from = (text.find(before) ?? return .None) + before.len()
+    let to = text.find_from(after, from) ?? return .None
+    .Some(text[from..to].clone())
+}
+
+priv fn read_player(text: str) -> Post fails { std.json.Bad, Trouble } {
+    let root = std.json.Cursor.new(text)
+    let state = root.field("playabilityStatus")?
+    let status = state.str_or("status", "")?
+    let reason = state.str_or("reason", "")?
+    let details = root.opt_field("videoDetails")?
+    let is_live = if details is .Some(d) { d.bool_or("isLive", false)? || d.bool_or("isUpcoming", false)? || d.bool_or("isPostLiveDvr", false)? } else { false }
+    if is_live || status == "LIVE_STREAM_OFFLINE" { fail Trouble.Live }
+    if reason.contains("not a bot") { fail Trouble.Blocked }
+    if status != "OK" { fail Trouble.Refused { reason: if reason.is_empty() { status } else { reason } } }
+    let about = details ?? fail Trouble.Changed { lacks: "the title" }
+    let seconds = std.num.parse_u64(about.str_or("lengthSeconds", "0")?) ?? 0
+    let formats: Vec<Format> = []
+    let list = root.field("streamingData")?.field("adaptiveFormats")?
+    while list.next_elem()? is .Some(f) { if read_format(f, seconds)? is .Some(format) { formats.push(format) } }
+    // A client that YouTube closes still gets the list, but the addresses are gone from it.
+    if formats.is_empty() { fail Trouble.Changed { lacks: "an address for any file" } }
+    Post { title: about.str_or("title", "")?, author: about.str_or("author", "")?, formats }
+}
+
+/// Absent when this program cannot use the format.
+priv fn read_format(f: std.json.Cursor, seconds: u64) -> Option<Format> fails { std.json.Bad } {
+    let address = f.opt_str("url")? ?? return .None
+    let bytes = std.num.parse_u64(f.str_or("contentLength", "")?) ?? return .None
+    let kind = f.str_or("mimeType", "")?
+    let is_video = kind.starts_with("video/mp4")
+    if !is_video && !kind.starts_with("audio/mp4") || !address.starts_with("https://") || bytes == 0 { return .None }
+    // YouTube has files that break off early.
+    let ms = std.num.parse_u64(f.str_or("approxDurationMs", "")?) ?? seconds * 1000
+    if ms < seconds * 500 { return .None }
+    let id = "${f.u64_or("itag", 0)?}"
+    let worth: i64 = 0
+    if f.opt_field("audioTrack")? is .Some(track) {
+        let name = std.text.ascii_lower_str(track.str_or("displayName", "")?)
+        // Many videos also have translated voices.
+        worth = if name.contains("descriptive") { -10 } else if name.contains("original") { 10 } else if track.bool_or("audioIsDefault", false)? { 5 } else { 0 }
+        id.push("-${plain(track.str_or("id", "")?)}")
+    }
+    // The same sound with less difference between quiet and loud.
+    if f.bool_or("isDrc", false)? {
+        worth -= 1
+        id.push("-drc")
+    }
+    if f.str_or("qualityLabel", "")?.contains("HDR") { worth -= 1 }
+    .Some(Format {
+        id, address, is_video, bytes, worth,
+        codec: between(kind, "codecs=\"", "\"") ?? "",
+        quality: if is_video { std.num.min(f.u64_or("width", 0)?, f.u64_or("height", 0)?) } else { 0 },
+        bitrate: f.u64_or("bitrate", 0)?,
+    })
+}
+
+/// `text` with nothing that does not belong in the name of a file.
+priv fn plain(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let is_plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+        out.push(if is_plain { text[i..i + 1] } else { "_" })
+    }
+    out
+}

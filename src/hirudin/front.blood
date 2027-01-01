@@ -1,0 +1,38 @@
+/// The window's side of a run.
+namespace mesu.hirudin
+
+/// The person stopped the run.
+@derive(Copy, Eq)
+priv struct Stopped {}
+
+priv shareable service Front {
+    fn report(move event: Event);
+    /// Reports a number that a later report replaces, so it is dropped when the window is busy.
+    fn report_progress(move event: Event);
+    /// Once true, always true.
+    fn is_stopped() -> bool;
+}
+
+priv layer LiveFront(stop: std.sync.Channel<()>, events: std.sync.Channel<Event>): Front {
+    let stopped: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn report(move event: Event) { let _ = events.send(move event) }
+    fn report_progress(move event: Event) { let _ = events.try_send(move event) }
+    fn is_stopped() -> bool {
+        std.sync.Shared.with_mutex(stopped) { mut s =>
+            if stop.try_recv().is_ok() || std.tasks.scope_cancelled() { s = true }
+            s
+        }
+    }
+}
+
+/// Call it between two steps that may take long.
+priv fn go_on() needs { Front } fails { Stopped } { if Front.is_stopped() { fail Stopped {} } }
+
+/// Waits, and ends at once when the person stops the run.
+priv fn nap(seconds: i64) needs { Front, std.sys.Clock } fails { Stopped } {
+    for _ in 0..seconds.to_u64() * 10 {
+        go_on()?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}

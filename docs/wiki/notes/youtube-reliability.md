@@ -16,17 +16,18 @@ nearly always, repair itself when it can, and say clearly when it cannot. All nu
 | Ask for the address just before the download | [addresses end](link-expiry.md) |
 | At most a few tries, with pauses | many requests make YouTube ask for a login |
 
-With these rules 12 of 12 public videos were ready to load, up to 1 GB.
+With these rules 12 of 12 public videos were ready to load, up to 1 GB. [Hirudin](hirudin.md) follows all of them, and [every public
+video that it was given](../raw/hirudin-checks-2027-01-01.md) arrived.
 
 ## 2. Keep what changes outside the program
 
-Client name, version, number, user agent and order belong in a small file, not in the code. When YouTube closes a client, a new line
-repairs the app without a new build. Check the file as strictly as a link, because it decides what the app sends.
+The client is built in, and the table `[youtube.client]` in `settings.toml` replaces it. When YouTube closes the client, this
+[repairs the app](hirudin.md#when-youtube-changes) without a new build. It can hold one client and no order of several.
 
 ## 3. Have a second way that fails for other reasons
 
 `visionos` needs no JavaScript. `tv_samsung` does, and it worked on the same day. The other clients gave at most one format. The goal
-is a rewrite, so `yt-dlp.exe` and deno are no way out, and the second way is **a JavaScript interpreter in Blood**.
+is a rewrite, so `yt-dlp.exe` and deno are no way out, and the second way is **a JavaScript interpreter in Blood**. It is not written yet.
 
 It is a limited job ([measured](../raw/youtube-player-js-2027-01-01.md)): the player has 2.7 MB and about 15,000 functions, but only
 221 of them run, in 1,470 calls, and none is async or a generator.
@@ -40,9 +41,11 @@ It is a limited job ([measured](../raw/youtube-player-js-2027-01-01.md)): the pl
 
 ## 4. Notice it early and say it clearly
 
-- A test button asks for one known free film, Big Buck Bunny. If this fails, YouTube changed. If it works, the video is the problem.
-- Separate messages: needs an age check, live, removed, "YouTube changed", no connection. Only the last two are worth another try.
-- Write the client, the step and the HTTP status to a log. Never the address, because it holds a signature.
+- When an answer lacks something, the run itself asks for one known free film, Big Buck Bunny. If this fails, YouTube changed. If it
+  works, the video is the problem. So no test button is needed.
+- Separate messages (`Trouble`): refused with YouTube's own sentence, taken for a robot, live, changed, no connection, full disk.
+- A problem that the next video would have too stops the list and keeps it. Any other one goes to the failed videos, and the list goes on.
+- The message names what is missing. There is no log file, and no message holds an address, because that has a signature.
 
 ## What stays out
 

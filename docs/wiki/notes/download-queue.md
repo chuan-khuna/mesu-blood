@@ -23,5 +23,12 @@ An item in the queue has exactly one state, and each holds only what it needs:
 - **Clean up** parts after success. After a failure keep them if they can [go on](resumable-downloads.md).
 - **A post with many files** opens a dialog with previews. All is the default.
 
-In Mesu: commands on one channel, events on another, as for [the other tools](architecture.md). `app/gallery.blood` already shows
-arriving, saved and failed files. A tool is one line in `TOOLS` and one drawing.
+## In Mesu
+
+`app/videos.blood` keeps the list, and [Hirudin](hirudin.md) saves one video at a time. The field takes several links with spaces between
+them, and new ones can be added during a run. A link that is none stays in the field.
+
+- **Stop** ends the run, puts its video back in front, and keeps the list. **Continue** is the same button as Start.
+- **Retry** puts the failed videos behind the others.
+- There is one bar for the whole video, counted in bytes, and no list of steps.
+- The list is not in a file. After a new start of the program the person pastes the link again, and the `.part` files go on.

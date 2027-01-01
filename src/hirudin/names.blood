@@ -1,0 +1,45 @@
+/// The name of a saved file: title, quality and id, as in `A day at sea (1080p) [aqz-KE-bpKQ].mp4`. The id keeps videos
+/// with the same title apart.
+namespace mesu.hirudin
+
+/// Letters of a title, in the units that Windows counts. It allows 255 for the whole name.
+priv const MOST_UNITS: u64 = 120
+
+/// Letters that Windows refuses in a name, and wide ones that look the same.
+priv const TWINS: [(str, str); 9] = [
+    ("<", "＜"), (">", "＞"), (":", "："), ("\"", "＂"), ("/", "／"), ("\\", "＼"), ("|", "｜"), ("?", "？"), ("*", "＊"),
+]
+
+priv fn file_name(post: Post, id: str, tracks: Vec<Format>) -> str {
+    let title = title_for_file(post.title)
+    let quality = tracks[0].quality
+    if quality == 0 { return "$title [$id].m4a" }
+    "$title (${quality}p${if tracks.len() == 1 { ", no sound" } else { "" }}) [$id].mp4"
+}
+
+/// A title comes from a stranger, and nothing in it may lead out of the folder.
+priv fn title_for_file(title: str) -> str {
+    let out = ""
+    let units: u64 = 0
+    for c in title.chars() {
+        units += if c > 0xffff { 2 } else { 1 }
+        if units > MOST_UNITS { break }
+        if c >= ' ' && c != 127 { out.push_char(c) }
+    }
+    for (letter, twin) in TWINS { out = out.replace(letter, twin) }
+    // A full stop at the start hides a file from some programs.
+    let from: u64 = 0
+    while from < out.len() && (out.byte(from) == '.' || out.byte(from) == ' ') { from += 1 }
+    let clean: str = out[from..].trim().clone()
+    if clean.is_empty() { return "video" }
+    if is_device(clean) { "_$clean" } else { clean }
+}
+
+/// Names that Windows keeps for devices, whatever follows a full stop.
+priv fn is_device(name: str) -> bool {
+    let base = std.text.ascii_lower_str(name[..name.find(".") ?? name.len()].trim().clone())
+    match base {
+        "con" | "prn" | "aux" | "nul" => true
+        b => b.len() == 4 && (b.starts_with("com") || b.starts_with("lpt")) && b.byte(3) >= '0' && b.byte(3) <= '9'
+    }
+}

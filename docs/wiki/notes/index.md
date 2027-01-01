@@ -9,7 +9,7 @@
 ## Media downloaders
 
 - [A media downloader in Blood](media-downloader-in-blood.md) - the answer: the core of yt-dlp yes, its sites one by one; what is missing in Blood, the shape, and the open decisions
-- [Hirudin](hirudin.md) - the proposed package `mesu.hirudin`: its name, files, types, the way to the network through Windows, and the order
+- [Hirudin](hirudin.md) - the engine of the YouTube tool: its files, the way of a video, which picture it takes, what to do when YouTube changes, and what comes next
 - [cobalt](cobalt.md) - summary: one input, 21 sites, separate steps, and which half a desktop program does not need
 - [yt-dlp](yt-dlp.md) - summary: a strict contract, 2,040 extractors, and what their upkeep costs
 - [Link matching](link-matching.md) - any form of a link becomes one site and one id
@@ -17,12 +17,12 @@
 - [Page data](page-data.md) - where sites keep the address of the media, best places first, and links of unknown sites
 - [Action decision](action-decision.md) - a pure step that turns what exists and what is wanted into a plan
 - [Format choice](format-choice.md) - sort by a list of values; why h264 is the better default
-- [Containers and merging](containers-and-merging.md) - remux, join and transcode; how to join fragmented MP4 without ffmpeg
+- [Containers and merging](containers-and-merging.md) - remux, join and transcode; how the fragments of YouTube become an ordinary MP4 without ffmpeg
 - [Resumable downloads](resumable-downloads.md) - `.part`, `Range`, checks, chunks, and what `src/x/` has already
 - [Fragment downloads](fragment-downloads.md) - HLS and DASH, keys, order, missing pieces
 - [Link expiry](link-expiry.md) - keep the request and not the address; renew after a 403
 - [YouTube](youtube.md) - clients, challenges, tokens, and the way without JavaScript that worked on 2027-01-01
-- [Reliable YouTube](youtube-reliability.md) - the rules for each download, limited visitor ids, clients as data, a JavaScript interpreter as the second way, and early warning
+- [Reliable YouTube](youtube-reliability.md) - the rules for each download, limited visitor ids, the client in the settings file, a JavaScript interpreter as the second way, and clear messages
 - [Browser impersonation](browser-impersonation.md) - TLS fingerprints, why YouTube refuses Blood's TLS, and the TLS of Windows as the way around
 - [Browser cookies](browser-cookies.md) - logins through a cookie file or the browser's own store
 - [Download queue](download-queue.md) - the window: one input, states, steps, progress, another try

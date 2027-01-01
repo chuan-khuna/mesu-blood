@@ -1,0 +1,202 @@
+/// The YouTube tool, as one value inside `State`: a list of videos to save, the one that loads now, and what came of
+/// the others. The window keeps the list, and each run saves one video.
+namespace mesu
+
+@derive(Copy, Eq, Show)
+pub enum VideoPhase {
+    /// No run. Videos may still wait, after a stop or a problem.
+    Idle
+    /// The run asks YouTube about the video.
+    Looking
+    Loading
+    /// The run builds the file from what arrived.
+    Building
+    /// The run knows that it should stop, and has not ended yet.
+    Stopping
+}
+
+/// Whether a run can still change files.
+pub fn VideoPhase.is_active(p: VideoPhase) -> bool { !(p is .Idle) }
+
+pub struct Videos {
+    /// The links as they were typed. Start takes the good ones out.
+    pub links: str = ""
+    /// A sentence for the field, when Start cannot use what is in it.
+    pub link_problem: Option<str> = .None
+    pub choices: VideoChoices = VideoChoices {}
+    /// The folder `videos` beside the program.
+    pub usual_folder: str
+
+    pub phase: VideoPhase = .Idle
+    /// The video of the run.
+    pub job: Option<mesu.hirudin.Job> = .None
+    /// The videos after that one.
+    pub waiting: Vec<mesu.hirudin.Job> = []
+    /// Why the list does not go on, when the next video would have the same problem.
+    pub problem: Option<str> = .None
+    /// What YouTube told about the video. Empty until then.
+    pub title: str = ""
+    pub author: str = ""
+    /// 0 for sound alone.
+    pub quality: u64 = 0
+    pub received: u64 = 0
+    pub total: u64 = 0
+    /// What `files.failed` holds, for another try.
+    pub failed_jobs: Vec<mesu.hirudin.Job> = []
+    pub files: Gallery = Gallery { tool: .Videos }
+}
+
+pub enum VideosMsg {
+    // From the person.
+    LinksEdited { text: str }
+    Chosen { choice: VideoChoice }
+    FolderAsked
+    /// Adds the links of the field to the list, and begins with the first video when no run goes on.
+    StartAsked
+    StopAsked
+    /// Empties the list.
+    ClearAsked
+    RetryAsked
+
+    /// From the run.
+    Run { event: mesu.hirudin.Event }
+}
+
+/// Where the next video goes.
+pub fn Videos.next_folder(l: Videos) -> str { if l.choices.folder.is_empty() { l.usual_folder.clone() } else { l.choices.folder.clone() } }
+
+/// How much of the video arrived, from 0 to 1.
+pub fn Videos.part(l: Videos) -> f32 { if l.total == 0 { 0.0 } else { l.received.to_f32() / l.total.to_f32() } }
+
+pub fn State.update_videos(mut s: State, move msg: VideosMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .LinksEdited { text } => {
+            s.videos.links = text
+            s.videos.link_problem = .None
+        }
+        .Chosen { choice } => {
+            s.videos.choices.take(choice)
+            s.asks.push(.RememberVideos { choice })
+        }
+        .FolderAsked => s.asks.push(.PickPath { what: .VideosFolder })
+        .StartAsked => {
+            if s.is_closing { return }
+            s.notice = .None
+            s.videos.take_links()
+            if s.videos.link_problem.is_some() { cmds.focus(video_links_id()) }
+            s.next_video()
+        }
+        .StopAsked => s.stop_videos()
+        .ClearAsked => {
+            s.videos.waiting.clear()
+            s.videos.problem = .None
+        }
+        .RetryAsked => {
+            if s.is_closing { return }
+            for job in std.mem.take(mut s.videos.failed_jobs) { s.videos.waiting.push(job.clone()) }
+            s.videos.files.begin_retry()
+            s.next_video()
+        }
+        .Run { event } => s.hear_videos(event, mut cmds)
+    }
+}
+
+/// Moves the links of the field to the list. What is no link stays in the field.
+priv fn Videos.take_links(mut l: Videos) {
+    let rest: Vec<str> = []
+    for word in std.text.split_whitespace(l.links) {
+        let .Ok(link) = try mesu.hirudin.Link.parse(word) else {
+            rest.push(word.clone())
+            continue
+        }
+        l.add(mesu.hirudin.Job { link, folder: l.next_folder(), wish: l.choices.wish, client: l.choices.client.clone() })
+    }
+    l.link_problem = if !rest.is_empty() { .Some("This is no link to a YouTube video. Mesu takes single videos, and no channels or playlists.") }
+        else if l.links.trim().is_empty() && l.waiting.is_empty() && !l.phase.is_active() { .Some("Paste the link to a YouTube video first.") }
+        else { .None }
+    l.links = std.text.join(rest, " ")
+}
+
+/// The same video twice in the list would load twice.
+priv fn Videos.add(mut l: Videos, move job: mesu.hirudin.Job) {
+    if l.job is .Some(now) && is_same(now, job) || l.waiting.any({ w => is_same(w, job) }) { return }
+    if l.failed_jobs.find_index({ f => is_same(f, job) }) is .Some(at) {
+        let _ = try l.failed_jobs.remove(at)
+        l.files.drop_failed(at)
+    }
+    l.waiting.push(job)
+}
+
+/// Puts the video of a run that did not finish before the others.
+priv fn Videos.put_back(mut l: Videos, move job: mesu.hirudin.Job) {
+    let rest = std.mem.take(mut l.waiting)
+    l.waiting.push(job)
+    l.waiting.append_move(rest)
+}
+
+priv fn is_same(a: mesu.hirudin.Job, b: mesu.hirudin.Job) -> bool { a.link == b.link && a.wish == b.wish }
+
+/// Begins with the first video of the list, unless a run goes on.
+priv fn State.next_video(mut s: State) {
+    if s.videos.phase.is_active() { return }
+    let job = s.videos.waiting.remove(0) ?? return
+    s.videos.problem = .None
+    s.videos.title = ""
+    s.videos.author = ""
+    s.videos.received = 0
+    s.videos.total = 0
+    s.videos.phase = .Looking
+    s.videos.job = .Some(job.clone())
+    s.asks.push(.StartVideo { job })
+}
+
+pub fn State.stop_videos(mut s: State) {
+    if s.videos.phase is .Idle | .Stopping { return }
+    s.videos.phase = .Stopping
+    s.asks.push(.StopVideo)
+}
+
+/// Takes in what the run reports.
+priv fn State.hear_videos(mut s: State, event: mesu.hirudin.Event, mut cmds: ui.Cmds<Msg>) {
+    match event {
+        .Found { title, author, quality, bytes } => {
+            s.videos.title = title.clone()
+            s.videos.author = author.clone()
+            s.videos.quality = quality
+            s.videos.total = bytes
+            if s.videos.phase is .Looking { s.videos.phase = .Loading }
+        }
+        .Received { bytes } => s.videos.received = bytes
+        .Building => { if s.videos.phase is .Loading { s.videos.phase = .Building } }
+        .Ended { ending } => {
+            // A stop ends the list too, also when it came too late for this video.
+            let goes_on = !(s.videos.phase is .Stopping)
+            s.videos.phase = .Idle
+            let .Some(job) = std.mem.take(mut s.videos.job) else { return }
+            match ending {
+                .Saved { path, bytes, is_new } => s.videos.files.add(job.link.id(), SavedFile {
+                    name: name_in(path)
+                    media: SavedMedia.check(path)
+                    note: if is_new { size_words(bytes) } else { "Was there already" }
+                    kind: if job.wish.keep is .Sound { "Sound" } else { "Video" }
+                    about: if s.videos.author.is_empty() { "" } else { "by ${s.videos.author}" }
+                })
+                .Failed { trouble } => if concerns_all(trouble) {
+                    s.videos.problem = .Some(trouble_words(trouble))
+                    s.videos.put_back(job)
+                } else {
+                    s.videos.files.add_failed(job.link.id(), FailedLine {
+                        name: if s.videos.title.is_empty() { job.link.address() } else { s.videos.title.clone() }
+                        reason: trouble_words(trouble)
+                    })
+                    s.videos.failed_jobs.push(job)
+                }
+                .Stopped => s.videos.put_back(job)
+            }
+            if s.is_closing { s.quit_when_over(mut cmds) } else if goes_on && s.videos.problem.is_none() && !(ending is .Stopped) { s.next_video() }
+        }
+    }
+}
+
+/// Whether the next video would have the same problem.
+priv fn concerns_all(t: mesu.hirudin.Trouble) -> bool { t is .Blocked | .Changed { .. } | .Offline { .. } | .Disk { .. } }

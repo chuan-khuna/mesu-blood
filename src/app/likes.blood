@@ -28,13 +28,6 @@ pub struct LikesJob {
     pub settings: mesu.x.Settings
 }
 
-/// A path that the person chooses in a dialog of Windows.
-@derive(Copy, Eq, Show)
-pub enum LikesPath {
-    CookieFile
-    Folder
-}
-
 pub struct Likes {
     /// The X id or the link as it was typed.
     pub link: str = ""
@@ -65,7 +58,7 @@ pub enum LikesMsg {
     // From the person.
     LinkEdited { text: str }
     Chosen { choice: LikesChoice }
-    PickAsked { what: LikesPath }
+    PickAsked { what: PathChoice }
     StartAsked
     PauseAsked
     ContinueAsked

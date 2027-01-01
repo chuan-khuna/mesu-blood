@@ -11,6 +11,8 @@ pub enum Tool {
     Pages
     /// Saves the photos and videos of liked tweets on X.
     Likes
+    /// Saves videos from YouTube.
+    Videos
 }
 
 @derive(Copy, Eq, Show)
@@ -51,12 +53,25 @@ pub enum Ask {
     ReadPage { folder: str, page: Page }
     ShowPage { folder: str, page: Page }
     RememberLikes { choice: LikesChoice }
-    PickPath { what: LikesPath }
+    PickPath { what: PathChoice }
     StartLikes { job: LikesJob }
     TellLikes { command: mesu.x.Command }
+    RememberVideos { choice: VideoChoice }
+    StartVideo { job: mesu.hirudin.Job }
+    /// Stops the run of the YouTube tool.
+    StopVideo
     LoadThumb { tool: Tool, file: u64, media: SavedMedia, size: PixelSize }
     /// Frees a picture that is no longer on screen.
     Release { image: ui.ImageId }
+}
+
+/// A path that the person chooses in a dialog of Windows.
+@derive(Copy, Eq, Show)
+pub enum PathChoice {
+    /// The login for X.
+    CookieFile
+    LikesFolder
+    VideosFolder
 }
 
 /// What lies over the window.
@@ -94,6 +109,7 @@ pub struct State {
     pub tool: Tool = .Images
     pub scraper: Scraper
     pub likes: Likes
+    pub videos: Videos
     pub sheet: Sheet = Sheet {}
     /// What the lines of `sheet` hold.
     pub links: Links = Links {}
@@ -168,6 +184,8 @@ pub enum Msg {
     Scraper { msg: ScraperMsg }
     /// For the X tool.
     Likes { msg: LikesMsg }
+    /// For the YouTube tool.
+    Videos { msg: VideosMsg }
     /// For the files of a tool.
     Files { tool: Tool, msg: GalleryMsg }
     Edited { edit: Edit }
@@ -205,7 +223,7 @@ pub enum Msg {
     RunReturned
 
     // From the background tasks and the window.
-    SettingsRead { choices: Choices, likes: LikesChoices }
+    SettingsRead { choices: Choices, likes: LikesChoices, videos: VideoChoices }
     ListsPicked { paths: Vec<str> }
     /// The text of the chosen files, and a sentence about those that could not be read.
     ListsRead { text: str, problem: Option<str> }
@@ -218,9 +236,9 @@ pub enum Msg {
 
 /// The state of a new window, which reads the settings file first.
 ///
-/// Images go to the folder `downloads`, pages to `pages`, and what a person liked on X to `likes`.
-pub fn State.new(downloads: str, pages: str, likes: str) -> State {
-    let s = State { downloads: downloads.clone(), scraper: Scraper { pages: pages.clone() }, likes: Likes { usual_folder: likes.clone() } }
+/// Images go to the folder `downloads`, pages to `pages`, what a person liked on X to `likes`, and videos to `videos`.
+pub fn State.new(downloads: str, pages: str, likes: str, videos: str) -> State {
+    let s = State { downloads: downloads.clone(), scraper: Scraper { pages: pages.clone() }, likes: Likes { usual_folder: likes.clone() }, videos: Videos { usual_folder: videos.clone() } }
     s.asks.push(.ReadSettings)
     s
 }
@@ -241,7 +259,7 @@ pub fn State.series(s: State) -> Series fails { NoSeries } {
 }
 
 /// Whether something on the screen depends on the time.
-pub fn State.needs_time(s: State) -> bool { s.files.hold_s > 0 || s.likes.files.hold_s > 0 || s.likes.waiting_until.is_some() }
+pub fn State.needs_time(s: State) -> bool { s.files.hold_s > 0 || s.likes.files.hold_s > 0 || s.videos.files.hold_s > 0 || s.likes.waiting_until.is_some() }
 
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
@@ -249,9 +267,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.tool = tool
             s.files.set_open(tool is .Images, mut s.asks)
             s.likes.files.set_open(tool is .Likes, mut s.asks)
+            s.videos.files.set_open(tool is .Videos, mut s.asks)
         }
         .Scraper { msg: inner } => s.update_scraper(move inner, mut cmds)
         .Likes { msg: inner } => s.update_likes(move inner, mut cmds)
+        .Videos { msg: inner } => s.update_videos(move inner, mut cmds)
         .Edited { edit } => s.edit(edit)
         .SheetPressed { edit } => {
             let is_whole = edit is .SelectRun { .. }
@@ -295,6 +315,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 .Images => at_once_id(s.choices().at_once)
                 .Pages => pages_at_once_id(s.choices().pages.at_once)
                 .Likes => likes_at_once_id(s.likes.choices.at_once)
+                .Videos => video_quality_id(s.videos.choices.wish.quality)
             })
         }
         .GeneratorAsked => {
@@ -319,9 +340,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             cmds.focus(if s.dialog is .Generator { generator_button_id() } else { settings_button_id() })
             s.dialog = .None
         }
-        .SettingsRead { choices, likes } => {
+        .SettingsRead { choices, likes, videos } => {
             if s.chosen.is_none() { s.chosen = .Some(choices) }
             s.likes.take_choices(likes)
+            s.videos.choices = videos
         }
         .StartAsked => s.start(mut cmds)
         .StopAsked => s.stop()
@@ -331,10 +353,16 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.stop()
             s.stop_scrape()
             s.stop_likes()
+            s.stop_videos()
             s.quit_when_over(mut cmds)
         }
         .NoticeRead => { s.notice = .None }
-        .Files { tool, msg: inner } => if tool is .Likes { s.likes.files.update(move inner, mut s.asks, mut cmds) } else { s.files.update(move inner, mut s.asks, mut cmds) }
+        .Files { tool, msg: inner } => match tool {
+            .Images => s.files.update(move inner, mut s.asks, mut cmds)
+            .Likes => s.likes.files.update(move inner, mut s.asks, mut cmds)
+            .Videos => s.videos.files.update(move inner, mut s.asks, mut cmds)
+            .Pages => {}
+        }
         .DragEnded => {
             if s.drag is .Selection { s.read_number() }
             s.drag = .None
@@ -352,6 +380,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.now = now
             s.files.hold_s = s.files.hold_s.saturating_sub(1)
             s.likes.files.hold_s = s.likes.files.hold_s.saturating_sub(1)
+            s.videos.files.hold_s = s.videos.files.hold_s.saturating_sub(1)
             if s.likes.waiting_until is .Some(until) && until <= now { s.likes.waiting_until = .None }
         }
         .Resized { window, scale } => {
@@ -364,6 +393,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
     s.files.settle(s.scale, mut s.asks)
     s.likes.files.settle(s.scale, mut s.asks)
+    s.videos.files.settle(s.scale, mut s.asks)
 }
 
 /// Changes the text that the person can reach: the example, or the box for links behind it.
@@ -441,7 +471,7 @@ priv fn State.choose(mut s: State, choice: Choice) {
 
 /// Closes the window when the person asked for it and no run can change files any more.
 pub fn State.quit_when_over(s: State, mut cmds: ui.Cmds<Msg>) {
-    if s.is_closing && !s.phase.is_active() && !s.scraper.phase.is_active() && !s.likes.phase.is_active() { cmds.quit() }
+    if s.is_closing && !s.phase.is_active() && !s.scraper.phase.is_active() && !s.likes.phase.is_active() && !s.videos.phase.is_active() { cmds.quit() }
 }
 
 priv fn State.stop(mut s: State) {
@@ -481,7 +511,7 @@ priv fn State.hear(mut s: State, event: Event, mut cmds: ui.Cmds<Msg>) {
 }
 
 /// The name of a file without its folder.
-priv fn name_in(path: str) -> str {
+pub fn name_in(path: str) -> str {
     let slash = path.rfind("\\") ?? 0
     let other = path.rfind("/") ?? 0
     let at = std.num.max(slash, other)

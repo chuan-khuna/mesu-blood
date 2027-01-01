@@ -61,9 +61,29 @@ priv const LIKES_ICON: [str; 16] = [
     "................",
 ]
 
+/// A screen on its stand, for videos. It is no mark of YouTube.
+priv const VIDEOS_ICON: [str; 16] = [
+    "................",
+    "................",
+    ".mmmmmmmmmmmmmm.",
+    ".m............m.",
+    ".m....aa......m.",
+    ".m....aaaa....m.",
+    ".m....aaaaaa..m.",
+    ".m....aaaaaa..m.",
+    ".m....aaaa....m.",
+    ".m....aa......m.",
+    ".m............m.",
+    ".mmmmmmmmmmmmmm.",
+    "................",
+    "....mmmmmmmm....",
+    "................",
+    "................",
+]
+
 /// Draws the icon of a tool, `side` points wide. Only the open tool has colour.
 pub fn tool_icon(mut v: ui.View<Msg>, p: Palette, key: str, tool: Tool, side: f32, is_open: bool) {
-    let rows = match tool { .Images => IMAGES_ICON, .Pages => FIRECRAWL_ICON, .Likes => LIKES_ICON }
+    let rows = match tool { .Images => IMAGES_ICON, .Pages => FIRECRAWL_ICON, .Likes => LIKES_ICON, .Videos => VIDEOS_ICON }
     let (main, part) = if is_open { (p.blue, p.cyan) } else { (p.muted, p.line) }
     pixels(mut v, key, rows, side) { letter => if letter == 'm' { .Some(main) } else if letter == 'a' { .Some(part) } else { .None } }
 }

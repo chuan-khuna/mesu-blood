@@ -1,0 +1,62 @@
+/// What the made-up YouTube holds, and how it misbehaves.
+namespace mesu.hirudin.sim
+
+pub struct Site {
+    pub videos: Vec<Video> = []
+    /// Visitors that get only the first `LIMIT` bytes of each file. The first visitor is number 1.
+    pub limited: Vec<u64> = []
+    /// Visitors that YouTube takes for a robot.
+    pub robots: Vec<u64> = []
+    /// The first rule that fits a request decides the answer.
+    pub rules: Vec<Rule> = []
+}
+
+pub const LIMIT: u64 = 1500
+/// The client that this YouTube answers.
+pub const CLIENT: str = "VISIONOS"
+
+pub struct Video {
+    pub id: str
+    pub title: str = "A day at sea"
+    pub author: str = "Ada"
+    pub seconds: u64 = 10
+    /// The JSON of `playabilityStatus`.
+    pub state: str = r#"{"status":"OK"}"#
+    /// More fields of `videoDetails`, each with a comma in front.
+    pub details: str = ""
+    pub files: Vec<File> = []
+}
+
+/// One entry of `adaptiveFormats`.
+pub struct File {
+    pub itag: u64
+    pub mime: str
+    pub quality: u64 = 0
+    pub data: Vec<u8>
+    /// More fields, each with a comma in front.
+    pub more: str = ""
+    pub has_address: bool = true
+}
+
+pub fn picture(itag: u64, quality: u64, move data: Vec<u8>) -> File { File { itag, mime: r#"video/mp4; codecs=\"avc1.4d401f\""#, quality, data } }
+
+pub fn sound(itag: u64, move data: Vec<u8>) -> File { File { itag, mime: r#"audio/mp4; codecs=\"mp4a.40.2\""#, data } }
+
+/// Answers some requests in another way than usual.
+pub struct Rule {
+    /// The address contains this.
+    pub url: str
+    /// The number of such requests that get the usual answer first.
+    pub skip: u64 = 0
+    /// The number of requests to change after that.
+    pub times: u64 = 1
+    pub answer: Answer
+}
+
+@derive(Copy)
+pub enum Answer {
+    Status { code: u16 }
+    NoConnection
+    /// The connection breaks after this many bytes of the body.
+    Drop { after: u64 }
+}

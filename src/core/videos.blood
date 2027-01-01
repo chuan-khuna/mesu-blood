@@ -1,0 +1,91 @@
+/// What the person can choose for the YouTube tool, and its table in the settings file. `mesu.hirudin` does the work.
+namespace mesu
+
+priv const VIDEOS_TABLE: str = "youtube"
+/// The shorter side of the smallest and the largest picture that YouTube has.
+priv const LEAST_QUALITY: u64 = 144
+priv const MOST_QUALITY: u64 = 4320
+
+@derive(Eq)
+pub struct VideoChoices {
+    /// Where the files go. Empty for the usual folder.
+    pub folder: str = ""
+    pub wish: mesu.hirudin.Wish = mesu.hirudin.Wish {}
+    /// Only in the settings file: the program that YouTube believes to talk to.
+    pub client: mesu.hirudin.Client = mesu.hirudin.Client.usual()
+}
+
+/// One choice that the person made for the YouTube tool.
+@derive(Eq)
+pub enum VideoChoice {
+    Folder { path: str }
+    Keep { keep: mesu.hirudin.Keep }
+    Quality { quality: u64 }
+}
+
+pub fn VideoChoices.take(mut c: VideoChoices, choice: VideoChoice) {
+    match choice {
+        .Folder { path } => { c.folder = path.clone() }
+        .Keep { keep } => c.wish.keep = keep
+        .Quality { quality } => c.wish.quality = quality
+    }
+}
+
+/// The folder for the videos until the person chooses another one.
+pub fn videos_beside(program: str) -> str { in_folder(folder_of(program), "videos") }
+
+/// The stored choices, like `load_choices`. A path in the file may start from the folder of the file.
+pub fn load_video_choices(path: str) -> VideoChoices needs { std.sys.Fs } fails { BadSettings } {
+    let out = VideoChoices {}
+    let .Table(all) = parse_settings(path, read_settings(path)?)? else { return out }
+    for table in all {
+        if table.key != VIDEOS_TABLE { continue }
+        let .Table(entries) = table.value else { fail unusable(path, VIDEOS_TABLE, "a table, [$VIDEOS_TABLE]") }
+        for e in entries {
+            match e.key {
+                "output_dir" => { out.folder = path_in(path, e)? }
+                "keep" => out.wish.keep = match text_in(path, e)? {
+                    "everything" => .Everything
+                    "sound" => .Sound
+                    "picture" => .Picture
+                    _ => fail unusable(path, "keep", "\"everything\", \"sound\" or \"picture\"")
+                }
+                "quality" => out.wish.quality = number(path, e, LEAST_QUALITY, MOST_QUALITY)?
+                "client" => { out.client = client_in(path, e)? }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// What the table does not name stays as it is built in.
+priv fn client_in(path: str, table: toml.Entry) -> mesu.hirudin.Client fails { BadSettings } {
+    let out = mesu.hirudin.Client.usual()
+    let .Table(entries) = table.value else { fail unusable(path, "client", "a table, [$VIDEOS_TABLE.client]") }
+    for e in entries {
+        match e.key {
+            "name" => { out.name = text_in(path, e)? }
+            "number" => { out.number = text_in(path, e)? }
+            "version" => { out.version = text_in(path, e)? }
+            "user_agent" => { out.user_agent = text_in(path, e)? }
+            "device" => {
+                let .Table(details) = e.value else { fail unusable(path, "device", "a table, [$VIDEOS_TABLE.client.device]") }
+                out.device.clear()
+                for d in details { out.device.push(mesu.hirudin.Detail { name: d.key.clone(), value: text_in(path, d)? }) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Stores one choice, like `remember`.
+pub fn remember_video_choice(path: str, choice: VideoChoice) needs { std.sys.Fs } fails { BadSettings } {
+    let (key, value, is_text): (str, str, bool) = match choice {
+        .Folder { path } => ("output_dir", path.clone(), true)
+        .Keep { keep } => ("keep", match keep { .Everything => "everything", .Sound => "sound", .Picture => "picture" }, true)
+        .Quality { quality } => ("quality", "$quality", false)
+    }
+    store(path, .Set { path: "$VIDEOS_TABLE.$key", raw_value: value, as_string: is_text })?
+}

@@ -151,9 +151,9 @@ priv fn draw_tile(g: Gallery, p: Palette, mut v: ui.View<Msg>, file: u64, f: Sav
     }
 }
 
-/// What a tile shows of its file: the picture, a sign for a video, or that there is no preview.
+/// What a tile shows of its file: the picture, a sign for a video or a sound, or that there is no preview.
 priv fn draw_face(p: Palette, mut v: ui.View<Msg>, size: ui.Size, f: SavedFile) {
-    if f.media is .Some(m) && m.is_video() {
+    if f.media is .Some(m) && !m.has_picture() {
         centered(mut v, "face") { mut v =>
             let block = v.style(ui.Style { bg: .Some(p.cyan) })
             v.col("block", ui.Box { style: block, w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>

@@ -1,80 +1,89 @@
-# Hirudin: the design of the media downloader
+# Hirudin: the engine of the YouTube tool
 
-A rewrite of yt-dlp in Blood, with a window. A proposal for the engine behind a fourth tool, in `src/hirudin/` as the package `mesu.hirudin`. Nothing of it is in the project
-yet. A [spike](../raw/blood-spike-2027-01-01.md) compiled the types below and went from a link to the first bytes of a file, for
-Twitch and YouTube. [Later trials](../raw/blood-youtube-trials-2027-01-01.md) loaded and joined a whole video.
+The beginning of a rewrite of yt-dlp in Blood, in `src/hirudin/` as the package `mesu.hirudin`. It saves public videos from YouTube
+and starts no other program: no `yt-dlp.exe`, no deno, no ffmpeg. The window calls it **YouTube**. The person asked for YouTube first
+and for no Twitch.
 
 **The name.** Hirudin is what a leech makes so that blood does not clot. It keeps things flowing, and like Mesu, a scalpel, it comes
-from medicine. In the window the tool has a plain name, such as Media, as the others do.
+from medicine.
 
 ## Files
 
-| File | What it does | From cobalt |
-| --- | --- | --- |
-| `api.blood` | what the window and a run tell each other | `schema.js` |
-| `link.blood` | text to `Link`. Patterns are data | `url.js`, `service-config.js`, `service-patterns.js` |
-| `sites/<site>.blood` | `Link` to `Post`. One file for each site | `services/*.js` |
-| `plan.blood` | `Post` and `Wish` to `Plan`. Asks nobody | `match-action.js` |
-| `download.blood` | `.part`, `Range`, a new address after a 403 | `stream/internal.js` |
-| `join.blood` | two fragmented MP4 files to one. The trials have a working version | `stream/ffmpeg.js` |
-| `hls.blood` | playlists and their pieces | `stream/internal-hls.js` |
-| `names.blood` | safe names for files | `create-filename.js` |
-| `run.blood` | the queue: commands in, events out | `task-manager/` of the web page |
-| `windows_web.blood` | `http.Client` through WinHTTP | none |
-| `js/` | parser, interpreter and solver for YouTube. A package of its own | `isolated-vm` |
-| `sim/` | made-up sites for the tests | none |
+| File | What it does |
+| --- | --- |
+| `api.blood` | what the window and a run tell each other: `Job`, `Event`, `Ending`, `Trouble` |
+| `link.blood` | any form of a link becomes a `Link`. Only an id gets into a request |
+| `youtube.blood` | a `Link` becomes a `Post` with its formats |
+| `plan.blood` | `choose`: a `Post` and a `Wish` become one or two files. Asks nobody |
+| `web.blood` | one request with a short answer, tried again when the connection is lost |
+| `download.blood` | visitors that work, `.part` files, pieces, a new address after a 403 |
+| `mp4.blood` | the files of YouTube become [one ordinary MP4](containers-and-merging.md) |
+| `names.blood` | [safe names](file-names.md) |
+| `run.blood` | all of it for one video |
+| `windows_web.blood` | `http.Client` through WinHTTP |
+| `sim/` | a made-up YouTube, and a builder of small fragmented films |
 
-Left out: tunnels, encrypted stream descriptions, sessions, keys, limits for each visitor. Only a server needs them.
+A run saves **one video**. The window keeps the list (`app/videos.blood`), so the engine needs no commands but a stop.
 
-## The types that hold it together
+## The way of a video
 
-```blood
-pub struct Link { pub site: Site, pub id: str }
+1. `find` asks YouTube as a new visitor, chooses the files, and reads the last 1,000 bytes of each. When that fails, the next visitor
+   tries, up to four.
+2. `load` takes each file in pieces of 10 MiB. Every whole piece is safely on the disk before the next begins, so a later run keeps the
+   whole pieces and loads only the rest.
+3. `build` writes the MP4 under another name, and then renames it. The `.part` files go last.
 
-pub enum Track { Absent, Unknown, Codec { name: str } }
+The name of a `.part` file has the id, the format and the size. So it can only ever continue the same file.
 
-pub struct Format {
-    pub id: str, pub address: str, pub carrier: Carrier, pub extension: str
-    pub video: Track, pub audio: Track, pub quality: u64, pub bitrate: u64, pub bytes: Option<u64>
-}
+## Which picture
 
-pub struct Post { pub title: str, pub author: str, pub formats: Vec<Format> }
-
-pub enum Plan {
-    Save { format: Format }
-    Join { video: Format, audio: Format }
-    Collect { format: Format }
-}
-
-pub fn Link.parse(text: str) -> Link fails { BadLink }
-pub fn extract(link: Link) -> Post needs { http.Client } fails { Trouble }
-pub fn plan(post: Post, wish: Wish) -> Plan fails { Trouble }
-```
-
-`plan` has no `needs`, so the compiler proves that the decision reaches no network. cobalt returns a loose object from a service,
-and each of its sites needs a case in two large `switch` blocks. Here a new site is one file, its patterns and one line in
-`extract`. A `Post` with several files, such as a gallery, needs one more level, which the spike does not have.
+A wish of up to 1080p takes H.264 when there is any, also when AV1 would be larger. Above that YouTube has only AV1, and a wish for more
+takes it. The reason: [AV1 did not play in two engines of Windows](../raw/hirudin-checks-2027-01-01.md), even with its extension.
 
 ## One door to the network
 
-YouTube [refuses Blood's own TLS](browser-impersonation.md), and Streamable has only TLS 1.2. Windows can do both. `http.Client` is a
-service, so a layer over WinHTTP can take the place of Blood's client, and neither the extractors nor the downloads notice. The
-tests put a made-up site in the same place, as `src/x/sim/` does. The spike called WinHTTP directly. The layer is still to be
-written: streamed bodies, a stop in the middle, timeouts.
+YouTube [refuses Blood's own TLS](browser-impersonation.md). `http.Client` is a service, so the layer `WindowsWeb` takes the place of
+Blood's client, and nothing else notices. The tests put the made-up YouTube in the same place. The layer turns the cookies of WinHTTP off,
+because one cookie would make every new visitor the same one. The other tools stay on Blood's `http`.
 
-The other tools stay on Blood's `http`.
+## When YouTube changes
+
+The window says "YouTube probably changed" and names what is missing. Before it says so, the run tries a known free film, Big Buck Bunny. If
+that works, only the one video has a problem, and the window says that.
+
+Most often YouTube has closed the client. Look into `yt_dlp/extractor/youtube/_base.py` of a new yt-dlp for a client that needs no
+JavaScript player and no PO token. Put it into `settings.toml` and start Mesu again. What the table leaves out stays as it is built in:
+
+```toml
+[youtube.client]
+name = "VISIONOS"
+number = "101"            # INNERTUBE_CONTEXT_CLIENT_NAME
+version = "1.02"
+user_agent = "Mozilla/5.0 ..."
+
+[youtube.client.device]   # replaces all of the built-in ones
+osName = "visionOS"
+```
+
+When it works, change `Client.usual` in `api.blood` too.
 
 ## Order
 
-The path is cobalt's, and the depth is yt-dlp's: every format is listed, and sites come over one by one.
+The path is cobalt's, and the depth is yt-dlp's.
 
-1. **Core**: `link`, `plan`, `windows_web`, `download`, `join`, with YouTube through `visionos` and clips of Twitch. Then the window.
-2. **JavaScript**: the interpreter and the solver, for [the second way to YouTube](youtube-reliability.md).
+1. **Done on 2027-01-01**: YouTube through `visionos`, and the tool in the window.
+2. **JavaScript**: the interpreter and the solver, for [the second way to YouTube](youtube-reliability.md). Until then, nothing helps when
+   the last client without JavaScript closes.
 3. **Shared tools for extractors**, from `extractor/common.py`: JSON in pages, og tags, JSON-LD, HLS, DASH, and the sorter of
    formats. Then playlists, subtitles, and the generic extractor for unknown links.
-4. **Sites in groups**, those with a JSON API first (555 of 972 files). Every extractor of yt-dlp has test links, and they become the
-   tests here.
+4. **Other sites in groups**, those with a JSON API first (555 of 972 files). Every extractor of yt-dlp has test links, and they become
+   the tests here. `Link` then also names its site, and `youtube.blood` is one of several.
 
 Left out until somebody needs them: logins, live streams, other codecs, and the 103 files that yt-dlp itself marks as broken.
 
-See [the overview](media-downloader-in-blood.md) for what is hard and for the open decisions.
+## Not checked
+
+[The checks](../raw/hirudin-checks-2027-01-01.md) are from one day and one network. Nobody tried a video longer than about 70 minutes, one
+with several languages, one in HDR, or a proxy. The media apps of Windows themselves were not opened.
+
+See [the overview](media-downloader-in-blood.md) for what is hard.

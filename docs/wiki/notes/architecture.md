@@ -1,12 +1,13 @@
 # Architecture
 
-How the app fits together, and why. It is one window with three tools: Images, [Firecrawl](firecrawl.md) and
-[X likes](x-likes.md). The last two have notes of their own.
+How the app fits together, and why. It is one window with four tools: Images, [Firecrawl](firecrawl.md),
+[X likes](x-likes.md) and [YouTube](hirudin.md). The last three have notes of their own.
 
 ## Parts
 
 One Blood package, `mesu`, with one namespace. The folders only sort the files, so a move between them needs no
-change in the code. Firecrawl is a package in `vendor/`, and the engine of the X tool is one in `src/x/`.
+change in the code. Firecrawl is a package in `vendor/`, the engine of the X tool is one in `src/x/`, and that of the
+YouTube tool is one in `src/hirudin/`.
 
 - `core/run.blood` does a whole run of the image tool. Commands come in on one channel and events go out on another, so it knows
   nothing about the window.
@@ -14,8 +15,8 @@ change in the code. Firecrawl is a package in `vendor/`, and the engine of the X
   files that no package reads, and `windows.blood` names the functions of Windows.
 - `app/state.blood` holds all that is on screen. `update` changes it, `ui/view.blood` only reads it. Work for other
   threads leaves the state as an `Ask`. `State.tool` says which tool is on the screen. The others go on working.
-- `app/gallery.blood` holds the files of a run: those that arrive, the saved and the failed ones. Images and X likes each
-  have one, and `ui/gallery_view.blood` draws both.
+- `app/gallery.blood` holds the files of a run: those that arrive, the saved and the failed ones. Images, X likes and
+  YouTube each have one, and `ui/gallery_view.blood` draws both.
 - `app/window.blood` owns the loop. Each tool has a task for its runs, one task does chores (dialogs, disk), and two make
   thumbnails.
 
@@ -23,7 +24,7 @@ change in the code. Firecrawl is a package in `vendor/`, and the engine of the X
 
 - **The project has no C.** What only Windows can do, Blood calls through an `extern service`: plain functions,
   with a handle or a pointer as a number. Blood's own `ui` package still has C inside, because a window needs it.
-- **Downloads use Blood's `http`.** It knows only TLS 1.3, and its TLS code (`tls.Unaudited`) is not audited. On
+- **Downloads use Blood's `http`**, except those of YouTube, which [refuses it](browser-impersonation.md). It knows only TLS 1.3, and its TLS code (`tls.Unaudited`) is not audited. On
   2026-12-31 the image servers of X, Reddit, Instagram, Pinterest, Flickr, Amazon, Unsplash, Wikimedia and GitHub
   all answered. A server with only TLS 1.2 fails.
 - **Blood's `image` reads and writes pictures, and Windows reads the rest**, above all AVIF. AVIF needs the AV1

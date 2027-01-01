@@ -9,7 +9,7 @@ pub fn main() -> u8 {
         // Blood's own TLS 1.3. It is the only one for Windows, and nobody has audited it yet.
         tls.Unaudited,
         http.DnsLookup, http.Client.Reactor(network), http.Client.Redirects(http.RedirectConfig {}),
-        Desk.Live, Pictures.Live,
+        Desk.Live, Pictures.Live, mesu.hirudin.WinHttp,
     } {
         show(std.os.self_path() ?? "")
         0

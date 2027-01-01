@@ -1,0 +1,151 @@
+/// `http.Client` through Windows itself: its TLS, its certificates and its proxy settings. YouTube asks for a login when
+/// it meets the TLS of Blood, and not when it meets this one.
+namespace mesu.hirudin
+
+/// Functions of `winhttp.dll`. A handle is a number here, and 0 is none.
+pub shareable extern service WinHttp {
+    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn connect(session: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn new_request(connection: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn set_option(handle: u64, option: u32, @ptr value: [u32], len: u32) -> i32 = "WinHttpSetOption"
+    fn set_timeouts(handle: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts"
+    /// The functions from here on answer 0 when something went wrong.
+    fn send(request: u64, @ptr headers: [u16], headers_len: u32, @ptr body: [u8], body_len: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn receive(request: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    /// `len` counts bytes.
+    fn headers(request: u64, what: u32, name: u64, @ptr mut out: [u16], mut len: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    /// Waits until something arrived. 0 bytes is the end of the body.
+    fn arrived(request: u64, mut bytes: u32) -> i32 = "WinHttpQueryDataAvailable"
+    fn read(request: u64, @ptr mut out: [u8], len: u32, mut got: u32) -> i32 = "WinHttpReadData"
+    fn close(handle: u64) -> i32 = "WinHttpCloseHandle"
+}
+
+/// The proxy that the person chose in Windows.
+priv const AUTOMATIC_PROXY: u32 = 4
+priv const SECURE: u32 = 0x0080_0000
+/// The first line and all headers, as text.
+priv const ALL_HEADERS: u32 = 22
+priv const MOST_HEADERS: u64 = 65_536
+/// Nothing of one request stays for the next. A cookie would make each new visitor the same one.
+priv const NO_FEATURE: u32 = 63
+priv const COOKIES: u32 = 1
+
+/// What is open for one answer.
+@derive(Copy)
+priv struct Open { connection: u64, request: u64 }
+
+priv struct Opened {
+    cap: http.BodyMintCap
+    /// By the slot of a `BodyHandle`. A closed one is `None`, and its number is never used again.
+    slots: Vec<Option<Open>> = []
+}
+
+/// Takes https only.
+pub layer WindowsWeb: http.Client needs { WinHttp } {
+    let session: u64 = new_session()
+    defer close_handle(session)
+    let opened: std.sync.Shared<std.sync.Mutex<Opened>> = std.sync.Shared.new_mutex<Opened>(Opened { cap: http.next_client_issuer() })
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (open, status, headers) = send(session, req)?
+        let body = std.sync.Shared.with_mutex(opened) { mut o =>
+            o.slots.push(.Some(open))
+            http.BodyHandle.mint(o.cap, (o.slots.len() - 1).to_u32(), 1)
+        }
+        http.OpenedResponse.new(status, headers, body)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        // The wait for the server happens outside of the lock.
+        let open: Option<Open> = std.sync.Shared.with_mutex(opened) { mut o =>
+            if http.BodyHandle.parts(o.cap, handle) is .Some((slot, _)) { o.slots[slot.to_u64()] } else { .None }
+        }
+        read_from(open ?? fail broken(""), max_bytes) ?? fail broken("")
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let open: Option<Open> = std.sync.Shared.with_mutex(opened) { mut o =>
+            if http.BodyHandle.unpack(o.cap, move handle) is .Some((slot, _)) { std.mem.replace(mut o.slots[slot.to_u64()], .None) } else { .None }
+        }
+        close_all(open ?? fail broken(""))
+    }
+
+    /// This package asks for one thing after the other, so this answers that nothing was sent.
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        [.Err(.Request { method: r.method, url: r.url.clone(), kind: .Cancelled }) for r in reqs]
+    }
+}
+
+priv fn broken(url: str) -> http.ClientError { .Request { method: .Get, url: url.clone(), kind: .Transport { detail: "the connection broke" } } }
+
+priv fn new_session() -> u64 needs { WinHttp } { WinHttp.open(std.sys.utf8_to_utf16_nul(""), AUTOMATIC_PROXY, 0, 0, 0) }
+
+priv fn close_handle(handle: u64) needs { WinHttp } { let _ = WinHttp.close(handle) }
+
+priv fn close_all(open: Open) needs { WinHttp } {
+    close_handle(open.request)
+    close_handle(open.connection)
+}
+
+/// Sends a request and waits for the first lines of its answer.
+priv fn send(session: u64, req: http.ClientRequest) -> (Open, u16, http.ClientHeaders) needs { WinHttp } fails { http.ClientError } {
+    if !req.url.starts_with("https://") { fail .Request { method: req.method, url: req.url.clone(), kind: .Insecure } }
+    let rest: str = req.url[8..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let host: str = rest[..slash].clone()
+    let path: str = if slash == rest.len() { "/" } else { rest[slash..].clone() }
+    let connection = WinHttp.connect(session, std.sys.utf8_to_utf16_nul(host), 443, 0)
+    let request = WinHttp.new_request(connection, std.sys.utf8_to_utf16_nul(std.Name.name(req.method)), std.sys.utf8_to_utf16_nul(path), 0, 0, 0, SECURE)
+    let open = Open { connection, request }
+    let ok = request != 0 && WinHttp.set_option(request, NO_FEATURE, [COOKIES], 4) != 0 && exchange(open, req)
+    let answer: Option<(u16, http.ClientHeaders)> = if ok { read_headers(open) } else { .None }
+    if move answer is .Some((status, headers)) { return (open, status, headers) }
+    close_all(open)
+    fail .Request { method: req.method, url: req.url.clone(), kind: .Connect { detail: "Windows got no answer" } }
+}
+
+priv fn exchange(open: Open, req: http.ClientRequest) -> bool needs { WinHttp } {
+    let t = req.timeout
+    let _ = WinHttp.set_timeouts(open.request, t.connect_ms.to_i32(), t.connect_ms.to_i32(), t.idle_ms.to_i32(), std.num.max(t.headers_ms, t.idle_ms).to_i32())
+    let lines = ""
+    for h in req.headers.entries() { lines.push("${h.name}: ${std.text.from_utf8_lossy(h.value)}\r\n") }
+    let body = match req.body {
+        .Empty => []
+        .Bytes { data } => data.clone()
+        .Text { data } | .Json { data } => std.bytes.of_str(data)
+    }
+    let len = body.len().to_u32()
+    WinHttp.send(open.request, std.sys.utf8_to_utf16_nul(lines), 0xffff_ffff, body, len, len, 0) != 0 && WinHttp.receive(open.request, 0) != 0
+}
+
+/// The status and the headers.
+priv fn read_headers(open: Open) -> Option<(u16, http.ClientHeaders)> needs { WinHttp } {
+    let units: Vec<u16> = Vec.filled(MOST_HEADERS, 0u16)
+    let len = (MOST_HEADERS * 2).to_u32()
+    if WinHttp.headers(open.request, ALL_HEADERS, 0, mut units, mut len, 0) == 0 { return .None }
+    let text = (try std.sys.utf16_slice_to_utf8(units)).ok() ?? return .None
+    let lines = text.split("\r\n")
+    // Such as "HTTP/1.1 206 Partial Content".
+    let words = lines[0].split(" ")
+    if words.len() < 2 { return .None }
+    let status = (try std.num.parse_u64(words[1])).ok() ?? return .None
+    let headers = http.ClientHeaders.new()
+    for line in lines {
+        let at = line.find(": ") ?? continue
+        headers.append(line[..at].clone(), line[at + 2..].clone()) ?? ()
+    }
+    .Some((status.to_u16(), headers))
+}
+
+priv fn read_from(open: Open, max_bytes: u64) -> Option<http.ClientBodyChunk> needs { WinHttp } {
+    let waiting: u32 = 0
+    if WinHttp.arrived(open.request, mut waiting) == 0 { return .None }
+    if waiting == 0 { return .Some(http.ClientBodyChunk { data: [], done: true }) }
+    let len = std.num.min(waiting.to_u64(), max_bytes)
+    let data: Vec<u8> = Vec.filled(len, 0u8)
+    let got: u32 = 0
+    if WinHttp.read(open.request, mut data, len.to_u32(), mut got) == 0 { return .None }
+    data.truncate(got.to_u64())
+    .Some(http.ClientBodyChunk { data, done: got == 0 })
+}

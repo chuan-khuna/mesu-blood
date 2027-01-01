@@ -1,0 +1,451 @@
+/// Makes an ordinary MP4 file from the files of YouTube. It copies picture and sound as they are, and decodes nothing.
+///
+/// YouTube sends picture and sound apart, each cut into fragments: a small table (`moof`) before every few seconds of
+/// data (`mdat`). The media player of Windows does not play such a file. An ordinary one has one table for
+/// everything (`moov`), and the data behind it.
+namespace mesu.hirudin
+
+/// More than any table has. The data between the tables is never read as a whole.
+priv const MOST_TABLE: u64 = 64 * 1024 * 1024
+priv const MOST_SAMPLES: u64 = 10_000_000
+/// Two days. YouTube takes no film of more than 12 hours.
+priv const MOST_SECONDS: u64 = 172_800
+/// The data is copied in blocks of this size.
+priv const BLOCK: u64 = 4 * 1024 * 1024
+/// The units of time in one second for the whole film. Each track also has its own.
+priv const FILM_SCALE: u64 = 1000
+
+/// Where a box lies: its start, what is in it, and its end.
+@derive(Copy)
+priv struct Span { start: u64, body: u64, end: u64 }
+
+/// How often a value follows itself.
+@derive(Copy)
+priv struct Repeat { count: u32, value: i64 }
+
+/// Samples that lie together in a file.
+@derive(Copy)
+priv struct Chunk {
+    /// Where the bytes are in the file of the track.
+    at: u64
+    bytes: u64
+    samples: u32
+    /// When the first one is shown, in millionths of a second.
+    micros: u64
+}
+
+/// The picture or the sound: its table from the start of the file, and all samples. A sample is one picture, or a few
+/// milliseconds of sound.
+priv struct Track {
+    moov: Vec<u8>
+    /// Units of time in one second.
+    scale: u64
+    /// The length of all samples so far.
+    length: u64 = 0
+    /// What counts when a fragment does not say it.
+    usual: Usual
+    sizes: Vec<u32> = []
+    lengths: Vec<Repeat> = []
+    /// How much later than it is decoded each sample is shown.
+    shifts: Vec<Repeat> = []
+    /// Numbers from 1 of the samples that need no other one.
+    keys: Vec<u32> = []
+    chunks: Vec<Chunk> = []
+}
+
+@derive(Copy)
+priv struct Usual { length: u64, size: u64, flags: u64 }
+
+/// Builds `path` from the files of one or two tracks.
+priv fn build(parts: Vec<str>, path: str) needs { std.sys.Fs, Front } fails { Trouble, Stopped, std.sys.IoError } {
+    let first = std.sys.Fs.open(parts[0], .Read)?
+    defer std.sys.Fs.close_quiet(first)
+    let last = std.sys.Fs.open(parts[parts.len() - 1], .Read)?
+    defer std.sys.Fs.close_quiet(last)
+    let tracks: Vec<Track> = [read_track(first)?]
+    if parts.len() == 2 { tracks.push(read_track(last)?) }
+    let order = in_order(tracks)
+    let data: u64 = 0
+    for (t, n) in order { data += tracks[t].chunks[n].bytes }
+
+    let out = std.bytes.Bytes.new()
+    push_ftyp(mut out, parts.len() == 1 && has_box(tracks[0], "smhd"))
+    // The table holds the places of the data behind it, and its own length does not depend on them.
+    let is_large = data > 0xf000_0000
+    let table_len = moov_of(tracks, order, 0, is_large)?.len()
+    let data_at = out.len() + table_len + 16
+    out.push_bytes(moov_of(tracks, order, data_at, is_large)?)
+    out.push_u32_be(1)
+    out.push_str("mdat")
+    out.push_u64_be(data + 16)
+
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(file)
+    std.sys.Fs.write_all(file, out)?
+    for (t, n) in order {
+        go_on()?
+        let c = tracks[t].chunks[n]
+        let at = c.at
+        while at < c.at + c.bytes {
+            let len = std.num.min(c.at + c.bytes - at, BLOCK)
+            let block = if t == 0 { std.sys.Fs.read_exact_at(first, at, len)? } else { std.sys.Fs.read_exact_at(last, at, len)? }
+            std.sys.Fs.write_all(file, block)?
+            at += len
+        }
+    }
+    std.sys.Fs.sync(file, .Stable)?
+}
+
+/// Every chunk as its track and its number there. Picture and sound of the same moment lie side by side.
+priv fn in_order(tracks: Vec<Track>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let next: Vec<u64> = Vec.filled(tracks.len(), 0u64)
+    loop {
+        let pick: Option<u64> = .None
+        for t in 0..tracks.len() {
+            if next[t] == tracks[t].chunks.len() { continue }
+            let is_earlier = if pick is .Some(p) { tracks[t].chunks[next[t]].micros < tracks[p].chunks[next[p]].micros } else { true }
+            if is_earlier { pick = .Some(t) }
+        }
+        let .Some(t) = pick else { return out }
+        out.push((t, next[t]))
+        next[t] += 1
+    }
+}
+
+// Reading.
+
+priv fn odd(lacks: str) -> Trouble { .Changed { lacks: "$lacks in its MP4 file" } }
+
+/// The number in `n` bytes at `at`.
+priv fn number(b: [u8], at: u64, n: u64) -> u64 fails { Trouble } {
+    if at + n > b.len() { fail odd("the end of a table") }
+    let out: u64 = 0
+    for i in 0..n { out = out << 8 | b[at + i].to_u64() }
+    out
+}
+
+priv fn is_kind(b: [u8], at: u64, kind: str) -> bool { at + 8 <= b.len() && b[at + 4..at + 8] == std.bytes.of_str(kind) }
+
+/// The box whose first bytes are at `at` in `b`. In the file it begins at `start`, and it may go on up to `limit`.
+priv fn span(b: [u8], at: u64, start: u64, limit: u64) -> Span fails { Trouble } {
+    let short = number(b, at, 4)?
+    let head: u64 = if short == 1 { 16 } else { 8 }
+    let room = limit - start
+    let len = if short == 1 { number(b, at + 8, 8)? } else if short == 0 { room } else { short }
+    if len < head || len > room { fail odd("the end of a box") }
+    Span { start, body: start + head, end: start + len }
+}
+
+/// A box with everything in it, from a table that is in memory.
+priv fn box_at(b: [u8], at: u64, limit: u64) -> Span fails { Trouble } { span(b, at, at, limit)? }
+
+priv fn child(b: [u8], parent: Span, kind: str) -> Span fails { Trouble } {
+    let at = parent.body
+    while at < parent.end {
+        let found = box_at(b, at, parent.end)?
+        if is_kind(b, at, kind) { return found }
+        at = found.end
+    }
+    fail odd("the box $kind")
+}
+
+/// The box at the end of `path`, which starts inside `moov`.
+priv fn inside(b: [u8], path: [str]) -> Span fails { Trouble } {
+    let at = box_at(b, 0, b.len())?
+    for kind in path { at = child(b, at, kind)? }
+    at
+}
+
+/// The next box of a file, and its first bytes.
+priv fn next_box(file: std.os.Fd, at: u64, size: u64) -> (Vec<u8>, Span) needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let head = std.sys.Fs.read_exact_at(file, at, std.num.min(16, size - at))?
+    let found = span(head, 0, at, size)?
+    (head, found)
+}
+
+priv fn read_table(file: std.os.Fd, at: Span) -> Vec<u8> needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    if at.end - at.start > MOST_TABLE { fail odd("a table of a usual size") }
+    std.sys.Fs.read_exact_at(file, at.start, at.end - at.start)?
+}
+
+priv fn read_track(file: std.os.Fd) -> Track needs { std.sys.Fs, Front } fails { Trouble, Stopped, std.sys.IoError } {
+    let size = std.sys.Fs.size(file)?
+    let at: u64 = 0
+    let moov: Vec<u8> = []
+    while at < size && moov.is_empty() {
+        let (head, found) = next_box(file, at, size)?
+        if is_kind(head, 0, "moov") { moov = read_table(file, found)? }
+        at = found.end
+    }
+    if moov.is_empty() { fail odd("the box moov") }
+    let mdhd = inside(moov, ["trak", "mdia", "mdhd"])?
+    let scale = number(moov, mdhd.body + (if number(moov, mdhd.body, 1)? == 1 { 20 } else { 12 }), 4)?
+    if scale == 0 { fail odd("a unit of time") }
+    // Its fields: version, track, description, length, size, flags.
+    let trex = inside(moov, ["mvex", "trex"])?.body
+    let usual = Usual { length: number(moov, trex + 12, 4)?, size: number(moov, trex + 16, 4)?, flags: number(moov, trex + 20, 4)? }
+    let track = Track { moov, scale, usual }
+    while at < size {
+        go_on()?
+        let (head, found) = next_box(file, at, size)?
+        if is_kind(head, 0, "moof") { track.add_fragment(read_table(file, found)?, found, size)? }
+        at = found.end
+    }
+    if track.sizes.is_empty() { fail odd("any picture or sound") }
+    track
+}
+
+/// Takes in the table of one fragment, which lies at `place` in a file of `size` bytes.
+priv fn Track.add_fragment(mut t: Track, moof: Vec<u8>, place: Span, size: u64) fails { Trouble } {
+    let traf = inside(moof, ["traf"])?
+    let tfhd = child(moof, traf, "tfhd")?
+    let has = number(moof, tfhd.body, 4)?
+    if has & 1 != 0 { fail odd("places that count from the fragment") }
+    // Behind the version and the track come only the fields that `has` names.
+    let at = tfhd.body + 8 + (if has & 2 != 0 { 4 } else { 0 })
+    let usual = t.usual
+    if has & 0x08 != 0 { usual.length = number(moof, at, 4)?; at += 4 }
+    if has & 0x10 != 0 { usual.size = number(moof, at, 4)?; at += 4 }
+    if has & 0x20 != 0 { usual.flags = number(moof, at, 4)? }
+    let tfdt = child(moof, traf, "tfdt")?.body
+    t.go_to(number(moof, tfdt + 4, if number(moof, tfdt, 1)? == 1 { 8 } else { 4 })?)?
+    let data = place.end + 8
+    let next = traf.body
+    while next < traf.end {
+        let found = box_at(moof, next, traf.end)?
+        if is_kind(moof, next, "trun") { t.add_run(moof, found, usual, place.start, mut data, size)? }
+        next = found.end
+    }
+}
+
+/// The tables and the sums have room for a film of this length.
+priv fn check_length(length: u64, scale: u64) fails { Trouble } { if length / scale > MOST_SECONDS { fail odd("a usual length") } }
+
+/// Makes the next sample begin at `time`: the one before it lasts that long.
+priv fn Track.go_to(mut t: Track, time: u64) fails { Trouble } {
+    check_length(time, t.scale)?
+    if time == t.length { return }
+    if t.lengths.is_empty() { fail odd("a beginning at zero") }
+    let at = t.lengths.len() - 1
+    let last = t.lengths[at]
+    let length = last.value + time.to_i64() - t.length.to_i64()
+    if length < 0 || length > std.u32.MAX.to_i64() { fail odd("fragments in order") }
+    if last.count == 1 { t.lengths.truncate(at) } else { t.lengths[at].count -= 1 }
+    repeat(mut t.lengths, length)
+    t.length = time
+}
+
+priv fn repeat(mut list: Vec<Repeat>, value: i64) {
+    let n = list.len()
+    if n > 0 && list[n - 1].value == value { list[n - 1].count += 1 } else { list.push(Repeat { count: 1, value }) }
+}
+
+/// Takes in one `trun`: samples that lie together at `data`, which then moves behind them.
+priv fn Track.add_run(mut t: Track, moof: Vec<u8>, trun: Span, usual: Usual, moof_at: u64, mut data: u64, size: u64) fails { Trouble } {
+    let has = number(moof, trun.body, 4)?
+    let count = number(moof, trun.body + 4, 4)?
+    if t.sizes.len() + count > MOST_SAMPLES { fail odd("a usual number of pictures") }
+    let at = trun.body + 8
+    if has & 0x01 != 0 { data = moof_at + number(moof, at, 4)?; at += 4 }
+    let first_flags = usual.flags
+    if has & 0x04 != 0 { first_flags = number(moof, at, 4)?; at += 4 }
+    let chunk = Chunk { at: data, bytes: 0, samples: count.to_u32(), micros: t.length * 1_000_000 / t.scale }
+    for i in 0..count {
+        let (length, bytes, flags, shift): (u64, u64, u64, i64) = (usual.length, usual.size, if i == 0 { first_flags } else { usual.flags }, 0)
+        if has & 0x100 != 0 { length = number(moof, at, 4)?; at += 4 }
+        if has & 0x200 != 0 { bytes = number(moof, at, 4)?; at += 4 }
+        if has & 0x400 != 0 { flags = number(moof, at, 4)?; at += 4 }
+        if has & 0x800 != 0 {
+            shift = number(moof, at, 4)?.to_i64()
+            // Newer files can show a sample earlier too.
+            if moof[trun.body] == 1 && shift >= 0x8000_0000 { shift -= 0x1_0000_0000 }
+            at += 4
+        }
+        t.sizes.push(bytes.to_u32())
+        repeat(mut t.lengths, length.to_i64())
+        repeat(mut t.shifts, shift)
+        // This bit says that the sample needs another one.
+        if flags & 0x1_0000 == 0 { t.keys.push(t.sizes.len().to_u32()) }
+        t.length += length
+        chunk.bytes += bytes
+    }
+    if chunk.at > size || chunk.bytes > size - chunk.at { fail odd("the data of a fragment") }
+    check_length(t.length, t.scale)?
+    data += chunk.bytes
+    if count > 0 { t.chunks.push(chunk) }
+}
+
+priv fn has_box(t: Track, kind: str) -> bool { (try inside(t.moov, ["trak", "mdia", "minf", kind.clone()])).is_ok() }
+
+// Writing.
+
+priv fn push_ftyp(mut out: std.bytes.Bytes, is_sound: bool) {
+    let at = begin(mut out, "ftyp")
+    out.push_str(if is_sound { "M4A " } else { "isom" })
+    out.push_u32_be(0x200)
+    out.push_str(if is_sound { "M4A isomiso2mp41" } else { "isomiso2avc1mp41" })
+    finish(mut out, at)
+}
+
+/// Starts a box. `finish` writes its length when everything is in it.
+priv fn begin(mut out: std.bytes.Bytes, kind: str) -> u64 {
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push_str(kind)
+    at
+}
+
+priv fn finish(mut out: std.bytes.Bytes, at: u64) {
+    let len = out.len() - at
+    let place = out.slice_mut(at, at + 4)
+    for i in 0..4 { place[i] = (len >> (24 - 8 * i) & 0xff).to_u8() }
+}
+
+priv fn push_zeros(mut out: std.bytes.Bytes, n: u64) { for _ in 0..n { out.push_byte(0) } }
+
+/// The length of a track in units of the film.
+priv fn film_length(t: Track) -> u32 { (t.length * FILM_SCALE / t.scale).to_u32() }
+
+/// The table for the whole film. The first chunk of `order` lies at `data_at`.
+priv fn moov_of(tracks: Vec<Track>, order: Vec<(u64, u64)>, data_at: u64, is_large: bool) -> std.bytes.Bytes fails { Trouble } {
+    let length: u32 = 0
+    for t in tracks { length = std.num.max(length, film_length(t)) }
+    let out = std.bytes.Bytes.new()
+    let moov = begin(mut out, "moov")
+    let mvhd = begin(mut out, "mvhd")
+    push_zeros(mut out, 12)
+    out.push_u32_be(FILM_SCALE.to_u32())
+    out.push_u32_be(length)
+    // Usual speed, full volume, and the matrix that turns nothing.
+    out.push_u32_be(0x1_0000)
+    out.push_u32_be(0x100_0000)
+    push_zeros(mut out, 8)
+    for v in [0x1_0000u32, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000] { out.push_u32_be(v) }
+    push_zeros(mut out, 24)
+    out.push_u32_be(tracks.len().to_u32() + 1)
+    finish(mut out, mvhd)
+    for i in 0..tracks.len() {
+        let places: Vec<u64> = []
+        let at = data_at
+        for (t, n) in order {
+            if t == i { places.push(at) }
+            at += tracks[t].chunks[n].bytes
+        }
+        push_trak(mut out, tracks[i], i.to_u32() + 1, places, is_large)?
+    }
+    finish(mut out, moov)
+    out
+}
+
+priv fn push_trak(mut out: std.bytes.Bytes, t: Track, id: u32, places: Vec<u64>, is_large: bool) fails { Trouble } {
+    let m = t.moov.view_of()
+    let trak = begin(mut out, "trak")
+    let tkhd = begin(mut out, "tkhd")
+    // On, and a part of the film.
+    out.push_u32_be(3)
+    push_zeros(mut out, 8)
+    out.push_u32_be(id)
+    push_zeros(mut out, 4)
+    out.push_u32_be(film_length(t))
+    // The volume, the way the picture is turned, and its size.
+    push_end(mut out, m, inside(m, ["trak", "tkhd"])?, 60)?
+    finish(mut out, tkhd)
+    let skip = skipped_start(m)?
+    if skip > 0 {
+        let edts = begin(mut out, "edts")
+        let elst = begin(mut out, "elst")
+        for v in [0u32, 1, film_length(t), skip, 0x1_0000] { out.push_u32_be(v) }
+        finish(mut out, elst)
+        finish(mut out, edts)
+    }
+    let mdia = begin(mut out, "mdia")
+    let mdhd = begin(mut out, "mdhd")
+    // Version 1 has room for long films.
+    out.push_u32_be(0x100_0000)
+    push_zeros(mut out, 16)
+    out.push_u32_be(t.scale.to_u32())
+    out.push_u64_be(t.length)
+    // The language.
+    push_end(mut out, m, inside(m, ["trak", "mdia", "mdhd"])?, 4)?
+    finish(mut out, mdhd)
+    push_same(mut out, m, ["trak", "mdia", "hdlr"])?
+    let minf = begin(mut out, "minf")
+    push_same(mut out, m, ["trak", "mdia", "minf", if has_box(t, "smhd") { "smhd" } else { "vmhd" }])?
+    push_same(mut out, m, ["trak", "mdia", "minf", "dinf"])?
+    push_samples(mut out, t, places, is_large)?
+    finish(mut out, minf)
+    finish(mut out, mdia)
+    finish(mut out, trak)
+}
+
+/// The time at the start that is not shown. A film whose pictures are stored in another order than they are shown has it.
+priv fn skipped_start(moov: [u8]) -> u32 fails { Trouble } {
+    let elst = (try inside(moov, ["trak", "edts", "elst"])).ok() ?? return 0
+    if number(moov, elst.body + 4, 4)? != 1 { return 0 }
+    let time = if moov[elst.body] == 1 { number(moov, elst.body + 16, 8)? } else { number(moov, elst.body + 12, 4)? }
+    if time < 0x8000_0000 { time.to_u32() } else { 0 }
+}
+
+/// Copies a whole box.
+priv fn push_same(mut out: std.bytes.Bytes, moov: [u8], path: [str]) fails { Trouble } {
+    let at = inside(moov, path)?
+    out.push_bytes(moov[at.start..at.end])
+}
+
+/// Copies the last `n` bytes of a box.
+priv fn push_end(mut out: std.bytes.Bytes, moov: [u8], at: Span, n: u64) fails { Trouble } {
+    if at.end - at.body < n { fail odd("a field") }
+    out.push_bytes(moov[at.end - n..at.end])
+}
+
+/// Everything about the samples: how long, how large, which stand alone, and where they are.
+priv fn push_samples(mut out: std.bytes.Bytes, t: Track, places: Vec<u64>, is_large: bool) fails { Trouble } {
+    let stbl = begin(mut out, "stbl")
+    push_same(mut out, t.moov, ["trak", "mdia", "minf", "stbl", "stsd"])?
+    push_repeats(mut out, "stts", 0, t.lengths)
+    if t.shifts.any({ s => s.value != 0 }) { push_repeats(mut out, "ctts", if t.shifts.any({ s => s.value < 0 }) { 0x100_0000 } else { 0 }, t.shifts) }
+    // Without this box every sample stands alone.
+    if t.keys.len() < t.sizes.len() { push_list(mut out, "stss", t.keys) }
+    let stsc = begin(mut out, "stsc")
+    let steps: Vec<(u32, u32)> = []
+    for i in 0..t.chunks.len() {
+        let n = t.chunks[i].samples
+        if i == 0 || t.chunks[i - 1].samples != n { steps.push((i.to_u32() + 1, n)) }
+    }
+    out.push_u32_be(0)
+    out.push_u32_be(steps.len().to_u32())
+    for (first, n) in steps { for v in [first, n, 1] { out.push_u32_be(v) } }
+    finish(mut out, stsc)
+    let stsz = begin(mut out, "stsz")
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(t.sizes.len().to_u32())
+    for size in t.sizes { out.push_u32_be(size) }
+    finish(mut out, stsz)
+    let chunks = begin(mut out, if is_large { "co64" } else { "stco" })
+    out.push_u32_be(0)
+    out.push_u32_be(places.len().to_u32())
+    for at in places { if is_large { out.push_u64_be(at) } else { out.push_u32_be(at.to_u32()) } }
+    finish(mut out, chunks)
+    finish(mut out, stbl)
+}
+
+priv fn push_repeats(mut out: std.bytes.Bytes, kind: str, version: u32, list: Vec<Repeat>) {
+    let at = begin(mut out, kind)
+    out.push_u32_be(version)
+    out.push_u32_be(list.len().to_u32())
+    for r in list {
+        out.push_u32_be(r.count)
+        out.push_u32_be((if r.value < 0 { r.value + 0x1_0000_0000 } else { r.value }).to_u32())
+    }
+    finish(mut out, at)
+}
+
+priv fn push_list(mut out: std.bytes.Bytes, kind: str, list: Vec<u32>) {
+    let at = begin(mut out, kind)
+    out.push_u32_be(0)
+    out.push_u32_be(list.len().to_u32())
+    for v in list { out.push_u32_be(v) }
+    finish(mut out, at)
+}

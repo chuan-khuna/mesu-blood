@@ -21,7 +21,7 @@ downloads in chunks and [a join](containers-and-merging.md).
 It is also fragile. Its sibling `android_vr` worked until 2026-08-17 and has answered 403 to everything since. `visionos` has
 no videos that are "made for kids", and nothing that needs a login.
 
-How to live with this: [reliable downloads from YouTube](youtube-reliability.md).
+[Hirudin](hirudin.md) uses this way. How to live with it: [reliable downloads from YouTube](youtube-reliability.md).
 
 ## Ways when it stops
 

@@ -1,0 +1,57 @@
+namespace mesu.hirudin
+
+/// One video on YouTube. Only `Link.parse` makes one, so nothing else than an id gets into a request.
+@derive(Eq, Show)
+pub struct Link {
+    priv id: str
+}
+
+@derive(Eq, Show)
+pub struct BadLink {
+    pub text: str
+}
+
+priv const HOSTS: [str; 4] = ["youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com"]
+/// Paths with the id behind them.
+priv const PATHS: [str; 4] = ["shorts", "live", "embed", "v"]
+priv const ID_LEN: u64 = 11
+
+pub fn Link.id(link: Link) -> view str { link.id }
+
+pub fn Link.address(link: Link) -> str { "https://www.youtube.com/watch?v=${link.id}" }
+
+/// Reads the link of one video. Its scheme may be absent. A list that the link names as well is ignored.
+pub fn Link.parse(text: str) -> Link fails { BadLink } {
+    let id = id_in(text.trim().clone()) ?? fail BadLink { text: text.clone() }
+    if is_id(id) { Link { id } } else { fail BadLink { text: text.clone() } }
+}
+
+priv fn id_in(link: str) -> Option<str> {
+    let rest = without(without(without(link, "https://"), "http://"), "www.")
+    let end = rest.find("#") ?? rest.len()
+    let question = std.num.min(rest.find("?") ?? end, end)
+    let place: str = rest[..question].clone()
+    let parts = place.split("/")
+    let host = std.text.ascii_lower_str(parts[0]).clone()
+    if host == "youtu.be" { return parts.get_cloned(1) }
+    if !has(HOSTS, host) || parts.len() < 2 { return .None }
+    if has(PATHS, parts[1]) { return parts.get_cloned(2) }
+    if parts[1] != "watch" || question == end { return .None }
+    let query: str = rest[question + 1..end].clone()
+    for pair in query.split("&") { if pair.starts_with("v=") { return .Some(pair[2..].clone()) } }
+    .None
+}
+
+priv fn has(list: [str], text: str) -> bool { list.any { x => x == text } }
+
+priv fn without(text: str, start: str) -> str { if text.starts_with(start) { text[start.len()..].clone() } else { text.clone() } }
+
+priv fn is_id(id: str) -> bool {
+    if id.len() != ID_LEN { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let is_fine = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
+        if !is_fine { return false }
+    }
+    true
+}

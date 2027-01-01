@@ -1,0 +1,53 @@
+/// Requests with a short answer. `download.blood` loads the files.
+namespace mesu.hirudin
+
+priv struct Answer {
+    status: u16
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv const CHUNK: u64 = 64 * 1024
+/// How often one thing is asked for before the connection counts as gone.
+priv const TRIES: u64 = 5
+/// A silent server may not take long, because a stop waits for it.
+priv const TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 20_000, total_ms: 0, idle_ms: 20_000 }
+
+/// Asks until there is an answer. Only a lost connection or a busy server is worth another try.
+priv fn ask(request: http.ClientRequest, most_bytes: u64) -> Answer needs { http.Client, std.sys.Clock, Front } fails { Trouble, Stopped } {
+    let reason = ""
+    for n in 0..TRIES {
+        if n > 0 { nap(pause_before(n))? }
+        go_on()?
+        match try ask_once(request, most_bytes) {
+            .Ok(answer) => if is_busy(answer.status) { reason = status_words(answer.status) } else { return answer }
+            .Err(e) => reason = lost_words(e)
+        }
+    }
+    fail Trouble.Offline { reason }
+}
+
+priv fn ask_once(request: http.ClientRequest, most_bytes: u64) -> Answer needs { http.Client } fails { http.ClientError } {
+    let (status, _, body) = http.Client.open(request)?.into_parts()
+    defer body.close_quiet()
+    let answer = Answer { status }
+    while answer.body.len() < most_bytes {
+        let chunk = http.Client.read_body(mut body, CHUNK)?
+        answer.body.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    answer
+}
+
+/// Seconds before try number `n`: 1, 2, 4, 8.
+priv fn pause_before(n: u64) -> i64 { (1 << (n - 1)).to_i64() }
+
+priv fn is_busy(status: u16) -> bool { status == 408 || status == 429 || status >= 500 }
+
+priv fn status_words(status: u16) -> str { "YouTube answered HTTP $status." }
+
+priv fn lost_words(e: http.ClientError) -> str {
+    match e {
+        .Request { kind: .Connect { .. }, .. } => "YouTube cannot be reached."
+        _ => "The connection was lost."
+    }
+}

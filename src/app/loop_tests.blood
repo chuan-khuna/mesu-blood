@@ -6,7 +6,7 @@ namespace mesu
 /// Plays Windows, and writes down what it was asked.
 priv layer Desk.Script(log: std.sync.Channel<str>): Desk {
     fn pick() -> Vec<str> fails { DeskFailed } { ["D:\\list.txt", "D:\\picture.txt"] }
-    fn pick_path(what: LikesPath) -> Option<str> fails { DeskFailed } { .Some(if what is .CookieFile { "D:\\keys\\cookies.txt" } else { "D:\\liked" }) }
+    fn pick_path(what: PathChoice) -> Option<str> fails { DeskFailed } { .Some(match what { .CookieFile => "D:\\keys\\cookies.txt", .LikesFolder => "D:\\liked", .VideosFolder => "D:\\clips" }) }
     fn open(media: SavedMedia) fails { DeskFailed } {
         let _ = log.send("open ${media.path()[media.path().rfind("\\") ?? 0..]}")
         fail DeskFailed {}
@@ -18,6 +18,15 @@ priv layer Desk.Script(log: std.sync.Channel<str>): Desk {
 /// Firecrawl itself, with a scripted web.
 priv layer PageEngine.Script: PageEngine needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn run(job: PageJob, halt: std.sync.Channel<()>, events: std.sync.Channel<PageEvent>) { provide { fcb.InOrder(2), AnyName, Site } { scrape(job, halt, events) } }
+}
+
+/// The real run of the YouTube tool, against a made-up YouTube with one video.
+priv layer VideoEngine.Script: VideoEngine needs { std.sys.Fs, std.sys.Clock } {
+    fn run(job: mesu.hirudin.Job, stop: std.sync.Channel<()>, events: std.sync.Channel<mesu.hirudin.Event>) {
+        let files: Vec<mesu.hirudin.sim.File> = [mesu.hirudin.sim.picture(137, 1080, mesu.hirudin.sim.Film { is_video: true, fragments: [5, 5] }.file()), mesu.hirudin.sim.sound(140, mesu.hirudin.sim.Film { is_video: false, fragments: [9, 9] }.file())]
+        let site = mesu.hirudin.sim.Site { videos: [mesu.hirudin.sim.Video { id: "aaaaaaaaaaa", files }] }
+        provide { mesu.hirudin.sim.Web(site) } { mesu.hirudin.run(job, stop, events) }
+    }
 }
 
 /// The real run of the X tool, against a made-up X that has lost one of its photos.
@@ -51,7 +60,7 @@ test "a person adds a text file, converts, runs, retries, opens a file and close
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         provide { std.sys.MemFs } {
             provide { Web, Pictures.Script, Desk.Script(log) } {
-                provide { Engine.Real, PageEngine.Script, LikesEngine.Script } {
+                provide { Engine.Real, PageEngine.Script, LikesEngine.Script, VideoEngine.Script } {
                     std.sys.Fs.make_dir_all("D:\\app")?
                     std.sys.Fs.make_dir_all("D:\\asked")?
                     std.sys.Fs.write("D:\\list.txt", std.bytes.of_str("https://a.com/a.webp\r\nhttps://a.com/missing.jpg\r\n"))?
@@ -96,7 +105,7 @@ test "closing the window during a run stops the run first and leaves no part of 
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         provide { std.sys.MemFs } {
             provide { Web, Pictures.Script, Desk.Script(log) } {
-                provide { Engine.Real, PageEngine.Script, LikesEngine.Script } {
+                provide { Engine.Real, PageEngine.Script, LikesEngine.Script, VideoEngine.Script } {
                     std.sys.Fs.make_dir_all("D:\\app")?
                     std.sys.Fs.make_dir_all("D:\\asked")?
                     std.sys.Fs.write("D:\\list.txt", std.bytes.of_str("https://a.com/endless.jpg"))?
@@ -137,7 +146,7 @@ test "a person crawls a site, reads a page, shows it in its folder and closes" {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         provide { std.sys.MemFs } {
             provide { Web, Pictures.Script, Desk.Script(log) } {
-                provide { Engine.Real, PageEngine.Script, LikesEngine.Script } {
+                provide { Engine.Real, PageEngine.Script, LikesEngine.Script, VideoEngine.Script } {
                     std.sys.Fs.make_dir_all("D:\\app")?
                     let r = ui.app.Runner<ui.app.Main, Msg>.open_headless(.Scale1x)
                     defer r.close()
@@ -179,7 +188,7 @@ test "closing the window during a crawl stops it first" {
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         provide { std.sys.MemFs } {
             provide { Web, Pictures.Script, Desk.Script(log) } {
-                provide { Engine.Real, PageEngine.Script, LikesEngine.Script } {
+                provide { Engine.Real, PageEngine.Script, LikesEngine.Script, VideoEngine.Script } {
                     std.sys.Fs.make_dir_all("D:\\app")?
                     let r = ui.app.Runner<ui.app.Main, Msg>.open_headless(.Scale1x)
                     defer r.close()
@@ -217,7 +226,7 @@ test "a person chooses a login and a folder, saves the likes of X, opens a photo
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         provide { std.sys.MemFs } {
             provide { Web, Pictures.Script, Desk.Script(log) } {
-                provide { Engine.Real, PageEngine.Script, LikesEngine.Script } {
+                provide { Engine.Real, PageEngine.Script, LikesEngine.Script, VideoEngine.Script } {
                     std.sys.Fs.make_dir_all("D:\\app")?
                     std.sys.Fs.make_dir_all("D:\\asked")?
                     std.sys.Fs.make_dir_all("D:\\keys")?
@@ -259,4 +268,46 @@ test "a person chooses a login and a folder, saves the likes of X, opens a photo
     let said: Vec<str> = []
     let _ = log.drain(mut said)
     assert said == ["open \\pic0.jpg"]
+}
+
+test "a person chooses a folder, saves a video of two links, opens it and closes" {
+    let log = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        provide { std.sys.MemFs } {
+            provide { Web, Pictures.Script, Desk.Script(log) } {
+                provide { Engine.Real, PageEngine.Script, LikesEngine.Script, VideoEngine.Script } {
+                    std.sys.Fs.make_dir_all("D:\\app")?
+                    let r = ui.app.Runner<ui.app.Main, Msg>.open_headless(.Scale1x)
+                    defer r.close()
+                    let deadline = std.sys.Clock.wall().ns + PATIENCE * 1_000_000_000
+                    let stage: u64 = 0
+                    let reason = ""
+                    serve(mut r, PROGRAM) { mut r, s =>
+                        if std.sys.Clock.wall().ns > deadline { r.request_quit() }
+                        let l: view Videos = s.videos
+                        let input = match stage {
+                            0 => press(mut r, "YouTube")
+                            1 => press(mut r, "Choose folder")
+                            2 => if !l.choices.folder.is_empty() { type_at(video_links_id(), "youtu.be/bbbbbbbbbbb youtu.be/aaaaaaaaaaa") } else { [] }
+                            3 => if l.links.ends_with("youtu.be/aaaaaaaaaaa") { press(mut r, "Start") } else { [] }
+                            4 => if !l.phase.is_active() && l.files.done() == 2 { reason = l.files.failed[0].reason.clone(); press(mut r, "Open A day at sea (1080p) [aaaaaaaaaaa].mp4, by Ada") } else { [] }
+                            5 => if s.notice.is_some() { [event(ui.engine.EV_QUIT)] } else { [] }
+                            _ => []
+                        }
+                        if !input.is_empty() { stage += 1 }
+                        input
+                    }
+                    assert stage == 6
+                    assert reason.contains("Video unavailable")
+                    let files = std.sys.Fs.list("D:\\clips")?
+                    assert files.len() == 1 && files[0].name == "A day at sea (1080p) [aaaaaaaaaaa].mp4"
+                    assert load_video_choices(settings_beside(PROGRAM))?.folder == "D:\\clips"
+                }
+            }
+        }
+    }
+    let said: Vec<str> = []
+    let _ = log.drain(mut said)
+    assert said == ["open \\A day at sea (1080p) [aaaaaaaaaaa].mp4"]
 }
