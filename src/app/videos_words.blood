@@ -23,7 +23,7 @@ pub fn videos_detail(s: State) -> str {
         .Loading | .Building => "${video_words(l)} ${progress_words(l.received, .Some(l.total))}."
         .Stopping => "What arrived is kept, so the next run can continue it."
         .Idle => if !l.waiting.is_empty() { "Click Continue to go on where it stopped." }
-            else if l.files.done() == 0 { "Paste the link to a YouTube video, then click Start." }
+            else if l.files.done() == 0 { "Paste the link to a YouTube video. Then choose what to save." }
             else if l.files.failed.is_empty() { "Every video is saved." }
             else { "Open the Failed tab to see why, and to try those videos again." }
     }
@@ -32,12 +32,60 @@ pub fn videos_detail(s: State) -> str {
 /// Such as "A day at sea by Ada, 1080p."
 priv fn video_words(l: Videos) -> str { "${l.title} by ${l.author}, ${if l.quality == 0 { "sound" } else { "${l.quality}p" }}." }
 
-/// What the choices mean for the next link.
-pub fn wish_words(wish: mesu.hirudin.Wish) -> str {
+/// The name of what the field holds. Empty when it holds nothing.
+pub fn look_title(l: Videos) -> str {
+    match l.look {
+        .Nothing => ""
+        .Asking { .. } => "Asking YouTube about this video"
+        .Known { info } => info.title.clone()
+        .Failed { link, .. } => link.address()
+        .Several { links } => "${links.len()} videos"
+    }
+}
+
+/// The line under that name.
+pub fn look_detail(l: Videos) -> str {
+    match l.look {
+        .Known { info } => "by ${info.author}, ${length_words(info.seconds)}"
+        .Several { .. } => "These choices count for all of them."
+        .Asking { link } => link.address()
+        .Nothing | .Failed { .. } => ""
+    }
+}
+
+/// Such as 9:56, or 1:02:03.
+priv fn length_words(seconds: u64) -> str {
+    if seconds < 3600 { "${seconds / 60}:${two_digits(seconds % 60)}" } else { "${seconds / 3600}:${two_digits(seconds / 60 % 60)}:${two_digits(seconds % 60)}" }
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The file that the choices give.
+pub fn file_words(l: Videos) -> str {
+    let wish = l.wish()
+    let picture = match wish.quality { .UpTo { most } => "up to ${most}p", .Exactly { quality } => "${quality}p" }
+    let .Known { info } = l.look else {
+        return match wish.keep {
+            .Everything => "MP4, $picture."
+            .Sound => "${sound_words(wish.sound)}."
+            .Picture => "MP4 without sound, $picture."
+        }
+    }
+    let sound: u64 = info.sound.map { move x => x.bytes } ?? 0
+    let chosen = info.pictures.find_index({ p => p.quality == l.picked }).map { move at => info.pictures[at] }
+    let bytes: u64 = chosen.map { move p => p.bytes } ?? 0
+    let note = if chosen is .Some(p) && !p.plays_everywhere { " This size is AV1, which not every player can show." } else { "" }
     match wish.keep {
-        .Everything => "An MP4 file of up to ${wish.quality}p."
-        .Sound => "An M4A file with the sound."
-        .Picture => "An MP4 file of up to ${wish.quality}p that is silent."
+        .Everything => "MP4, $picture, about ${size_words(bytes + sound)}.$note"
+        .Picture => "MP4 without sound, $picture, about ${size_words(bytes)}.$note"
+        .Sound => "${sound_words(wish.sound)}, about ${size_words(match wish.sound { .M4a => sound, .Mp3 { kbits } => info.seconds * kbits * 125 })}."
+    }
+}
+
+priv fn sound_words(sound: mesu.hirudin.SoundFile) -> str {
+    match sound {
+        .M4a => "M4A, the sound as YouTube has it"
+        .Mp3 { kbits } => "MP3 with $kbits kbit/s"
     }
 }
 
@@ -47,7 +95,7 @@ pub fn trouble_words(t: mesu.hirudin.Trouble) -> str {
         .Refused { reason } => "YouTube does not give this video to visitors. It says: $reason"
         .Blocked => "YouTube takes this computer for a robot and wants a login. Wait an hour, or use another network."
         .Live => "This video is live, or it has not begun. Try again some hours after its end."
-        .NothingFits => "YouTube has no MP4 file for this choice."
+        .NothingFits => "YouTube has no file for this choice."
         .Changed { lacks } => "YouTube probably changed, and Mesu needs an update. Missing: $lacks."
         .OnlyThisVideo { lacks } => "Mesu cannot save this video, although others work. Missing: $lacks."
         .Offline { reason } => reason.clone()

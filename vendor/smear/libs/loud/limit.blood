@@ -1,0 +1,113 @@
+/// The limiter: one gain curve for all channels that keeps the true peak under a ceiling.
+///
+/// The curve starts to fall 5 ms before a peak, holds for 10 ms after it and then rises again with a time constant of
+/// 100 ms. It is smoothed twice, so that it has no corners.
+namespace loud
+
+const RELEASE_MS: u64 = 100
+/// The rise starts this long before a block with a full gain; what is missing has faded to 2e-9 by then.
+const RELEASE_LEAD_MS: u64 = 2000
+
+@derive(Copy)
+pub struct Times { look: u64, hold: u64, keep: f32, early: u64 }
+
+pub fn times(rate: u64) -> Times {
+    let per = 1000.0 / (RELEASE_MS.to_f64() * rate.to_f64())
+    Times { look: rate / 200, hold: rate / 100, keep: std.f64.exp(-per).to_f32(), early: rate * RELEASE_LEAD_MS / 1000 }
+}
+
+/// The curve is worked out from this many frames before the first one wanted.
+priv fn Times.reach(t: Times) -> u64 { t.early + t.look + t.hold + 1 }
+
+/// Frames before and after a stretch that its gain depends on, with those the filters need.
+pub fn Times.before(t: Times) -> u64 { t.reach() + BEFORE }
+pub fn Times.after(t: Times) -> u64 { t.look + AFTER + 1 }
+
+/// Room for the steps of the curve.
+pub struct Curves { a: Vec<f32>, b: Vec<f32>, queue: Vec<u64> }
+
+pub fn Curves.new() -> Curves { Curves { a: [], b: [], queue: [] } }
+
+priv fn reset(mut v: Vec<f32>, n: u64, x: f32) {
+    v.clear()
+    v.reserve(n)
+    for _ in 0..n { v.push(x) }
+}
+
+/// The lowest of `x[i - back]` to `x[i + ahead]` for every i.
+priv fn lowest_near(x: [f32], back: u64, ahead: u64, mut queue: Vec<u64>, mut out: [f32]) {
+    // Places whose values rise; the first is the lowest of the window.
+    let n = x.len()
+    queue.clear()
+    let head: u64 = 0
+    let seen: u64 = 0
+    for i in 0..n {
+        let to = if n - i <= ahead { n } else { i + ahead + 1 }
+        while seen < to {
+            let v = x[seen]
+            while queue.len() > head && x[queue[queue.len() - 1]] >= v { queue.truncate(queue.len() - 1) }
+            queue.push(seen)
+            seen += 1
+        }
+        while queue[head] + back < i { head += 1 }
+        out[i] = x[queue[head]]
+    }
+}
+
+/// The mean of the last `n` values, in place. The first value also stands for those before it: a peak in the first
+/// 5 ms of a file cannot be prepared, so the file starts turned down.
+priv fn smooth(mut x: [f32], n: u64, mut ring: Vec<f32>) {
+    if x.is_empty() { return }
+    reset(mut ring, n, x[0])
+    let sum = x[0].to_f64() * n.to_f64()
+    let inv = 1.0 / n.to_f64()
+    let at: u64 = 0
+    for i in 0..x.len() {
+        let v = x[i]
+        sum = sum + v.to_f64() - ring[at].to_f64()
+        ring[at] = v
+        at = if at + 1 == n { 0 } else { at + 1 }
+        x[i] = (sum * inv).to_f32()
+    }
+}
+
+/// The gain for frames `from` to `to` so that no point of the sound, times `gain`, is above `ceiling`. The result is in
+/// `k.b` from the returned place on; none means that nothing has to be turned down. `s` holds `Times.before` and
+/// `Times.after` around those frames, as far as they exist.
+pub fn limit_curve(p: Plan, t: Times, s: Part, from: u64, to: u64, gain: f64, ceiling: f64, mut k: Curves, mut line: Vec<f32>) -> Option<u64> {
+    let first = if from < t.reach() { 0 } else { from - t.reach() }
+    let last = if s.end - to < t.look + 1 { s.end } else { to + t.look + 1 }
+    let n = last - first
+    let floor = (ceiling / gain).to_f32()
+    reset(mut k.a, n, 0.0)
+    let at: u64 = 0
+    while at < n {
+        let len = if n - at < line.len() - MARGIN { n - at } else { line.len() - MARGIN }
+        for ch in 0..p.f.channels {
+            fill_line(p.f, s, ch, first + at, mut line)
+            raise_points(p.b, line, floor, mut k.a.items.slice_mut(at, at + len))
+        }
+        at += len
+    }
+    let over = false
+    for i in 0..n {
+        let v = k.a[i]
+        k.a[i] = if v > floor { floor / v } else { 1.0 }
+        if v > floor { over = true }
+    }
+    if !over { return .None }
+    reset(mut k.b, n, 1.0)
+    // One more on each side: a point between two samples is shaped by the gain of both.
+    lowest_near(k.a, t.hold + 1, t.look, mut k.queue, mut k.b)
+    let e: f32 = 1.0
+    for i in 0..n {
+        let m = k.b[i]
+        e = if m < e { m } else { m + t.keep * (e - m) }
+        k.b[i] = e
+    }
+    // Two means whose lengths add up to the look-ahead: every value they use covers this sample too.
+    let half = t.look / 2
+    smooth(mut k.b, half + 1, mut k.a)
+    smooth(mut k.b, t.look - half + 1, mut k.a)
+    .Some(from - first)
+}

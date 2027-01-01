@@ -1,0 +1,11 @@
+/// AAC-LC: from WAV to M4A and back.
+Package {
+    name: "aac"
+    version: "0.1.0"
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Env, .Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "loud", source: .Path { path: "../loud" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "mp4", source: .Path { path: "../mp4" }, caps: [.Fs, .Scheduler] }
+    ]
+}

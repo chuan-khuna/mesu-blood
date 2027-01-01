@@ -1,0 +1,140 @@
+/// What the bbmp4 command does. `main` is in the package `mp4.cli`, which may start threads and call the
+/// Linux kernel; packages that use `mp4` need not allow that.
+namespace mp4.tool
+
+priv const USAGE: str = """
+    bbmp4 probe FILE [--packets]
+    bbmp4 cut FILE --from S --to S -o OUT
+    bbmp4 audio FILE -o OUT.m4a
+    bbmp4 join FILE FILE ... -o OUT
+    bbmp4 pack FILE -o OUT
+    bbmp4 pack FILE --in-place
+    """
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused, 2 wrong use.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks } {
+    try {
+        command(args)?
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        mp4.Bad { why } => {
+            std.sys.Stdio.eprintln("bbmp4: $why")
+            1
+        }
+        std.sys.IoError { kind: .BrokenPipe, .. } => 1,
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bbmp4: $path: $kind")
+            1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Usage {}
+
+priv fn command(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks } fails { Usage, mp4.Bad, std.sys.IoError } {
+    if args.len() < 2 { fail Usage {} }
+    if args[0] == "probe" {
+        let packets = false
+        let file: Option<u64> = .None
+        for i in 1..args.len() {
+            if args[i] == "--packets" { packets = true } else if file is .None { file = .Some(i) } else { fail Usage {} }
+        }
+        let .Some(f) = file else { fail Usage {} }
+        let fd = std.sys.Fs.open(args[f], .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let movie = mp4.Movie.read(fd)?
+        mp4.print_probe(movie, packets)?
+        return
+    }
+    if args[0] != "cut" && args[0] != "audio" && args[0] != "join" && args[0] != "pack" { fail Usage {} }
+    if args[0] == "pack" && args.contains("--in-place") {
+        if args.len() != 3 { fail Usage {} }
+        let path = if args[1] == "--in-place" { args[2].clone() } else { args[1].clone() }
+        std.sys.Stdio.eprintln(match mp4.pack_in_place(path)? {
+            .Already => "the headers are in front already; nothing was changed",
+            .Done => "the headers are in front now",
+            .Finished => "completed the work that an earlier run had begun",
+        })
+        return
+    }
+    let files: Vec<str> = []
+    let out: Option<u64> = .None
+    let from: Option<u64> = .None
+    let to: Option<u64> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i].starts_with("-") {
+            if i + 1 == args.len() { fail Usage {} }
+            if args[i] == "-o" {
+                out = .Some(i + 1)
+            } else if args[i] == "--from" && args[0] == "cut" {
+                from = .Some(mp4.parse_time(args[i + 1])?)
+            } else if args[i] == "--to" && args[0] == "cut" {
+                to = .Some(mp4.parse_time(args[i + 1])?)
+            } else {
+                fail Usage {}
+            }
+            i += 2
+        } else {
+            files.push(args[i].clone())
+            i += 1
+        }
+    }
+    let .Some(o) = out else { fail Usage {} }
+    if args[0] == "join" {
+        if files.len() < 2 { fail Usage {} }
+        join_files(files, args[o])?
+        return
+    }
+    if files.len() != 1 { fail Usage {} }
+    if args[0] == "cut" && (from is .None || to is .None) { fail Usage {} }
+    let fd = std.sys.Fs.open(files[0], .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let input = mp4.Input.of(files[0], fd)?
+    let movie = mp4.Movie.read(fd)?
+    if mp4.what_is_missing(movie) is .Some(w) { std.sys.Stdio.eprintln("warning: $w") }
+    if args[0] == "pack" {
+        check_target(input, args[o])?
+        for t in mp4.pack_wide(fd, input, movie, args[o])? { std.sys.Stdio.eprintln("track $t is not in the new file") }
+        return
+    }
+    mp4.follow_gapless(mut movie)?
+    if args[0] == "audio" {
+        let all = mp4.sound(movie)?
+        check_target(input, args[o])?
+        let look = mp4.Look { timescale: all.timescale, sound: true }
+        mp4.write_file_wide([move input], movie, std.mem.take(mut all.takes), look, args[o])?
+        return
+    }
+    let c = mp4.cut(movie, from ?? 0, to ?? 0)?
+    check_target(input, args[o])?
+    mp4.write_file_wide([move input], movie, std.mem.take(mut c.takes), mp4.Look { timescale: c.timescale }, args[o])?
+    std.sys.Stdio.eprintln("cut from ${millis(c.from)} to ${millis(c.to)} s")
+    for t in c.left_out { std.sys.Stdio.eprintln("track $t is not in the new file") }
+}
+
+priv fn join_files(files: Vec<str>, out: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks } fails { mp4.Bad, std.sys.IoError } {
+    let j = mp4.join(files)?
+    for x in j.inputs { check_target(x, out)? }
+    mp4.write_file_wide(j.inputs, j.movie, std.mem.take(mut j.takes), mp4.Look { timescale: j.timescale }, out)?
+    for n in j.notes { std.sys.Stdio.eprintln(n) }
+    std.sys.Stdio.eprintln("joined ${files.len()} files, ${millis(j.length)} s")
+}
+
+/// Refuses to write over a file that is being read, also through the name used while writing.
+priv fn check_target(source: mp4.Input, path: str) needs { std.sys.Fs } fails { mp4.Bad } {
+    if source.is_at(path) || source.is_at("$path.part") {
+        fail mp4.Bad { why: "writing $path would destroy the input file" }
+    }
+}
+
+priv fn millis(x: u64) -> str {
+    let part = x % 1000
+    let zeros = if part < 10 { "00" } else if part < 100 { "0" } else { "" }
+    "${x / 1000}.$zeros$part"
+}

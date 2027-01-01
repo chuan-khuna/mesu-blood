@@ -17,13 +17,42 @@ priv fn Play.type_links(mut p: Play, text: str) {
     p.input(.Commit { text: text.clone() })
 }
 
+/// Another text in place of what the field holds.
+priv fn Play.replace_links(mut p: Play, text: str) { p.tell(.Videos(.LinksEdited { text: text.clone() })) }
+
 /// A window in which the run for `SEA` has just begun, and `HILL` waits.
 priv fn saving(w: f32 = NEW_W, h: f32 = 760.0) -> Play {
     let p = videos_opened(w, h)
     p.type_links("$SEA $HILL")
-    p.click("Start")
+    p.click("Download")
     p.asked.clear()
     p
+}
+
+priv fn link_of(text: str) -> mesu.hirudin.Link fails { mesu.hirudin.BadLink } { mesu.hirudin.Link.parse(text)? }
+
+/// A video with three pictures, of which the largest is AV1.
+priv fn sea_info() -> mesu.hirudin.Info fails { mesu.hirudin.BadLink } {
+    mesu.hirudin.Info {
+        link: link_of(SEA)?, title: "A day at sea", author: "Ada", seconds: 596
+        pictures: [
+            mesu.hirudin.Picture { quality: 2160, bytes: 700_000_000, plays_everywhere: false }, mesu.hirudin.Picture { quality: 1080, bytes: 280_000_000, plays_everywhere: true },
+            mesu.hirudin.Picture { quality: 360, bytes: 20_000_000, plays_everywhere: true },
+        ]
+        sound: .Some(mesu.hirudin.Sound { bytes: 10_000_000, can_be_mp3: true })
+    }
+}
+
+/// YouTube answers the look at a link.
+priv fn Play.hears(mut p: Play, link: str, move looked: mesu.hirudin.Looked) fails { mesu.hirudin.BadLink } { p.tell(.Videos(.Looked { link: link_of(link)?, looked })) }
+
+priv fn look_at(link: str) -> Ask fails { mesu.hirudin.BadLink } { .LookAtVideo { link: link_of(link)?, client: mesu.hirudin.Client.usual() } }
+
+/// The last video that the window began with.
+priv fn Play.last_job(p: Play) -> Option<mesu.hirudin.Job> {
+    let out: Option<mesu.hirudin.Job> = .None
+    for a in p.asked { if a is .StartVideo { job } { out = .Some(job.clone()) } }
+    out
 }
 
 priv fn Play.saw(mut p: Play, move event: mesu.hirudin.Event) { p.tell(.Videos(.Run { event })) }
@@ -39,12 +68,117 @@ priv fn Play.begun(p: Play) -> Vec<str> {
 priv fn found() -> mesu.hirudin.Event { .Found { title: "A day at sea", author: "Ada", quality: 1080, bytes: 20_000_000 } }
 priv fn video_saved(name: str) -> mesu.hirudin.Ending { .Saved { path: "D:\\app\\videos\\$name", bytes: 19_000_000, is_new: true } }
 
-test "several links load one after the other, and the window tells how far they are" {
+test "a pasted link asks YouTube at once, and the person chooses before anything is loaded" {
     let p = videos_opened()
-    assert p.shows("Paste the link to a YouTube video, then click Start.") && p.shows("An MP4 file of up to 1080p.") && p.shows("D:\\app\\videos")
-    p.type_links("$SEA\n$HILL $SEA")
+    assert p.shows("Paste the link to a YouTube video. Then choose what to save.") && !p.shows("DOWNLOAD") && button_in(p.ses.scene, "Download") is .None
+    p.type_links(SEA)
+    assert p.asked == [look_at(SEA)?] && p.shows("Asking YouTube about this video") && button_in(p.ses.scene, "Download") is .None
+    // Enter changes nothing while YouTube is asked.
     p.key(.Enter)
-    assert p.asked == [Ask.StartVideo { job: mesu.hirudin.Job { link: mesu.hirudin.Link.parse(SEA)?, folder: "D:\\app\\videos" } }]
+    assert p.asked.len() == 1
+    p.hears(SEA, .Known { info: sea_info()? })?
+    assert p.shows("A day at sea") && p.shows("by Ada, 9:56") && p.shows("MP4, 1080p, about 290.0 MB.") && p.asked.len() == 1
+    for size in ["2160p", "1080p", "360p"] { assert button_in(p.ses.scene, size) is .Some(_) }
+    assert button_in(p.ses.scene, "720p") is .None
+    p.click("2160p")
+    assert p.shows("MP4, 2160p, about 710.0 MB. This size is AV1, which not every player can show.")
+    p.click("Download")
+    assert p.last_job() == .Some(mesu.hirudin.Job { link: link_of(SEA)?, folder: "D:\\app\\videos", wish: mesu.hirudin.Wish { quality: .Exactly { quality: 2160 } } })
+    // The field is ready for the next link, and a size for one video is not remembered.
+    assert p.s.videos.links.is_empty() && p.ses.scene.focused() == video_links_id() && p.asked.len() == 2 && !p.shows("by Ada, 9:56")
+    p.type_links(HILL)
+    p.hears(HILL, .Known { info: mesu.hirudin.Info { link: link_of(HILL)?, seconds: 3723, ..sea_info()? } })?
+    assert p.shows("by Ada, 1:02:03") && p.s.videos.picked == 1080
+    // Enter in the field is the same as Download.
+    p.input(.Focus { id: video_links_id() })
+    p.key(.Enter)
+    assert p.s.videos.waiting.len() == 1 && p.begun() == ["aaaaaaaaaaa"]
+}
+
+test "only sound offers M4A and MP3, and the choice is remembered" {
+    let p = videos_opened()
+    p.type_links(SEA)
+    p.hears(SEA, .Known { info: sea_info()? })?
+    p.click("ONLY SOUND")
+    assert p.shows("M4A, the sound as YouTube has it, about 10.0 MB.") && button_in(p.ses.scene, "1080p") is .None
+    p.click("MP3 192")
+    assert p.shows("MP3 with 192 kbit/s, about 14.3 MB.")
+    assert p.asked[1..].to_vec() == [Ask.RememberVideos { choice: .Keep { keep: .Sound } }, Ask.RememberVideos { choice: .Sound { sound: .Mp3 { kbits: 192 } } }]
+    p.click("Download")
+    assert p.last_job() is .Some(job) && job.wish == mesu.hirudin.Wish { keep: .Sound, sound: .Mp3 { kbits: 192 } }
+    // The next link starts with the same choice.
+    p.type_links(HILL)
+    p.hears(HILL, .Known { info: mesu.hirudin.Info { link: link_of(HILL)?, sound: .Some(mesu.hirudin.Sound { bytes: 5_000_000, can_be_mp3: false }), ..sea_info()? } })?
+    assert p.shows("Mesu cannot make an MP3 file from the sound of this video. Choose M4A.") && button_in(p.ses.scene, "Download") is .None
+    p.click("M4A")
+    p.click("Download")
+    assert p.s.videos.waiting.len() == 1 && p.s.videos.waiting[0].wish == mesu.hirudin.Wish { keep: .Sound }
+}
+
+test "a saved sound has a sign in place of a picture, and opens" {
+    for name in ["Sea.mp3", "Sea.m4a"] {
+        let p = videos_opened()
+        p.type_links(SEA)
+        p.hears(SEA, .Known { info: sea_info()? })?
+        p.click("ONLY SOUND")
+        p.click("Download")
+        p.saw(.Found { title: "A day at sea", author: "Ada", quality: 0, bytes: 10_000_000 })
+        p.saw_end(video_saved(name))
+        assert p.shows(name) && !p.asked.any({ a => a is .LoadThumb { .. } })
+        p.asked.clear()
+        p.click("Open $name, by Ada")
+        assert p.asked.len() == 1 && p.asked[0] is .Open { media } && media.path() == "D:\\app\\videos\\$name" && !media.has_picture()
+    }
+}
+
+test "a video offers only what it has" {
+    let p = videos_opened()
+    p.type_links(SEA)
+    p.hears(SEA, .Known { info: mesu.hirudin.Info { sound: .None, ..sea_info()? } })?
+    assert p.shows("This video has no sound. Choose Without sound.") && button_in(p.ses.scene, "Download") is .None
+    p.click("WITHOUT SOUND")
+    assert p.shows("MP4 without sound, 1080p, about 280.0 MB.") && button_in(p.ses.scene, "Download") is .Some(_)
+    p.replace_links(HILL)
+    p.hears(HILL, .Known { info: mesu.hirudin.Info { link: link_of(HILL)?, pictures: [], ..sea_info()? } })?
+    assert p.shows("This video has no picture that Mesu can save. Choose Only sound.") && button_in(p.ses.scene, "Download") is .None
+    p.click("ONLY SOUND")
+    assert button_in(p.ses.scene, "Download") is .Some(_)
+}
+
+test "a look that fails says why, and Find asks again" {
+    let p = videos_opened()
+    p.type_links(SEA)
+    p.hears(SEA, .Failed { trouble: .Refused { reason: "Private video" } })?
+    assert p.shows("It says: Private video") && button_in(p.ses.scene, "Download") is .None
+    p.click("Find")
+    assert p.asked == [look_at(SEA)?, look_at(SEA)?] && !p.shows("Private video")
+    p.hears(SEA, .Known { info: sea_info()? })?
+    assert button_in(p.ses.scene, "Download") is .Some(_)
+}
+
+test "an answer for a link that is no longer in the field is dropped" {
+    let p = videos_opened()
+    p.type_links(SEA)
+    p.replace_links(HILL)
+    p.hears(SEA, .Known { info: sea_info()? })?
+    assert p.shows("Asking YouTube about this video") && p.asked == [look_at(SEA)?, look_at(HILL)?]
+    p.replace_links("")
+    p.hears(HILL, .Known { info: mesu.hirudin.Info { link: link_of(HILL)?, ..sea_info()? } })?
+    assert button_in(p.ses.scene, "Download") is .None
+    // More words around the same link are no reason to ask again.
+    p.type_links(SEA)
+    p.replace_links(" $SEA $SEA ")
+    assert p.asked.len() == 3
+}
+
+test "several links get one choice, load one after the other, and the window tells how far they are" {
+    let p = videos_opened()
+    p.type_links("$SEA\n$HILL $SEA")
+    assert p.asked.is_empty() && p.shows("2 videos") && p.shows("These choices count for all of them.") && p.shows("MP4, up to 1080p.")
+    p.click("720p")
+    p.click("1080p")
+    p.click("Download")
+    assert p.last_job() == .Some(mesu.hirudin.Job { link: link_of(SEA)?, folder: "D:\\app\\videos" })
     assert p.s.videos.links.is_empty() && p.s.videos.waiting.len() == 1
     assert p.shows("Asking YouTube")
     p.saw(found())
@@ -62,36 +196,38 @@ test "several links load one after the other, and the window tells how far they 
     assert p.asked.len() == 1 && p.asked[0] is .Open { media } && media.path() == "D:\\app\\videos\\Sea.mp4"
 }
 
-test "what is no link stays in the field with a reason" {
+test "what is no link stays in the field, and Find gives the reason" {
     let p = videos_opened()
-    p.click("Start")
+    p.click("Find")
     assert p.shows("Paste the link to a YouTube video first.") && p.ses.scene.focused() == video_links_id() && p.asked.is_empty()
     p.type_links("$SEA https://youtube.com/@ada")
-    p.click("Start")
-    assert p.shows("This is no link to a YouTube video.") && p.s.videos.links == "https://youtube.com/@ada"
-    assert p.begun() == ["aaaaaaaaaaa"]
+    assert !p.shows("This is no link") && p.asked.is_empty()
+    p.key(.Enter)
+    assert p.shows("This is no link to a YouTube video.") && p.s.videos.links == "$SEA https://youtube.com/@ada"
     p.type_links("x")
     assert !p.shows("This is no link")
 }
 
-test "the choices count for the next link, and are remembered" {
+test "the folder and the usual size count for the next link, and are remembered" {
     let p = videos_opened()
-    p.click("ONLY SOUND")
-    assert p.shows("An M4A file with the sound.")
     p.click("Choose folder")
     p.click("Settings")
     assert p.shows("YOUTUBE SETTINGS") && p.ses.scene.focused() == video_quality_id(1080)
-    p.click("720p")
+    p.click("480p")
     p.key(.Escape)
-    assert p.asked == [Ask.RememberVideos { choice: .Keep { keep: .Sound } }, Ask.PickPath { what: .VideosFolder }, Ask.RememberVideos { choice: .Quality { quality: 720 } }]
+    assert p.asked == [Ask.PickPath { what: .VideosFolder }, Ask.RememberVideos { choice: .Most { quality: 480 } }]
     p.tell(.Videos(.Chosen(.Folder { path: "D:\\clips" })))
     p.type_links(SEA)
-    p.click("Start")
-    assert p.asked[p.asked.len() - 1] == Ask.StartVideo { job: mesu.hirudin.Job { link: mesu.hirudin.Link.parse(SEA)?, folder: "D:\\clips", wish: mesu.hirudin.Wish { keep: .Sound, quality: 720 } } }
+    p.hears(SEA, .Known { info: sea_info()? })?
+    p.click("Download")
+    assert p.last_job() == .Some(mesu.hirudin.Job { link: link_of(SEA)?, folder: "D:\\clips", wish: mesu.hirudin.Wish { quality: .Exactly { quality: 360 } } })
     // The same video in another form is another file.
-    p.click("VIDEO")
-    p.type_links("$SEA $SEA")
-    p.click("Add")
+    for size in ["360p", "1080p", "1080p"] {
+        p.type_links(SEA)
+        p.hears(SEA, .Known { info: sea_info()? })?
+        p.click(size)
+        p.click("Download")
+    }
     assert p.s.videos.waiting.len() == 1
 }
 
@@ -121,11 +257,11 @@ test "a problem of one video lets the list go on, and Retry asks again" {
     p.click("FAILED (2)")
     assert p.shows("https://www.youtube.com/watch?v=aaaaaaaaaaa") && p.shows("It says: Private video")
     // The same link again takes its line away.
-    p.type_links(HILL)
-    p.click("Start")
+    p.type_links("$HILL https://youtu.be/ccccccccccc")
+    p.click("Download")
     assert p.s.videos.files.failed.len() == 1 && p.s.videos.failed_jobs.len() == 1
     p.click("Retry failed videos")
-    assert p.s.videos.files.failed.is_empty() && p.s.videos.waiting.len() == 1
+    assert p.s.videos.files.failed.is_empty() && p.s.videos.waiting.len() == 2
 }
 
 test "a problem of the network or of YouTube stops the list" {
@@ -153,11 +289,16 @@ test "the smallest window keeps room for the files and shows every button whole"
     let p = saving(LEAST_W, 520.0)
     p.saw(.Found { title: "A title that is so long that no window has room for all of it, and then it still goes on", author: "Somebody with a long name", quality: 2160, bytes: 20_000_000_000 })
     assert p.s.videos.files.grid.h >= 60.0
-    for label in ["Add", "Stop", "Choose folder"] {
+    p.type_links(SEA)
+    p.hears(SEA, .Known { info: mesu.hirudin.Info { title: "Another title that is so long that no window has room for all of it", ..sea_info()? } })?
+    for label in ["Find", "Download", "Stop", "Choose folder", "2160p", "WITHOUT SOUND"] {
         let .Some(id) = button_in(p.ses.scene, label) else { assert false; return }
         let .Some(at) = p.ses.scene.rect_of(id) else { assert false; return }
-        assert at.w > 40.0 && at.x >= NAV_W && at.x + at.w <= LEAST_W
+        assert at.w > 40.0 && at.x >= NAV_W && at.x + at.w <= LEAST_W && at.y + at.h <= 520.0
     }
+    // The choices take the place of the files only until the person is done with them.
+    p.click("Download")
+    assert p.s.videos.files.grid.h >= 60.0
     p.click("Settings")
     let .Some(at) = p.ses.scene.rect_of(panel_id()) else { assert false; return }
     assert at.x >= 0.0 && at.y >= 0.0 && at.x + at.w <= LEAST_W && at.y + at.h <= 520.0

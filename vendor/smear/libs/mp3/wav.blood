@@ -1,0 +1,208 @@
+/// Samples as bytes, and the header of a WAV file. The reader is taken from the package `loud`.
+namespace mp3
+
+@derive(Copy, Eq)
+pub enum Kind { S16, S24, S32, F32 }
+
+pub fn Kind.bytes(k: Kind) -> u64 {
+    match k {
+        .S16 => 2
+        .S24 => 3
+        .S32 => 4
+        .F32 => 4
+    }
+}
+
+/// The header of a WAV file with `data` bytes of sound; RF64 when that is too much for 32 bits.
+pub fn wav_header(kind: Kind, channels: u64, rate: u64, data: u64) -> Vec<u8> {
+    let frame = kind.bytes() * channels
+    let out: Vec<u8> = []
+    let fact: u64 = if kind == .F32 { 12 } else { 0 }
+    let riff = 4 + 24 + fact + 8 + data + data % 2
+    let long = riff >= 0xFFFFFFFF
+    if long {
+        out.push_str("RF64")
+        out.push_u32_le(0xFFFFFFFF)
+        out.push_str("WAVEds64")
+        out.push_u32_le(28)
+        out.push_u64_le(riff + 36)
+        out.push_u64_le(data)
+        out.push_u64_le(data / frame)
+        out.push_u32_le(0)
+    } else {
+        out.push_str("RIFF")
+        out.push_u32_le(riff.to_u32())
+        out.push_str("WAVE")
+    }
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(if kind == .F32 { 3 } else { 1 })
+    out.push_u16_le(channels.to_u16())
+    out.push_u32_le(rate.to_u32())
+    out.push_u32_le((rate * frame).to_u32())
+    out.push_u16_le(frame.to_u16())
+    out.push_u16_le((kind.bytes() * 8).to_u16())
+    if kind == .F32 {
+        out.push_str("fact")
+        out.push_u32_le(4)
+        out.push_u32_le(if long { 0xFFFFFFFF } else { (data / frame).to_u32() })
+    }
+    out.push_str("data")
+    out.push_u32_le(if long { 0xFFFFFFFF } else { data.to_u32() })
+    out
+}
+
+/// One granule of two channels as 16-bit numbers in turn, rounded to the nearest and held within the range.
+@inline(never)
+@overflow(wrap)
+priv fn two_s16(l: [f32; 576], r: [f32; 576], mut out: [u8]) {
+    // Adding this number leaves the whole part in the lowest bits.
+    let magic = std.simd.f32x8.splat(12582912.0)
+    let full = std.simd.f32x8.splat(32768.0)
+    let hi = std.simd.f32x8.splat(32767.0)
+    let lo = std.simd.f32x8.splat(-32768.0)
+    let tmp: [u8; 64] = [0; 64]
+    for k in 0..72u64 {
+        let a = std.simd.f32x8.load_slice(l, k * 8).mul(full).min(hi).max(lo)
+        let b = std.simd.f32x8.load_slice(r, k * 8).mul(full).min(hi).max(lo)
+        std.simd.f32x8.store(a.add(magic), mut tmp, 0)
+        std.simd.f32x8.store(b.add(magic), mut tmp, 32)
+        let x = std.simd.u32x8.load(tmp, 0) & std.simd.u32x8.splat(65535)
+        let y = std.simd.u32x8.load(tmp, 32) << std.simd.u32x8.splat(16)
+        std.simd.u32x8.store(x | y, mut out, k * 32)
+    }
+}
+
+/// Writes one granule into `out`, which has exactly the space for it.
+pub fn write_samples(kind: Kind, l: [f32; 576], r: [f32; 576], channels: u64, mut out: [u8]) {
+    if kind == .S16 && channels == 2 && out.len() == 2304 {
+        two_s16(l, r, mut out)
+        return
+    }
+    let size = kind.bytes()
+    for i in 0..576u64 {
+        for ch in 0..channels {
+            let x = if ch == 0 { l[i] } else { r[i] }
+            let at = (i * channels + ch) * size
+            match kind {
+                .S16 => std.bytes.store_u16_le_slice(mut out, at, whole(x, 32768.0).to_u16())
+                .S24 => {
+                    let v = whole(x, 8388608.0).to_u32()
+                    std.bytes.store_u16_le_slice(mut out, at, v.to_u16())
+                    out[at + 2] = (v >> 16).to_u8()
+                }
+                .S32 => std.bytes.store_u32_le_slice(mut out, at, whole(x, 2147483648.0).to_u32())
+                .F32 => std.bytes.store_u32_le_slice(mut out, at, std.f32.to_bits(x))
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn whole(x: f32, full: f64) -> i32 { std.f64.round_ties_even(std.f64.min(std.f64.max(x.to_f64() * full, -full), full - 1.0)).to_i32() }
+
+/// The sound in a WAV file: where it starts, and how many samples each channel has.
+@derive(Copy)
+pub struct Sound { kind: Kind, channels: u64, rate: u64, at: u64, frames: u64 }
+
+/// More chunks than this are taken for a damaged file.
+const MAX_CHUNKS: u64 = 1000
+/// A 32-bit length that stands for "see ds64", or for "not known" in a file written into a pipe.
+const NO_LENGTH: u64 = 0xFFFFFFFF
+
+/// Reads the format chunk.
+priv fn read_fmt(b: [u8]) -> Sound fails { Bad } {
+    if b.len() < 16 { fail Bad { why: "the fmt chunk has ${b.len()} bytes, at least 16 are needed" } }
+    let tag = std.bytes.load_u16_le(b, 0).to_u64()
+    let channels = std.bytes.load_u16_le(b, 2).to_u64()
+    let rate = std.bytes.load_u32_le(b, 4).to_u64()
+    let align = std.bytes.load_u16_le(b, 12).to_u64()
+    let bits = std.bytes.load_u16_le(b, 14).to_u64()
+    if tag == 0xFFFE {
+        if b.len() < 40 { fail Bad { why: "the fmt chunk is too short for WAVE_FORMAT_EXTENSIBLE" } }
+        tag = std.bytes.load_u16_le(b, 24).to_u64()
+        // The rest of the GUID is the same for all formats that have a plain tag.
+        if !std.bytes.eq(b[26..40], b"\x00\x00\x00\x00\x10\x00\x80\x00\x00\xAA\x00\x38\x9B\x71") { fail Bad { why: "unknown sample format in WAVE_FORMAT_EXTENSIBLE" } }
+    }
+    let kind: Kind = if tag == 1 && bits == 16 { .S16 }
+        else if tag == 1 && bits == 24 { .S24 }
+        else if tag == 1 && bits == 32 { .S32 }
+        else if tag == 3 && bits == 32 { .F32 }
+        else { fail Bad { why: "samples of format $tag with $bits bits; 16, 24 and 32 bit whole numbers and 32 bit float are supported" } }
+    if channels == 0 || channels > 2 { fail Bad { why: "$channels channels; MP3 has one or two" } }
+    if rate != 32000 && rate != 44100 && rate != 48000 { fail Bad { why: "$rate samples per second; 32000, 44100 and 48000 are supported" } }
+    if align != channels * kind.bytes() { fail Bad { why: "the fmt chunk gives $align bytes per frame, but its other fields give ${channels * kind.bytes()}" } }
+    Sound { kind, channels, rate, at: 0, frames: 0 }
+}
+
+/// Up to `len` bytes at `at`; fewer only at the end of the file.
+priv fn read_chunk(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    into.clear()
+    while into.len() < len {
+        let n = std.sys.Fs.read_at(fd, at + into.len(), len - into.len(), mut into)?
+        if n == 0 { break }
+    }
+}
+
+/// Reads the header of an open file: RIFF, RF64 and BW64. Every length is compared with what is left of the file.
+pub fn read_wav(fd: std.os.Fd) -> Sound needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let size = std.sys.Fs.size(fd)?
+    let b = std.bytes.Bytes.with_capacity(64)
+    read_chunk(fd, 0, 12, mut b)?
+    if b.len() < 12 || !std.bytes.eq(b.view_of()[8..12], b"WAVE") { fail Bad { why: "not a WAV file" } }
+    let long = std.bytes.eq(b.view_of()[0..4], b"RF64") || std.bytes.eq(b.view_of()[0..4], b"BW64")
+    if !long && !std.bytes.eq(b.view_of()[0..4], b"RIFF") { fail Bad { why: "not a WAV file" } }
+    let format: Option<Sound> = .None
+    let long_data: Option<u64> = .None
+    let at: u64 = 12
+    for _ in 0..MAX_CHUNKS {
+        if size - at < 8 { break }
+        read_chunk(fd, at, 8, mut b)?
+        if b.len() < 8 { break }
+        let len = std.bytes.load_u32_le(b.view_of(), 4).to_u64()
+        let id = std.bytes.load_u32_be(b.view_of(), 0)
+        at += 8
+        let left = size - at
+        if id == 0x64617461 {
+            let .Some(f) = format else { fail Bad { why: "the data chunk comes before the fmt chunk" } }
+            if len == NO_LENGTH {
+                len = long_data ?? left
+            } else if len == 0 && left > 0 && !long {
+                // A writer that could not go back to fill in the length.
+                len = left
+            }
+            if len > left { fail Bad { why: "the file is cut off: the data chunk should have $len bytes, $left are there" } }
+            return Sound { at, frames: len / (f.channels * f.kind.bytes()), ..f }
+        }
+        if len > left { fail Bad { why: "a chunk is longer than the rest of the file" } }
+        if id == 0x64733634 {
+            if len < 28 { fail Bad { why: "the ds64 chunk is too short" } }
+            read_chunk(fd, at, 28, mut b)?
+            if b.len() < 28 { fail Bad { why: "the ds64 chunk is too short" } }
+            if long { long_data = .Some(std.bytes.load_u64_le(b.view_of(), 8)) }
+        } else if id == 0x666D7420 && format is .None {
+            if len > 4096 { fail Bad { why: "the fmt chunk has $len bytes" } }
+            read_chunk(fd, at, len, mut b)?
+            format = .Some(read_fmt(b.view_of())?)
+        }
+        // An odd length is followed by one byte that is not counted.
+        let step = len + len % 2
+        if step > left { break }
+        at += step
+    }
+    fail Bad { why: "no sound in this WAV file" }
+}
+
+/// The sample at `at`, full scale is 1. What is not a number counts as silence, and nothing is louder than 4 times full scale.
+@inline(always)
+pub fn sample(kind: Kind, b: [u8], at: u64) -> f32 {
+    match kind {
+        .S16 => std.bytes.load_u16_le(b, at).to_i16().to_f32() * 0.000030517578125
+        .S24 => ((std.bytes.load_u24_le(b, at) << 8).to_i32() >> 8).to_f32() * 0.00000011920928955078125
+        .S32 => std.bytes.load_u32_le(b, at).to_i32().to_f32() * 0.0000000004656612873077392578125
+        .F32 => {
+            let x = std.f32.from_bits(std.bytes.load_u32_le(b, at))
+            if x.abs() <= std.f32.MAX { std.f32.clamp(x, -4.0, 4.0) } else { 0.0 }
+        }
+    }
+}

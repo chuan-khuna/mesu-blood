@@ -1,0 +1,470 @@
+/// From the spectrum of a granule to its 576 samples: alias reduction, inverse MDCT with overlap, polyphase filter.
+///
+/// Everything works on eight numbers at a time. After the spectrum is put into rows (one row per time step or line, 32
+/// subbands across) eight neighbouring subbands go through the same steps side by side.
+namespace mp3
+
+@inline(always)
+priv fn put(x: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, at) }
+@inline(always)
+priv fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+/// a * b + c
+@inline(always)
+priv fn fma(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(a, b, c) }
+
+/// The first four of `a` and `b` in turn.
+@inline(always)
+pub fn zip_low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.f32x8.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3]])
+}
+
+/// The last four of `a` and `b` in turn.
+@inline(always)
+pub fn zip_high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.f32x8.from_array([x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7]])
+}
+
+@inline(always)
+priv fn turned(a: simd<f32, 8>) -> simd<f32, 8> {
+    let x = a.to_array()
+    std.simd.f32x8.from_array([x[7], x[6], x[5], x[4], x[3], x[2], x[1], x[0]])
+}
+
+/// Numbers i, i + 1 of both, and i + 4, i + 5, for i = 0: each half of a vector on its own, which is what the processor does
+/// in one step.
+@inline(always)
+priv fn ones_low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.f32x8.from_array([x[0], y[0], x[1], y[1], x[4], y[4], x[5], y[5]])
+}
+
+@inline(always)
+priv fn ones_high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.f32x8.from_array([x[2], y[2], x[3], y[3], x[6], y[6], x[7], y[7]])
+}
+
+@inline(always)
+priv fn twos_low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.f32x8.from_array([x[0], x[1], y[0], y[1], x[4], x[5], y[4], y[5]])
+}
+
+@inline(always)
+priv fn twos_high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.f32x8.from_array([x[2], x[3], y[2], y[3], x[6], x[7], y[6], y[7]])
+}
+
+@inline(always)
+priv fn fours_low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.f32x8.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]])
+}
+
+@inline(always)
+priv fn fours_high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.f32x8.from_array([x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7]])
+}
+
+/// Eight rows of eight, `step` apart, become eight columns, in rows that are 32 apart.
+@inline(always)
+@overflow(wrap)
+priv fn transpose(x: [f32; 640], from: u64, step: u64, mut out: [f32; 640], to: u64) {
+    let a = put(x, from)
+    let b = put(x, from + step)
+    let c = put(x, from + 2 * step)
+    let d = put(x, from + 3 * step)
+    let e = put(x, from + 4 * step)
+    let f = put(x, from + 5 * step)
+    let g = put(x, from + 6 * step)
+    let h = put(x, from + 7 * step)
+    let ab0 = ones_low(a, b)
+    let ab1 = ones_high(a, b)
+    let cd0 = ones_low(c, d)
+    let cd1 = ones_high(c, d)
+    let ef0 = ones_low(e, f)
+    let ef1 = ones_high(e, f)
+    let gh0 = ones_low(g, h)
+    let gh1 = ones_high(g, h)
+    let p0 = twos_low(ab0, cd0)
+    let p1 = twos_high(ab0, cd0)
+    let p2 = twos_low(ab1, cd1)
+    let p3 = twos_high(ab1, cd1)
+    let q0 = twos_low(ef0, gh0)
+    let q1 = twos_high(ef0, gh0)
+    let q2 = twos_low(ef1, gh1)
+    let q3 = twos_high(ef1, gh1)
+    fours_low(p0, q0).store_slice(mut out, to)
+    fours_low(p1, q1).store_slice(mut out, to + 32)
+    fours_low(p2, q2).store_slice(mut out, to + 64)
+    fours_low(p3, q3).store_slice(mut out, to + 96)
+    fours_high(p0, q0).store_slice(mut out, to + 128)
+    fours_high(p1, q1).store_slice(mut out, to + 160)
+    fours_high(p2, q2).store_slice(mut out, to + 192)
+    fours_high(p3, q3).store_slice(mut out, to + 224)
+}
+
+/// What the synthesis needs to know, worked out once.
+pub struct Shapes {
+    cs: [f32; 8],
+    ca: [f32; 8],
+    /// For each of the four kinds of block 18 factors for the first half of the output and 18 for the second.
+    windows: [f32; 144],
+    /// Six lines to six numbers, and the window of short blocks.
+    six: [f32; 36],
+    short: [f32; 12],
+    /// The four parts of the 32-point cosine transform, a column of eight for each input.
+    deep: [f32; 64],
+    half: [f32; 64],
+    odd: [f32; 256],
+    /// The synthesis window in the order in which `polyphase` goes through it.
+    filter: [f32; 512],
+    /// For sample 0, which has no partner.
+    first: [f32; 8],
+}
+
+/// The cosine numbers that `polyphase` keeps for each step, in the order of storage: number m and number 32 - m.
+const NEAR: [u64; 16] = [1, 3, 5, 7, 9, 11, 13, 15, 0, 4, 8, 12, 2, 6, 10, 14]
+
+priv fn window_at(kind: u64, i: u64) -> f64 {
+    let x = i.to_f64() + 0.5
+    if kind == 1 && i >= 18 {
+        return if i < 24 { 1.0 } else if i < 30 { std.f64.sin(std.f64.PI / 12.0 * (x - 18.0)) } else { 0.0 }
+    }
+    if kind == 3 && i < 18 {
+        return if i < 6 { 0.0 } else if i < 12 { std.f64.sin(std.f64.PI / 12.0 * (x - 6.0)) } else { 1.0 }
+    }
+    std.f64.sin(std.f64.PI / 36.0 * x)
+}
+
+priv fn wave(j: u64, k: u64) -> f32 { std.f64.cos((j * (2 * k + 1)).to_f64() * std.f64.PI / 64.0).to_f32() }
+
+priv fn d(i: u64) -> f32 { (WINDOW[i].to_f64() / 65536.0).to_f32() }
+
+pub fn Shapes.new() -> Shapes {
+    let s = Shapes {
+        cs: [0.0; 8], ca: [0.0; 8], windows: [0.0; 144], six: [0.0; 36], short: [0.0; 12],
+        deep: [0.0; 64], half: [0.0; 64], odd: [0.0; 256], filter: [0.0; 512], first: [0.0; 8],
+    }
+    let c: [f64; 8] = [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037]
+    for i in 0..8u64 {
+        let r = std.f64.sqrt(1.0 + c[i] * c[i])
+        s.cs[i] = (1.0 / r).to_f32()
+        s.ca[i] = (c[i] / r).to_f32()
+    }
+    let pi = std.f64.PI
+    for kind in 0..4u64 {
+        for t in 0..9u64 {
+            let a = 1.0 / (2.0 * std.f64.cos(pi / 72.0 * (2 * (9 + t) + 1).to_f64()))
+            let b = 1.0 / (2.0 * std.f64.cos(pi / 72.0 * (2 * (8 - t) + 1).to_f64()))
+            s.windows[kind * 36 + t] = (window_at(kind, t) * a).to_f32()
+            s.windows[kind * 36 + 17 - t] = (-window_at(kind, 17 - t) * a).to_f32()
+            s.windows[kind * 36 + 18 + t] = (-window_at(kind, 18 + t) * b).to_f32()
+            s.windows[kind * 36 + 35 - t] = (-window_at(kind, 35 - t) * b).to_f32()
+        }
+    }
+    for i in 0..6u64 { for k in 0..6u64 { s.six[i * 6 + k] = std.f64.cos(pi / 24.0 * ((2 * i + 1) * (2 * k + 1)).to_f64()).to_f32() } }
+    for i in 0..12u64 { s.short[i] = std.f64.sin(pi / 12.0 * (i.to_f64() + 0.5)).to_f32() }
+    let deep: [u64; 8] = [0, 4, 8, 12, 16, 28, 24, 20]
+    let half: [u64; 8] = [2, 6, 10, 14, 30, 26, 22, 18]
+    for k in 0..8u64 {
+        for j in 0..8u64 {
+            s.deep[k * 8 + j] = wave(deep[j], k)
+            s.half[k * 8 + j] = wave(half[j], k)
+        }
+    }
+    for lane in 0..16u64 {
+        // The second eight inputs lie in memory from 15 down to 8.
+        let k = if lane < 8 { lane } else { 23 - lane }
+        for j in 0..8u64 {
+            s.odd[lane * 16 + j] = wave(2 * j + 1, k)
+            s.odd[lane * 16 + 8 + j] = wave(31 - 2 * j, k)
+        }
+    }
+    for i in 0..8u64 {
+        for j in 0..16u64 {
+            let m = NEAR[j]
+            let at = i * 64 + j / 8 * 16 + j % 8
+            s.filter[at] = if m == 0 { 0.0 } else { -d(64 * i + 16 + m) }
+            // Number 32 is always 0; number 16 lies in its place and makes sample 0.
+            s.filter[at + 8] = if m == 0 { d(64 * i) } else { d(64 * i + 16 - m) }
+            s.filter[at + 32] = -d(64 * i + 48 + m)
+            s.filter[at + 40] = if m == 0 { 0.0 } else { -d(64 * i + 48 - m) }
+        }
+        s.first[i] = -d(64 * i + 32)
+    }
+    s
+}
+
+/// What one channel remembers from the granule before.
+pub struct Voice {
+    /// The second half of the last blocks, in rows, and how many groups of eight subbands of it are not 0.
+    rest: [f32; 576],
+    groups: u64,
+    /// Fifteen time steps of cosine numbers, then room for eighteen new ones.
+    past: [f32; 1056],
+}
+
+pub fn Voice.new() -> Voice { Voice { rest: [0.0; 576], groups: 0, past: [0.0; 1056] } }
+
+/// Takes back the aliasing between neighbouring subbands below line `end`. Returns the new end.
+@inline(never)
+@overflow(wrap)
+pub fn unalias(s: Shapes, mut x: [f32; 640], end: u64) -> u64 {
+    let cs = put(s.cs, 0)
+    let ca = put(s.ca, 0)
+    let used = (end + 17) / 18
+    let n = if used > 31 { 31u64 } else { used }
+    for b in 1..n + 1 {
+        let at = (b & 31) * 18
+        let up = put(x, at)
+        let down = turned(put(x, at - 8))
+        turned(fma(down, cs, up.mul(ca).neg())).store_slice(mut x, at - 8)
+        fma(up, cs, down.mul(ca)).store_slice(mut x, at)
+    }
+    if used > 31 { 576 } else { used * 18 + 8 }
+}
+
+/// Lines in their order to rows of 32 subbands, for `groups` times eight subbands.
+@inline(never)
+@overflow(wrap)
+pub fn to_rows(x: [f32; 640], groups: u64, mut rows: [f32; 640]) {
+    for g in 0..groups {
+        let from = (g & 3) * 144
+        let to = (g & 3) * 8
+        transpose(x, from, 18, mut rows, to)
+        transpose(x, from + 8, 18, mut rows, to + 256)
+        for b in 0..8u64 {
+            rows[512 + to + b] = x[from + b * 18 + 16]
+            rows[544 + to + b] = x[from + b * 18 + 17]
+        }
+    }
+}
+
+/// Eighteen lines in rows to the 9 + 9 numbers all outputs are made of.
+@inline(always)
+@overflow(wrap)
+priv fn nine(a: [simd<f32, 8>; 9]) -> [simd<f32, 8>; 9] {
+    // cos(k * 10 degrees)
+    let c1 = all(0.98480775301220805937)
+    let c2 = all(0.93969262078590838405)
+    let c3 = all(0.86602540378443864676)
+    let c4 = all(0.76604444311897803520)
+    let c5 = all(0.64278760968653932632)
+    let c7 = all(0.34202014332566873304)
+    let c8 = all(0.17364817766693034885)
+    let h = all(0.5)
+    let t = fma(a[6], h, a[0])
+    let u = a[2].sub(a[4]).sub(a[8])
+    let v = a[0].sub(a[6])
+    let p0 = fma(a[2], c2, fma(a[4], c4, fma(a[8], c8, t)))
+    let p1 = fma(u, h, v)
+    let p2 = fma(a[8], c4, t).sub(fma(a[2], c8, a[4].mul(c2)))
+    let p3 = fma(a[4], c8, t).sub(fma(a[2], c4, a[8].mul(c2)))
+    let p4 = v.sub(u)
+    let w = a[3].mul(c3)
+    let q0 = fma(a[1], c1, fma(a[5], c5, fma(a[7], c7, w)))
+    let q1 = a[1].sub(a[5]).sub(a[7]).mul(c3)
+    let q2 = fma(a[1], c5, a[7].mul(c1)).sub(fma(a[5], c7, w))
+    let q3 = fma(a[1], c7, a[5].mul(c1)).sub(fma(a[7], c5, w))
+    [p0.add(q0), p1.add(q1), p2.add(q2), p3.add(q3), p4, p3.sub(q3), p2.sub(q2), p1.sub(q1), p0.sub(q0)]
+}
+
+/// The inverse MDCT of eight long blocks. The lines are in column `col` of `rows`; the first half of the output, plus what
+/// is left from before, goes to `out`, the second half to `rest`.
+@inline(never)
+@overflow(wrap)
+priv fn long_blocks(s: Shapes, rows: [f32; 640], col: u64, kind: u64, mut out: [f32; 576], mut rest: [f32; 576]) {
+    let c = col & 24
+    // Sums of neighbours, and for the odd ones sums of neighbours again.
+    let even: [simd<f32, 8>; 9] = [all(0.0); 9]
+    let odd: [simd<f32, 8>; 9] = [all(0.0); 9]
+    let before = all(0.0)
+    let last = all(0.0)
+    for m in 0..9u64 {
+        let x = put(rows, m * 64 + c)
+        let y = put(rows, m * 64 + 32 + c)
+        even[m] = x.add(before)
+        let z = y.add(x)
+        odd[m] = z.add(last)
+        last = z
+        before = y
+    }
+    let e = nine(even)
+    let o = nine(odd)
+    // 1 / (2 cos((2 n + 1) * 5 degrees))
+    let r: [f32; 9] = [0.50190991877167369479, 0.51763809020504152469, 0.55168895948124587824, 0.61038729438072803416, 0.70710678118654752440, 0.87172339781054900991, 1.18310079157624925896, 1.93185165257813657349, 5.73685662283492756461]
+    let k = (kind & 3) * 36
+    for t in 0..9u64 {
+        let n = 8 - t
+        let q = o[n].mul(all(r[n]))
+        let a = e[n].sub(q)
+        let b = e[n].add(q)
+        let i = t * 32 + c
+        let j = (17 - t) * 32 + c
+        fma(a, all(s.windows[k + t]), put(rest, i)).store_slice(mut out, i)
+        fma(a, all(s.windows[k + 17 - t]), put(rest, j)).store_slice(mut out, j)
+        b.mul(all(s.windows[k + 18 + t])).store_slice(mut rest, i)
+        b.mul(all(s.windows[k + 35 - t])).store_slice(mut rest, j)
+    }
+}
+
+/// The same for short blocks: three transforms of six lines, one after the other in time. Line f of window w is in row
+/// 3 * f + w.
+@inline(never)
+@overflow(wrap)
+priv fn short_blocks(s: Shapes, rows: [f32; 640], col: u64, mut out: [f32; 576], mut rest: [f32; 576]) {
+    let c = col & 24
+    let sum: [simd<f32, 8>; 36] = [all(0.0); 36]
+    for w in 0..3u64 {
+        let y: [simd<f32, 8>; 6] = [all(0.0); 6]
+        for i in 0..6u64 {
+            let v = all(0.0)
+            for k in 0..6u64 { v = fma(put(rows, (3 * k + w) * 32 + c), all(s.six[i * 6 + k]), v) }
+            y[i] = v
+        }
+        for i in 0..12u64 {
+            let v = if i < 3 { y[3 + i] } else if i < 9 { y[8 - i].neg() } else { y[i - 9].neg() }
+            sum[6 + 6 * w + i] = fma(v, all(s.short[i]), sum[6 + 6 * w + i])
+        }
+    }
+    for t in 0..18u64 {
+        let at = t * 32 + c
+        sum[t].add(put(rest, at)).store_slice(mut out, at)
+        sum[t + 18].store_slice(mut rest, at)
+    }
+}
+
+/// The inverse MDCT of all subbands with overlap. `groups` times eight subbands are not 0. `plain` is how many of the lowest
+/// subbands use the normal long window whatever `kind` says (mixed blocks).
+pub fn unmix(s: Shapes, rows: [f32; 640], groups: u64, kind: u64, plain: u64, mut v: Voice, mut out: [f32; 576]) {
+    for g in 0..4u64 {
+        let c = g * 8
+        if g >= groups {
+            if g < v.groups {
+                for t in 0..18u64 {
+                    put(v.rest, t * 32 + c).store_slice(mut out, t * 32 + c)
+                    all(0.0).store_slice(mut v.rest, t * 32 + c)
+                }
+            } else {
+                for t in 0..18u64 { all(0.0).store_slice(mut out, t * 32 + c) }
+            }
+            continue
+        }
+        if g == 0 && plain > 0 {
+            // Both ways, then each subband takes its own.
+            let other: [f32; 576] = [0.0; 576]
+            let kept: [f32; 576] = v.rest
+            long_blocks(s, rows, 0, 0, mut other, mut kept)
+            if kind == 2 { short_blocks(s, rows, 0, mut out, mut v.rest) } else { long_blocks(s, rows, 0, kind, mut out, mut v.rest) }
+            for t in 0..18u64 {
+                for b in 0..plain {
+                    out[t * 32 + b] = other[t * 32 + b]
+                    v.rest[t * 32 + b] = kept[t * 32 + b]
+                }
+            }
+        } else if kind == 2 {
+            short_blocks(s, rows, c, mut out, mut v.rest)
+        } else {
+            long_blocks(s, rows, c, kind, mut out, mut v.rest)
+        }
+    }
+    v.groups = groups
+}
+
+/// Rows of 32 subbands to samples, 1.0 being full scale.
+@inline(never)
+@overflow(wrap)
+pub fn polyphase(s: Shapes, x: [f32; 576], mut v: Voice, mut out: [f32; 576]) {
+    let flip = std.simd.f32x8.from_array([1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
+    let tmp: [f32; 32] = [0.0; 32]
+    for t in 0..18u64 {
+        let i = t * 32
+        let a = put(x, i)
+        let b = put(x, i + 8)
+        let c = put(x, i + 16)
+        let d = put(x, i + 24)
+        if (t & 1) == 1 {
+            // Every second subband runs backwards in frequency.
+            a = a.mul(flip)
+            b = b.mul(flip)
+            c = c.mul(flip)
+            d = d.mul(flip)
+        }
+        let br = turned(b)
+        let dr = turned(d)
+        let e0 = a.add(dr)
+        let e1 = br.add(c)
+        a.sub(dr).store_slice(mut tmp, 0)
+        br.sub(c).store_slice(mut tmp, 8)
+        e0.add(e1).store_slice(mut tmp, 16)
+        e0.sub(e1).store_slice(mut tmp, 24)
+        let p = all(tmp[0]).mul(put(s.odd, 0))
+        let q = all(tmp[0]).mul(put(s.odd, 8))
+        for k in 1..16u64 {
+            let z = all(tmp[k])
+            p = fma(z, put(s.odd, k * 16), p)
+            q = fma(z, put(s.odd, k * 16 + 8), q)
+        }
+        let f = all(tmp[16]).mul(put(s.deep, 0))
+        let g = all(tmp[24]).mul(put(s.half, 0))
+        for k in 1..8u64 {
+            f = fma(all(tmp[16 + k]), put(s.deep, k * 8), f)
+            g = fma(all(tmp[24 + k]), put(s.half, k * 8), g)
+        }
+        let fa = f.to_array()
+        let ga = g.to_array()
+        let now = (15 + t) * 32
+        p.store_slice(mut v.past, now)
+        std.simd.f32x8.from_array([fa[0], fa[1], fa[2], fa[3], ga[0], ga[1], ga[2], ga[3]]).store_slice(mut v.past, now + 8)
+        q.store_slice(mut v.past, now + 16)
+        std.simd.f32x8.from_array([fa[4], fa[5], fa[6], fa[7], ga[4], ga[5], ga[6], ga[7]]).store_slice(mut v.past, now + 24)
+        let h1 = all(0.0)
+        let l1 = all(0.0)
+        let h2 = all(0.0)
+        let l2 = all(0.0)
+        let z: f32 = 0.0
+        for k in 0..8u64 {
+            let near = now - k * 64
+            let far = near - 32
+            let w = k * 64
+            let q1 = put(v.past, near + 16)
+            h1 = fma(q1, put(s.filter, w), h1)
+            l1 = fma(q1, put(s.filter, w + 8), l1)
+            let q2 = put(v.past, near + 24)
+            h2 = fma(q2, put(s.filter, w + 16), h2)
+            l2 = fma(q2, put(s.filter, w + 24), l2)
+            let p1 = put(v.past, far)
+            h1 = fma(p1, put(s.filter, w + 32), h1)
+            l1 = fma(p1, put(s.filter, w + 40), l1)
+            let p2 = put(v.past, far + 8)
+            h2 = fma(p2, put(s.filter, w + 48), h2)
+            l2 = fma(p2, put(s.filter, w + 56), l2)
+            z = std.f32.fma(v.past[far + 24], s.first[k], z)
+        }
+        let l = l2.to_array()
+        let even = std.simd.f32x8.from_array([l[0], l[7], l[3], l[6], l[2], l[5], l[1], l[4]])
+        let odd = turned(l1)
+        zip_low(even, odd).store_slice(mut out, i)
+        zip_high(even, odd).store_slice(mut out, i + 8)
+        out[i] += z
+        let m = h2.to_array()
+        let up = std.simd.f32x8.from_array([m[0], m[4], m[1], m[5], m[2], m[6], m[3], m[7]])
+        zip_low(up, h1).store_slice(mut out, i + 16)
+        zip_high(up, h1).store_slice(mut out, i + 24)
+    }
+    // The last fifteen steps move to the front.
+    for k in 0..60u64 { put(v.past, 576 + k * 8).store_slice(mut v.past, k * 8) }
+}

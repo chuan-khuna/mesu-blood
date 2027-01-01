@@ -3,28 +3,41 @@ namespace mesu.hirudin
 /// A free film that YouTube has had since 2014, Big Buck Bunny. When it does not work either, YouTube changed.
 priv const KNOWN_VIDEO: str = "aqz-KE-bpKQ"
 
+/// Asks YouTube what it has for a link, and loads nothing. A message on `stop` ends it soon.
+pub fn look(link: Link, client: Client, stop: std.sync.Channel<()>) -> Looked needs { http.Client, std.sys.Clock } {
+    // Nobody waits for news about so short a step.
+    let news = std.sync.Channel.new<Event>(1)
+    defer news.release()
+    provide { LiveFront(stop, news) } {
+        try { .Known { info: info_of(link, look_up_as_any(link, client)?) } } catch {
+            Stopped {} => .Stopped
+            e => .Failed { trouble: explain(client, e) }
+        }
+    }
+}
+
 /// Saves one video. Reports every step on `events`, ending with `Event.Ended`. The caller must keep receiving, because
 /// a full channel makes the run wait. A message on `stop` ends the run soon.
-pub fn run(job: Job, stop: std.sync.Channel<()>, events: std.sync.Channel<Event>) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+pub fn run(job: Job, stop: std.sync.Channel<()>, events: std.sync.Channel<Event>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     run_in_pieces(job, PIECE, stop, events)
 }
 
 /// A test takes small pieces.
-priv fn run_in_pieces(job: Job, piece: u64, stop: std.sync.Channel<()>, events: std.sync.Channel<Event>) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+priv fn run_in_pieces(job: Job, piece: u64, stop: std.sync.Channel<()>, events: std.sync.Channel<Event>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     provide { LiveFront(stop, events) } {
         let ending = try { save(job, piece)? } catch {
             Stopped {} => .Stopped
             std.sys.IoError { kind, .. } => .Failed(.Disk { reason: kind.message() })
-            e => .Failed(explain(job, e))
+            e => .Failed(explain(job.client, e))
         }
         Front.report(.Ended { ending })
     }
 }
 
-priv fn save(job: Job, piece: u64) -> Ending needs { http.Client, std.sys.Fs, std.sys.Clock, Front } fails { Trouble, Stopped, std.sys.IoError } {
+priv fn save(job: Job, piece: u64) -> Ending needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, Front } fails { Trouble, Stopped, std.sys.IoError } {
     let found = find(job.link, job.wish, job.client, [])?
     let id = job.link.id
-    let path = in_folder(job.folder, file_name(found.post, id, found.tracks))
+    let path = in_folder(job.folder, file_name(found.post, id, found.tracks, job.wish.sound))
     if (try std.sys.Fs.stat(path)).ok() is .Some(old) { return .Saved { path, bytes: old.len, is_new: false } }
     std.sys.Fs.make_dir_all(job.folder)?
     let bytes: u64 = 0
@@ -39,7 +52,11 @@ priv fn save(job: Job, piece: u64) -> Ending needs { http.Client, std.sys.Fs, st
     }
     Front.report(.Building)
     let whole = in_folder(job.folder, "$id.part")
-    let built: Option<str> = try { build(parts, whole)?; .None } catch {
+    let built: Option<str> = try {
+        build(parts, whole)?
+        if job.wish.keep is .Sound && job.wish.sound is .Mp3 { kbits } { turn_into_mp3(whole, in_folder(job.folder, "$id.wav.part"), in_folder(job.folder, "$id.mp3.part"), kbits)? }
+        .None
+    } catch {
         // The same bytes would give the same answer next time.
         Trouble.Changed { lacks } => .Some(lacks.clone())
         _ => ?
@@ -51,9 +68,9 @@ priv fn save(job: Job, piece: u64) -> Ending needs { http.Client, std.sys.Fs, st
 }
 
 /// Tells a change at YouTube from a problem with one video.
-priv fn explain(job: Job, trouble: Trouble) -> Trouble needs { http.Client, std.sys.Clock, Front } {
+priv fn explain(client: Client, trouble: Trouble) -> Trouble needs { http.Client, std.sys.Clock, Front } {
     let .Changed { lacks } = trouble else { return trouble.clone() }
-    let works = try { let _ = find(Link { id: KNOWN_VIDEO }, Wish {}, job.client, [])?; true } catch { _ => false }
+    let works = try { let _ = find(Link { id: KNOWN_VIDEO }, Wish {}, client, [])?; true } catch { _ => false }
     if works { .OnlyThisVideo { lacks: lacks.clone() } } else { trouble.clone() }
 }
 

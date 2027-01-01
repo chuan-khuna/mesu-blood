@@ -1,5 +1,5 @@
 Workspace {
-    members: ["src", "src/hirudin", "src/hirudin/sim", "src/x", "src/x/sim", "vendor/firecrawl-blood", "vendor/firecrawl-blood/pkg/*"]
+    members: ["src", "src/hirudin", "src/hirudin/sim", "src/x", "src/x/sim", "vendor/firecrawl-blood", "vendor/firecrawl-blood/pkg/*", "vendor/smear/libs/*"]
     toolchain: "0.0.27"
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

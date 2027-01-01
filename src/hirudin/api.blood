@@ -1,5 +1,5 @@
-/// The values that a window exchanges with a run. The app depends on this file, `link.blood`, `run` and
-/// `WindowsWeb`, and on nothing else in this package.
+/// The values that a window exchanges with this package. The app depends on this file, `link.blood`, `look`, `run` and
+/// `WindowsWeb`, and on nothing else in it.
 namespace mesu.hirudin
 
 /// What to keep of a video.
@@ -11,17 +11,75 @@ pub enum Keep {
     Picture
 }
 
-/// What the person wants of a video.
+/// The file for sound alone.
 @derive(Copy, Eq, Show)
-pub struct Wish {
-    pub keep: Keep = .Everything
-    /// The shorter side of the picture, so 1080 also for an upright video. A video with nothing that small gives
-    /// the smallest that it has. Up to `USUAL_QUALITY` a picture that plays everywhere comes before a larger one.
-    pub quality: u64 = USUAL_QUALITY
+pub enum SoundFile {
+    /// The sound as YouTube has it.
+    M4a
+    /// Made from that sound, which loses a little. `kbits` is one of `MP3_KBITS`.
+    Mp3 { kbits: u64 }
+}
+
+pub const MP3_KBITS: [u64; 3] = [128, 192, 320]
+
+/// Which of the pictures of a video. A number is the shorter side, so 1080 also for an upright video.
+@derive(Copy, Eq, Show)
+pub enum Quality {
+    /// For a person who did not see what the video has. A video with nothing that small gives the smallest that it
+    /// has. Up to `USUAL_QUALITY` a picture that plays everywhere comes before a larger one.
+    UpTo { most: u64 }
+    /// One of `Info.pictures`.
+    Exactly { quality: u64 }
 }
 
 /// The most that YouTube has in H.264.
 pub const USUAL_QUALITY: u64 = 1080
+
+/// What the person wants of a video.
+@derive(Copy, Eq, Show)
+pub struct Wish {
+    pub keep: Keep = .Everything
+    pub quality: Quality = .UpTo { most: USUAL_QUALITY }
+    /// Counts for `Keep.Sound` only.
+    pub sound: SoundFile = .M4a
+}
+
+/// What YouTube has for a link, for a person who chooses.
+@derive(Eq)
+pub struct Info {
+    pub link: Link
+    pub title: str
+    pub author: str
+    pub seconds: u64
+    /// One for each size, from large to small.
+    pub pictures: Vec<Picture>
+    /// Absent for a video without sound.
+    pub sound: Option<Sound>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Picture {
+    /// The shorter side.
+    pub quality: u64
+    pub bytes: u64
+    /// H.264 does, and AV1 does not.
+    pub plays_everywhere: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct Sound {
+    pub bytes: u64
+    /// Whether this program can make an MP3 file from it.
+    pub can_be_mp3: bool
+}
+
+/// How `look` ended.
+@derive(Eq)
+pub enum Looked {
+    Known { info: Info }
+    Failed { trouble: Trouble }
+    Stopped
+}
 
 /// One video to save.
 @derive(Eq)

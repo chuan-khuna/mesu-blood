@@ -1,0 +1,152 @@
+/// The frequency weighting of BS.1770: a shelf for the head and a high-pass, for eight streams of sound at once.
+namespace loud
+
+/// Two filters in a row. The first has b0, b1, b2, a1, a2; the second is (1, -2, 1) over (1, c1, c2).
+@derive(Copy)
+pub struct Curve { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64, c1: f64, c2: f64 }
+
+/// Streams filtered side by side.
+pub const LANES: u64 = 8
+
+/// A polynomial in 1/z, times (1 + s)^2, with 1/z = (1 - s) / (1 + s), as powers of s; and the way back. Both are the same sum.
+priv fn turn(p: [f64; 3]) -> [f64; 3] { [p[0] + p[1] + p[2], 2.0 * (p[0] - p[2]), p[0] - p[1] + p[2]] }
+
+/// The high-pass at another sampling rate. BS.1770 gives the numbers for 48000 only and asks for the same
+/// response elsewhere. The bilinear transform is undone, the frequency axis stretched so that the corner stays where it is,
+/// and the transform done again.
+priv fn at_rate(b: [f64; 3], a: [f64; 3], rate: f64) -> ([f64; 3], [f64; 3]) {
+    if rate == 48000.0 { return (b, a) }
+    let n = turn(b)
+    let d = turn(a)
+    let was = std.f64.sqrt(d[0] / d[2])
+    let now = std.f64.tan(std.f64.atan(was) * 48000.0 / rate)
+    let q = was / now
+    let nb = turn([n[0], n[1] * q, n[2] * q * q])
+    let na = turn([d[0], d[1] * q, d[2] * q * q])
+    let g = 1.0 / na[0]
+    ([nb[0] * g, nb[1] * g, nb[2] * g], [1.0, na[1] * g, na[2] * g])
+}
+
+/// The squared gain of b over a at `w` radians per sample.
+priv fn power(b: [f64; 3], a: [f64; 3], w: f64) -> f64 { squared(b, w) / squared(a, w) }
+
+/// The squared size of a polynomial in 1/z: with c = cos w it is a sum of three terms.
+priv fn squared(p: [f64; 3], w: f64) -> f64 {
+    let c = std.f64.cos(w)
+    p[0] * p[0] + p[1] * p[1] + p[2] * p[2] + 2.0 * p[1] * (p[0] + p[2]) * c + 2.0 * p[0] * p[2] * (2.0 * c * c - 1.0)
+}
+
+/// The shelf at another sampling rate. The bilinear transform would bend it by 0.2 dB at 8 kHz, so its poles are moved to
+/// where they ring equally long, and the other side is chosen so that the gain is that of the 48 kHz filter at 0 Hz and at
+/// two more frequencies (after Vicanek, "Matched second order digital filters", 2016).
+priv fn shelf_at(b: [f64; 3], a: [f64; 3], rate: f64) -> ([f64; 3], [f64; 3]) {
+    if rate == 48000.0 { return (b, a) }
+    let stretch = 48000.0 / rate
+    let r = std.f64.sqrt(a[2])
+    let turn_by = std.f64.acos(-a[1] / (2.0 * r)) * stretch
+    let s = std.f64.pow(r, stretch)
+    let d: [f64; 3] = [1.0, -2.0 * s * std.f64.cos(turn_by), s * s]
+    // At w: B0 cos^2 + B1 sin^2 + 4 B2 cos^2 sin^2, all of w / 2, is the squared size of the wanted polynomial.
+    let zero = power(b, a, 0.0) * squared(d, 0.0)
+    let m: [f64; 6] = [0.0; 6]
+    let top = std.f64.min(rate, 48000.0) * 0.45
+    for k in 0..2u64 {
+        let hz = if k == 0 { std.f64.min(2000.0, top * 0.5) } else { top }
+        let w = std.f64.TAU * hz / rate
+        let low = std.f64.cos(w / 2.0) * std.f64.cos(w / 2.0)
+        m[k * 3] = 1.0 - low
+        m[k * 3 + 1] = 4.0 * low * (1.0 - low)
+        m[k * 3 + 2] = power(b, a, std.f64.TAU * hz / 48000.0) * squared(d, w) - zero * low
+    }
+    let det = m[0] * m[4] - m[1] * m[3]
+    let one = (m[2] * m[4] - m[1] * m[5]) / det
+    let two = (m[0] * m[5] - m[2] * m[3]) / det
+    let sum = (std.f64.sqrt(zero) + std.f64.sqrt(one)) / 2.0
+    let first = (sum + std.f64.sqrt(sum * sum + two)) / 2.0
+    ([first, (std.f64.sqrt(zero) - std.f64.sqrt(one)) / 2.0, -two / (4.0 * first)], d)
+}
+
+/// The weighting at `rate` samples per second.
+pub fn curve(rate: u64) -> Curve {
+    weighting(rate, false)
+}
+
+/// Bilinear variant of the K-weighting for meters which keep the high-pass
+/// numerator at (1, -2, 1) regardless of sample rate.
+pub fn bilinear_curve(rate: u64) -> Curve {
+    weighting(rate, true)
+}
+
+priv fn weighting(rate: u64, bilinear: bool) -> Curve {
+    let r = rate.to_f64()
+    // BS.1770-5, tables 1 and 2.
+    let b: [f64; 3] = [1.53512485958697, -2.69169618940638, 1.19839281085285]
+    let a: [f64; 3] = [1.0, -1.69065929318241, 0.73248077421585]
+    let s = if bilinear { at_rate(b, a, r) } else { shelf_at(b, a, r) }
+    let h = at_rate([1.0, -2.0, 1.0], [1.0, -1.99004745483398, 0.99007225036621], r)
+    // The high-pass stays (1, -2, 1) times a number, which moves into the first filter.
+    let g = if bilinear { 1.0 } else { h.0[0] }
+    Curve { b0: s.0[0] * g, b1: s.0[1] * g, b2: s.0[2] * g, a1: s.1[1], a2: s.1[2], c1: h.1[1], c2: h.1[2] }
+}
+
+/// What the filters remember: four numbers per stream.
+@derive(Copy)
+pub struct Memory { z: [f64; 32] }
+
+pub fn Memory.empty() -> Memory { Memory { z: [0.0; 32] } }
+
+/// Filters `x`, eight streams interleaved, and returns the sum of squares of each.
+@inline(never)
+pub fn filter(c: Curve, x: [f64], mut m: Memory) -> [f64; 8] {
+    let b0 = std.simd.f64x4.splat(c.b0)
+    let b1 = std.simd.f64x4.splat(c.b1)
+    let b2 = std.simd.f64x4.splat(c.b2)
+    let a1 = std.simd.f64x4.splat(-c.a1)
+    let a2 = std.simd.f64x4.splat(-c.a2)
+    let c1 = std.simd.f64x4.splat(-c.c1)
+    let c2 = std.simd.f64x4.splat(-c.c2)
+    let two = std.simd.f64x4.splat(-2.0)
+    let p0 = std.simd.f64x4.load_slice(m.z, 0)
+    let q0 = std.simd.f64x4.load_slice(m.z, 4)
+    let p1 = std.simd.f64x4.load_slice(m.z, 8)
+    let q1 = std.simd.f64x4.load_slice(m.z, 12)
+    let p2 = std.simd.f64x4.load_slice(m.z, 16)
+    let q2 = std.simd.f64x4.load_slice(m.z, 20)
+    let p3 = std.simd.f64x4.load_slice(m.z, 24)
+    let q3 = std.simd.f64x4.load_slice(m.z, 28)
+    let ep = std.simd.f64x4.splat(0.0)
+    let eq = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        let xp = std.simd.f64x4.load_slice(x, i)
+        let xq = std.simd.f64x4.load_slice(x, i + 4)
+        // Transposed form; the inner step of each pair does not wait for this sample's output.
+        let up = std.simd.f64x4.fma(b0, xp, p0)
+        let uq = std.simd.f64x4.fma(b0, xq, q0)
+        p0 = std.simd.f64x4.fma(a1, up, std.simd.f64x4.fma(b1, xp, p1))
+        q0 = std.simd.f64x4.fma(a1, uq, std.simd.f64x4.fma(b1, xq, q1))
+        p1 = std.simd.f64x4.fma(a2, up, b2.mul(xp))
+        q1 = std.simd.f64x4.fma(a2, uq, b2.mul(xq))
+        let vp = up.add(p2)
+        let vq = uq.add(q2)
+        p2 = std.simd.f64x4.fma(c1, vp, std.simd.f64x4.fma(two, up, p3))
+        q2 = std.simd.f64x4.fma(c1, vq, std.simd.f64x4.fma(two, uq, q3))
+        p3 = std.simd.f64x4.fma(c2, vp, up)
+        q3 = std.simd.f64x4.fma(c2, vq, uq)
+        ep = std.simd.f64x4.fma(vp, vp, ep)
+        eq = std.simd.f64x4.fma(vq, vq, eq)
+        i += 8
+    }
+    p0.store_slice(mut m.z, 0)
+    q0.store_slice(mut m.z, 4)
+    p1.store_slice(mut m.z, 8)
+    q1.store_slice(mut m.z, 12)
+    p2.store_slice(mut m.z, 16)
+    q2.store_slice(mut m.z, 20)
+    p3.store_slice(mut m.z, 24)
+    q3.store_slice(mut m.z, 28)
+    let out: [f64; 8] = [0.0; 8]
+    ep.store_slice(mut out, 0)
+    eq.store_slice(mut out, 4)
+    out
+}

@@ -16,20 +16,22 @@ pub struct SavedMedia {
 
 /// The endings of everything that plays: videos, and sound alone.
 priv const VIDEO: str = "mp4"
-priv const SOUND: str = "m4a"
+priv const SOUND_ENDINGS: [str; 2] = ["m4a", "mp3"]
 
 pub fn SavedMedia.check(path: str) -> Option<SavedMedia> {
     // A colon after the drive letter names a hidden stream of another file.
     if path.len() < 3 || path[2..].contains(":") { return .None }
     let dot = path.rfind(".") ?? return .None
     let ending = std.text.ascii_lower_str(path[dot + 1..].clone())
-    if ending == VIDEO || ending == SOUND || is_image_ending(ending) { .Some(SavedMedia { path: path.clone(), ending }) } else { .None }
+    if ending == VIDEO || is_sound(ending) || is_image_ending(ending) { .Some(SavedMedia { path: path.clone(), ending }) } else { .None }
 }
 
 pub fn SavedMedia.path(m: SavedMedia) -> view str { m.path }
 
 /// Whether the gallery can show the file itself. A video or a sound has only a sign.
-pub fn SavedMedia.has_picture(m: SavedMedia) -> bool { m.ending != VIDEO && m.ending != SOUND }
+pub fn SavedMedia.has_picture(m: SavedMedia) -> bool { m.ending != VIDEO && !is_sound(m.ending) }
+
+priv fn is_sound(ending: str) -> bool { SOUND_ENDINGS.any { s => s == ending } }
 
 /// Whether the file holds nothing but a picture, a video or a sound. An SVG drawing can hold a script, which a browser would run.
 pub fn SavedMedia.is_plain(m: SavedMedia) -> bool { m.ending != "svg" }

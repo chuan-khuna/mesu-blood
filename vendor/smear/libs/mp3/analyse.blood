@@ -1,0 +1,160 @@
+/// From samples to the spectrum of a granule: polyphase filter, MDCT, alias butterflies. The way back is in `synth.blood`.
+namespace mp3
+
+pub struct Lens {
+    /// The window of the polyphase filter for both halves of the folded sum: 8 steps of 32 and 32 numbers.
+    near: [f32; 256],
+    far: [f32; 256],
+    deep: [f32; 64],
+    half: [f32; 64],
+    odd: [f32; 256],
+    /// The windows of the four kinds of blocks, and the cosines of 18 and 6 lines, scaled so that the decoder gives back
+    /// what went in.
+    long: [f32; 144],
+    wave: [f32; 324],
+    short: [f32; 12],
+    six: [f32; 36],
+    cs: [f32; 8],
+    ca: [f32; 8],
+}
+
+/// The analysis window: the synthesis window over 32.
+priv fn c(i: u64) -> f32 { (WINDOW[i].to_f64() / 2097152.0).to_f32() }
+
+pub fn Lens.new() -> Lens {
+    let l = Lens {
+        near: [0.0; 256], far: [0.0; 256], deep: [0.0; 64], half: [0.0; 64], odd: [0.0; 256], long: [0.0; 144], wave: [0.0; 324],
+        short: [0.0; 12], six: [0.0; 36], cs: [0.0; 8], ca: [0.0; 8],
+    }
+    for j in 0..8u64 {
+        for m in 0..32u64 {
+            // Sample 16 + m of 64 back in time, and its mirror image, which is 16 - m or 80 - m.
+            l.near[j * 32 + m] = c(j * 64 + 16 + m)
+            l.far[j * 32 + m] = if m == 0 { 0.0 } else if m <= 16 { c(j * 64 + 16 - m) } else { -c(j * 64 + 80 - m) }
+        }
+    }
+    let pi = std.f64.PI
+    for k in 0..8u64 {
+        for n in 0..8u64 {
+            l.deep[n * 8 + k] = std.f64.cos(((2 * k + 1) * n * 4).to_f64() * pi / 64.0).to_f32()
+            l.half[n * 8 + k] = std.f64.cos(((2 * k + 1) * (2 * n + 1) * 2).to_f64() * pi / 64.0).to_f32()
+        }
+    }
+    for k in 0..16u64 { for n in 0..16u64 { l.odd[n * 16 + k] = std.f64.cos(((2 * k + 1) * (2 * n + 1)).to_f64() * pi / 64.0).to_f32() } }
+    for kind in 0..4u64 { for i in 0..36u64 { l.long[kind * 36 + i] = window_at(kind, i).to_f32() } }
+    for n in 0..18u64 { for k in 0..18u64 { l.wave[n * 18 + k] = (std.f64.cos(pi / 72.0 * ((2 * n + 1) * (2 * k + 1)).to_f64()) / 9.0).to_f32() } }
+    for i in 0..12u64 { l.short[i] = std.f64.sin(pi / 12.0 * (i.to_f64() + 0.5)).to_f32() }
+    for n in 0..6u64 { for k in 0..6u64 { l.six[n * 6 + k] = (std.f64.cos(pi / 24.0 * ((2 * n + 1) * (2 * k + 1)).to_f64()) / 3.0).to_f32() } }
+    let s = Shapes.new()
+    l.cs = s.cs
+    l.ca = s.ca
+    l
+}
+
+/// Splits samples into 32 subbands, eighteen steps of them. `x[at + 32 * t + 31]` is the newest sample of step t, and the 511
+/// samples before `at + 31` are used too.
+@inline(never)
+@overflow(wrap)
+pub fn split_bands(l: Lens, x: [f32], at: u64, mut out: [f32; 576]) {
+    let flip = std.simd.f32x8.from_array([1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
+    let y: [f32; 32] = [0.0; 32]
+    let v: [f32; 32] = [0.0; 32]
+    // 543 samples end with the newest one of a step.
+    for t in 0..18u64 {
+        let first = at + 32 * t + 31 - 511
+        let w = x[first..first + 512]
+        for g in 0..4u64 {
+            let sum = all(0.0)
+            for j in 0..8u64 {
+                // i = 64 j + 16 + m counts back from the newest, which is w[511].
+                let i = 64 * j + 16 + 8 * g
+                sum = fma(turned(put(w, 511 - i - 7)), put(l.near, j * 32 + 8 * g), sum)
+                let k = 64 * j + (if g < 2 { 16u64 } else { 80 }) - 8 * g
+                if g == 2 {
+                    // Number 16 belongs to the first kind of mirror image, 17 to 23 to the second.
+                    let e = 511 - 64 * j
+                    let b = [w[e], w[e - 63], w[e - 62], w[e - 61], w[e - 60], w[e - 59], w[e - 58], w[e - 57]]
+                    sum = fma(std.simd.f32x8.from_array(b), put(l.far, j * 32 + 16), sum)
+                } else {
+                    sum = fma(put(w, 511 - k), put(l.far, j * 32 + 8 * g), sum)
+                }
+            }
+            sum.store_slice(mut y, 8 * g)
+        }
+        // Inputs by the last bits of their number: 4 n, 4 n + 2, odd.
+        let a = all(0.0)
+        let b = all(0.0)
+        for n in 0..8u64 {
+            a = fma(all(y[4 * n]), put(l.deep, n * 8), a)
+            b = fma(all(y[4 * n + 2]), put(l.half, n * 8), b)
+        }
+        let p = all(0.0)
+        let q = all(0.0)
+        for n in 0..16u64 {
+            p = fma(all(y[2 * n + 1]), put(l.odd, n * 16), p)
+            q = fma(all(y[2 * n + 1]), put(l.odd, n * 16 + 8), q)
+        }
+        let e0 = a.add(b)
+        let e1 = turned(a.sub(b))
+        e0.add(p).store_slice(mut v, 0)
+        e1.add(q).store_slice(mut v, 8)
+        turned(e1.sub(q)).store_slice(mut v, 16)
+        turned(e0.sub(p)).store_slice(mut v, 24)
+        for g in 0..4u64 {
+            let z = put(v, 8 * g)
+            (if (t & 1) == 1 { z.mul(flip) } else { z }).store_slice(mut out, t * 32 + 8 * g)
+        }
+    }
+}
+
+/// The MDCT of all subbands: `old` and `new` are the steps of this granule and the one before, the lines go to `rows` in the
+/// order that the decoder has them in.
+@inline(never)
+@overflow(wrap)
+pub fn mix(l: Lens, old: [f32; 576], new: [f32; 576], kind: u64, mut rows: [f32; 640]) {
+    for g in 0..4u64 {
+        let c = g * 8
+        if kind == 2 {
+            for w in 0..3u64 {
+                let u: [simd<f32, 8>; 6] = [all(0.0); 6]
+                for i in 0..12u64 {
+                    let t = 6 + 6 * w + i
+                    let z = (if t < 18 { put(old, t * 32 + c) } else { put(new, (t - 18) * 32 + c) }).mul(all(l.short[i]))
+                    if i < 3 { u[3 + i] = u[3 + i].add(z) } else if i < 9 { u[8 - i] = u[8 - i].sub(z) } else { u[i - 9] = u[i - 9].sub(z) }
+                }
+                for k in 0..6u64 {
+                    let v = all(0.0)
+                    for n in 0..6u64 { v = fma(u[n], all(l.six[n * 6 + k]), v) }
+                    v.store_slice(mut rows, (3 * k + w) * 32 + c)
+                }
+            }
+        } else {
+            let u: [simd<f32, 8>; 18] = [all(0.0); 18]
+            let at = (kind & 3) * 36
+            for i in 0..9u64 {
+                u[9 + i] = put(old, i * 32 + c).mul(all(l.long[at + i])).sub(put(old, (17 - i) * 32 + c).mul(all(l.long[at + 17 - i])))
+                u[8 - i] = put(new, i * 32 + c).mul(all(l.long[at + 18 + i])).add(put(new, (17 - i) * 32 + c).mul(all(l.long[at + 35 - i]))).neg()
+            }
+            for k in 0..18u64 {
+                let v = all(0.0)
+                for n in 0..18u64 { v = fma(u[n], all(l.wave[n * 18 + k]), v) }
+                v.store_slice(mut rows, k * 32 + c)
+            }
+        }
+    }
+}
+
+/// Rows to lines in their order, for long blocks, with the butterflies between neighbouring subbands.
+@inline(never)
+@overflow(wrap)
+pub fn to_lines(l: Lens, rows: [f32; 640], mut x: [f32; 640]) {
+    for k in 0..18u64 { for b in 0..32u64 { x[b * 18 + k] = rows[k * 32 + b] } }
+    let cs = put(l.cs, 0)
+    let ca = put(l.ca, 0)
+    for b in 1..32u64 {
+        let up = put(x, b * 18)
+        let down = turned(put(x, b * 18 - 8))
+        turned(fma(down, cs, up.mul(ca))).store_slice(mut x, b * 18 - 8)
+        fma(up, cs, down.mul(ca).neg()).store_slice(mut x, b * 18)
+    }
+}

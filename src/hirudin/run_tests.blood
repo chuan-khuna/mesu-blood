@@ -25,7 +25,7 @@ priv fn site() -> mesu.hirudin.sim.Site { mesu.hirudin.sim.Site { videos: [video
 
 priv fn job(wish: Wish = Wish {}) -> Job { Job { link: Link { id: ID }, folder: FOLDER, wish } }
 
-priv fn go(job: Job, stop: std.sync.Channel<()>) -> Vec<Event> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+priv fn go(job: Job, stop: std.sync.Channel<()>) -> Vec<Event> needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let events = quiet()
     run_in_pieces(job, SMALL, stop, events)
     events.close()
@@ -33,7 +33,7 @@ priv fn go(job: Job, stop: std.sync.Channel<()>) -> Vec<Event> needs { http.Clie
 }
 
 /// Runs without a stop, and answers how it ended.
-priv fn ending(job: Job) -> Ending needs { http.Client, std.sys.Fs, std.sys.Clock } {
+priv fn ending(job: Job) -> Ending needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let stop: std.sync.Channel<()> = std.sync.Channel.new(0)
     defer stop.release()
     let told = go(job, stop)
@@ -83,10 +83,40 @@ test "a video arrives in pieces and becomes one file" {
 test "sound alone, and a picture without sound" {
     provide { Machine, mesu.hirudin.sim.Web(site()) } {
         assert is_saved(ending(job(Wish { keep: .Sound })), "D:/videos/A day at sea [aaaaaaaaaaa].m4a")
-        assert is_saved(ending(job(Wish { keep: .Picture, quality: 480 })), "D:/videos/A day at sea (360p, no sound) [aaaaaaaaaaa].mp4")
+        assert is_saved(ending(job(Wish { keep: .Picture, quality: .UpTo { most: 480 } })), "D:/videos/A day at sea (360p, no sound) [aaaaaaaaaaa].mp4")
         assert samples_in(std.sys.Fs.read("D:/videos/A day at sea (360p, no sound) [aaaaaaaaaaa].mp4")?)? == [film(true).samples()]
         assert samples_in(std.sys.Fs.read("D:/videos/A day at sea [aaaaaaaaaaa].m4a")?)? == [long_film(false).samples()]
     }
+}
+
+/// Looks without a stop.
+priv fn looked(client: Client = Client.usual()) -> Looked needs { http.Client, std.sys.Clock } {
+    let stop: std.sync.Channel<()> = std.sync.Channel.new(0)
+    defer stop.release()
+    look(Link { id: ID }, client, stop)
+}
+
+test "a look tells what the video has and loads nothing" {
+    provide { Machine, mesu.hirudin.sim.Web(mesu.hirudin.sim.Site { robots: [1], ..site() }) } {
+        let .Known { info } = looked() else { assert false; return }
+        assert info.link.id() == ID && info.title == "A day at sea" && info.author == "Ada" && info.seconds == 10
+        assert [p.quality for p in info.pictures] == [1080, 360] && info.pictures[0].bytes == long_film(true).file().len()
+        assert info.sound == .Some(Sound { bytes: long_film(false).file().len(), can_be_mp3: true })
+        assert asked("/$ID/").is_empty() && asked("/player").len() == 2
+    }
+}
+
+test "a look that fails names its cause like a run, and a stop ends it" {
+    let locked = mesu.hirudin.sim.Video { state: r#"{"status":"LOGIN_REQUIRED","reason":"Private video"}"#, ..video(ID) }
+    provide { Machine, mesu.hirudin.sim.Web(mesu.hirudin.sim.Site { videos: [locked] }) } { assert looked() == .Failed(.Refused { reason: "Private video" }) }
+    provide { Machine, mesu.hirudin.sim.Web(mesu.hirudin.sim.Site { robots: [1, 2, 3, 4], ..site() }) } { assert looked() == .Failed(.Blocked) }
+    let closed = Client.usual()
+    closed.name = "CLOSED"
+    provide { Machine, mesu.hirudin.sim.Web(site()) } { assert looked(closed) == .Failed(.Changed { lacks: "an address for any file" }) }
+    let stop: std.sync.Channel<()> = std.sync.Channel.new(0)
+    defer stop.release()
+    let _ = stop.send(())
+    provide { Machine, mesu.hirudin.sim.Web(site()) } { assert look(Link { id: ID }, Client.usual(), stop) is .Stopped && asked("").is_empty() }
 }
 
 test "a limited visitor gives way to a new one before anything is loaded" {

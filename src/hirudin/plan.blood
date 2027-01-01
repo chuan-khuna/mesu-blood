@@ -6,6 +6,7 @@ namespace mesu.hirudin
 priv struct Post {
     title: str
     author: str
+    seconds: u64 = 0
     formats: Vec<Format>
 }
 
@@ -20,6 +21,8 @@ priv struct Format {
     /// The shorter side of the picture. 0 for sound.
     quality: u64 = 0
     bitrate: u64 = 0
+    /// 0 for a picture.
+    channels: u64 = 0
     bytes: u64
     /// Higher is better: for sound the original language, for a picture the usual colours.
     worth: i64 = 0
@@ -28,30 +31,73 @@ priv struct Format {
 /// The files that give the person what they want: the picture first, then the sound.
 priv fn choose(post: Post, wish: Wish) -> Vec<Format> fails { Trouble } {
     let out: Vec<Format> = []
-    if !(wish.keep is .Sound) { out.push(best(post.formats, true, wish.quality)?) }
-    if !(wish.keep is .Picture) { out.push(best(post.formats, false, wish.quality)?) }
+    if !(wish.keep is .Sound) { out.push(best_picture(post, wish.quality) ?? fail Trouble.NothingFits) }
+    if !(wish.keep is .Picture) {
+        let sound = best_sound(post) ?? fail Trouble.NothingFits
+        if wish.keep is .Sound && wish.sound is .Mp3 { .. } && !sound.can_be_mp3() { fail Trouble.NothingFits }
+        out.push(sound)
+    }
     out
 }
 
-priv fn best(formats: Vec<Format>, is_video: bool, quality: u64) -> Format fails { Trouble } {
+priv fn best_picture(post: Post, quality: Quality) -> Option<Format> {
+    match quality {
+        .UpTo { most } => best(post.formats, most) { f => f.is_video }
+        .Exactly { quality } => best(post.formats, quality) { f => f.is_video && f.quality == quality }
+    }
+}
+
+priv fn best_sound(post: Post) -> Option<Format> { best(post.formats, 0) { f => !f.is_video } }
+
+priv fn best(formats: Vec<Format>, wish: u64, is_fit: |Format| -> bool) -> Option<Format> {
     let found: Option<Format> = .None
     for f in formats {
-        if f.is_video != is_video { continue }
-        let is_better = if found is .Some(old) { rank(f, quality) > rank(old, quality) } else { true }
+        if !is_fit(f) { continue }
+        let is_better = if found is .Some(old) { rank(f, wish) > rank(old, wish) } else { true }
         if is_better { found = .Some(f.clone()) }
     }
-    found ?? fail Trouble.NothingFits
+    found
 }
+
+/// What the person can choose from. Each size stands for the file that `choose` takes for it.
+priv fn info_of(link: Link, post: Post) -> Info {
+    let sizes: Vec<u64> = []
+    for f in post.formats { if f.is_video && !sizes.contains(f.quality) { sizes.push(f.quality) } }
+    sizes.sort()
+    sizes.reverse()
+    let pictures: Vec<Picture> = []
+    for quality in sizes { if best_picture(post, .Exactly { quality }) is .Some(f) { pictures.push(Picture { quality, bytes: f.bytes, plays_everywhere: f.plays_everywhere() }) } }
+    Info {
+        link: link.clone(), title: post.title.clone(), author: post.author.clone(), seconds: post.seconds, pictures
+        sound: best_sound(post).map { move f => Sound { bytes: f.bytes, can_be_mp3: f.can_be_mp3() } }
+    }
+}
+
+/// The size to offer first: the one that `.UpTo { most }` takes. Absent for a video without a picture.
+pub fn Info.usual_quality(info: Info, most: u64) -> Option<u64> {
+    let found: Option<Picture> = .None
+    for p in info.pictures {
+        let is_better = if found is .Some(old) { rank_size(p.quality, p.plays_everywhere, most) > rank_size(old.quality, old.plays_everywhere, most) } else { true }
+        if is_better { found = .Some(p) }
+    }
+    found.map { move p => p.quality }
+}
+
+priv fn Format.plays_everywhere(f: Format) -> bool { f.codec.starts_with("avc1") || f.codec.starts_with("mp4a") }
+
+/// The MP3 maker reads AAC-LC with one or two channels.
+priv fn Format.can_be_mp3(f: Format) -> bool { f.codec == "mp4a.40.2" && f.channels <= 2 }
 
 /// Compared from left to right. Above the wish, the smallest is the best.
 ///
 /// H.264 and AAC play everywhere. AV1 does not, and YouTube has nothing else above 1080p. So a wish for more than that
 /// takes AV1, and another one takes it only when there is no H.264: a smaller picture that plays is better than a larger
 /// one that does not.
-priv fn rank(f: Format, wish: u64) -> (bool, i64, i64, (i64, u64)) {
-    let fits = f.quality <= wish
-    let size = if fits { f.quality.to_i64() } else { -f.quality.to_i64() }
-    let plays: i64 = if f.codec.starts_with("avc1") || f.codec.starts_with("mp4a") { 1 } else { 0 }
-    let (first, second) = if wish > USUAL_QUALITY { (size, plays) } else { (plays, size) }
-    (fits, first, second, (f.worth, f.bitrate))
+priv fn rank(f: Format, wish: u64) -> ((bool, i64, i64), i64, u64) { (rank_size(f.quality, f.plays_everywhere(), wish), f.worth, f.bitrate) }
+
+priv fn rank_size(quality: u64, plays_everywhere: bool, wish: u64) -> (bool, i64, i64) {
+    let fits = quality <= wish
+    let size = if fits { quality.to_i64() } else { -quality.to_i64() }
+    let plays: i64 = if plays_everywhere { 1 } else { 0 }
+    if wish > USUAL_QUALITY { (fits, size, plays) } else { (fits, plays, size) }
 }

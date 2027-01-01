@@ -11,15 +11,16 @@ from medicine.
 
 | File | What it does |
 | --- | --- |
-| `api.blood` | what the window and a run tell each other: `Job`, `Event`, `Ending`, `Trouble` |
+| `api.blood` | what the window and the engine tell each other: `Info`, `Wish`, `Job`, `Event`, `Ending`, `Trouble` |
 | `link.blood` | any form of a link becomes a `Link`. Only an id gets into a request |
 | `youtube.blood` | a `Link` becomes a `Post` with its formats |
-| `plan.blood` | `choose`: a `Post` and a `Wish` become one or two files. Asks nobody |
+| `plan.blood` | a `Post` becomes an `Info` to choose from, and with a `Wish` it becomes one or two files. Asks nobody |
 | `web.blood` | one request with a short answer, tried again when the connection is lost |
 | `download.blood` | visitors that work, `.part` files, pieces, a new address after a 403 |
 | `mp4.blood` | the files of YouTube become [one ordinary MP4](containers-and-merging.md) |
+| `sound.blood` | [an M4A file becomes an MP3](sound-to-mp3.md) |
 | `names.blood` | [safe names](file-names.md) |
-| `run.blood` | all of it for one video |
+| `run.blood` | `look`: what a video has. `run`: all of it for one video |
 | `windows_web.blood` | `http.Client` through WinHTTP |
 | `sim/` | a made-up YouTube, and a builder of small fragmented films |
 
@@ -27,18 +28,21 @@ A run saves **one video**. The window keeps the list (`app/videos.blood`), so th
 
 ## The way of a video
 
-1. `find` asks YouTube as a new visitor, chooses the files, and reads the last 1,000 bytes of each. When that fails, the next visitor
+1. `look` asks YouTube for the title, the length, the sizes and the sound, and loads nothing. The person chooses, and the `Wish` names one size
+   exactly. For several links at once nobody looks, and the wish has a limit.
+2. `find` asks YouTube as a new visitor, chooses the files, and reads the last 1,000 bytes of each. When that fails, the next visitor
    tries, up to four.
-2. `load` takes each file in pieces of 10 MiB. Every whole piece is safely on the disk before the next begins, so a later run keeps the
+3. `load` takes each file in pieces of 10 MiB. Every whole piece is safely on the disk before the next begins, so a later run keeps the
    whole pieces and loads only the rest.
-3. `build` writes the MP4 under another name, and then renames it. The `.part` files go last.
+4. `build` writes the MP4 under another name, and then renames it. The `.part` files go last.
+5. For MP3, `turn_into_mp3` puts the MP3 in the place of the M4A before it gets its name.
 
 The name of a `.part` file has the id, the format and the size. So it can only ever continue the same file.
 
 ## Which picture
 
-A wish of up to 1080p takes H.264 when there is any, also when AV1 would be larger. Above that YouTube has only AV1, and a wish for more
-takes it. The reason: [AV1 did not play in two engines of Windows](../raw/hirudin-checks-2027-01-01.md), even with its extension.
+The person chooses. This is the one that the window offers first, and the one for a wish with a limit: up to 1080p it is H.264 when there is
+any, also when AV1 would be larger. Above that YouTube has only AV1, and a wish for more takes it. The window says when a size is AV1. The reason: [AV1 did not play in two engines of Windows](../raw/hirudin-checks-2027-01-01.md), even with its extension.
 
 ## One door to the network
 
@@ -48,7 +52,7 @@ because one cookie would make every new visitor the same one. The other tools st
 
 ## When YouTube changes
 
-The window says "YouTube probably changed" and names what is missing. Before it says so, the run tries a known free film, Big Buck Bunny. If
+The window says "YouTube probably changed" and names what is missing. Before it says so, the engine tries a known free film, Big Buck Bunny. If
 that works, only the one video has a problem, and the window says that.
 
 Most often YouTube has closed the client. Look into `yt_dlp/extractor/youtube/_base.py` of a new yt-dlp for a client that needs no
@@ -71,7 +75,7 @@ When it works, change `Client.usual` in `api.blood` too.
 
 The path is cobalt's, and the depth is yt-dlp's.
 
-1. **Done on 2027-01-01**: YouTube through `visionos`, and the tool in the window.
+1. **Done on 2027-01-01**: YouTube through `visionos`, the tool in the window, and MP3.
 2. **JavaScript**: the interpreter and the solver, for [the second way to YouTube](youtube-reliability.md). Until then, nothing helps when
    the last client without JavaScript closes.
 3. **Shared tools for extractors**, from `extractor/common.py`: JSON in pages, og tags, JSON-LD, HLS, DASH, and the sorter of

@@ -40,6 +40,18 @@ priv fn find(link: Link, wish: Wish, client: Client, before: Vec<Format>) -> Fou
     fail problem
 }
 
+/// What YouTube has for the link. A visitor that it takes for a robot gives way to a new one.
+priv fn look_up_as_any(link: Link, client: Client) -> Post needs { http.Client, std.sys.Clock, Front } fails { Trouble, Stopped } {
+    for n in 0..MOST_VISITORS {
+        if n > 0 { nap(pause_before(n))? }
+        return look_up(link, client) catch {
+            Trouble.Blocked => continue
+            _ => ?
+        }
+    }
+    fail Trouble.Blocked
+}
+
 /// The files of `before` with their new addresses.
 priv fn same_files(post: Post, before: Vec<Format>) -> Option<Vec<Format>> {
     let out: Vec<Format> = []

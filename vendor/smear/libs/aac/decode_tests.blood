@@ -1,0 +1,375 @@
+namespace aac
+
+test "every pattern of bits is a word, and each word gives its lines back" {
+    let t = Reading.new()
+    for e in t.look { assert e != 0 }
+    let line: [f32; 1024] = [0.0; 1024]
+    for book in 1..12u64 {
+        let words = (if book == 11 { 1241 } else { BOOK_AT[book + 1] }) - BOOK_AT[book]
+        for k in 0..words {
+            let q: Vec<i32> = Vec.filled(4, 0)
+            let place = k
+            for i in 0..DIM[book] {
+                q[DIM[book] - 1 - i] = (place % RADIX[book]).to_i32() - LOWEST[book].to_i32()
+                place /= RADIX[book]
+            }
+            // Signs and a long number.
+            if LOWEST[book] == 0 && k % 2 == 1 { q[0] = - q[0] }
+            if book == 11 && q[1] == 16 { q[1] = 16 + (k * 28).to_i32() }
+            let o = Bits.new()
+            put_lines(book, q, 0, DIM[book], mut o)
+            let bits = o.out.len() * 8 + o.n
+            o.close()
+            for _ in 0..SLACK { o.out.push(0) }
+            let r = Reader { at: 0, end: bits, wrong: .Nothing }
+            read_lines(o.out, t, mut r, book, 0, DIM[book], mut line)
+            assert r.at == bits && r.wrong == .Nothing
+            for i in 0..DIM[book] {
+                let x = std.f64.pow(q[i].abs().to_f64(), 4.0 / 3.0)
+                if q[i] < 0 { x = - x }
+                assert (line[i].to_f64() - x).abs() <= 0.000001 * x.abs()
+            }
+        }
+    }
+    for i in 0..121u64 {
+        let o = Bits.new()
+        o.put(STEP_WORDS[i].to_u64(), STEP_BITS[i].to_u64())
+        o.close()
+        for _ in 0..SLACK { o.out.push(0) }
+        let r = Reader { at: 0, end: 32, wrong: .Nothing }
+        assert read_step(o.out, t, mut r) == i.to_i32() - 60 && r.at == STEP_BITS[i].to_u64()
+    }
+}
+
+test "what the transform takes apart comes back" {
+    let t = Turns.new()
+    let m = Room.new()
+    let x = test_noise(12 * 1024, 11)
+    let tail = Tail.new()
+    let out: Vec<f32> = Vec.filled(1024, 0.0)
+    let line: Vec<f32> = Vec.filled(1024, 0.0)
+    // All changes between windows, with both shapes.
+    let kinds: [u64; 11] = [0, 1, 2, 2, 3, 0, 0, 1, 2, 3, 0]
+    let forms: [u64; 12] = [0, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1, 0]
+    for f in 0..11u64 {
+        let z = x[f * 1024..f * 1024 + 2048]
+        let before = if f == 0 { 0 } else { forms[f - 1] }
+        if kinds[f] == 2 {
+            forward_short(t, z, before, forms[f], mut m, mut line)
+        } else {
+            forward_long(t, z, (if kinds[f] == 3 { 2 } else { 0 }) + before, (if kinds[f] == 1 { 2 } else { 0 }) + forms[f], mut m, mut line)
+        }
+        let a: [f32; 1024] = [0.0; 1024]
+        for i in 0..1024u64 { a[i] = line[i] }
+        backward(t, a, kinds[f], forms[f], mut m, mut tail, mut out)
+        if f > 0 { for i in 0..1024u64 { assert (out[i] - x[f * 1024 + i]).abs() < 0.00001 } }
+    }
+}
+
+/// A WAV file of 16 bits with a tone in each channel.
+priv fn test_wav(rate: u64, channels: u64, frames: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_str("RIFF")
+    b.push_u32_le((36 + frames * channels * 2).to_u32())
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(channels.to_u16())
+    b.push_u32_le(rate.to_u32())
+    b.push_u32_le((rate * channels * 2).to_u32())
+    b.push_u16_le((channels * 2).to_u16())
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le((frames * channels * 2).to_u32())
+    for i in 0..frames {
+        for c in 0..channels {
+            let v = 9000.0 * std.f64.sin(i.to_f64() * (0.03 + 0.05 * c.to_f64())) + 3000.0 * std.f64.sin(i.to_f64() * 0.31)
+            b.push_u16_le(v.to_i32().to_u16())
+        }
+    }
+    b
+}
+
+test "a file goes to M4A and back with its length" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        for (rate, channels, frames) in [(48000u64, 2u64, 30000u64), (44100, 1, 1024), (48000, 1, 1), (44100, 2, 300001)] {
+            let wav = test_wav(rate, channels, frames)
+            std.sys.Fs.write("in.wav", wav)?
+            assert run(["encode", "in.wav", "--bitrate", "128k", "-o", "a.m4a"]) == 0
+            assert run(["encode", "in.wav", "--bitrate", "128k", "--threads", "1", "-o", "b.m4a"]) == 0
+            assert std.sys.Fs.read("a.m4a")? == std.sys.Fs.read("b.m4a")?
+            assert run(["decode", "a.m4a", "-o", "out.wav"]) == 0
+            let back = std.sys.Fs.read("out.wav")?
+            assert back.len() == wav.len()
+            for i in 0..44u64 { assert back[i] == wav[i] }
+            let sum: f64 = 0.0
+            for i in 0..frames * channels {
+                let d = std.bytes.load_i16_le(back, 44 + 2 * i).to_f64() - std.bytes.load_i16_le(wav, 44 + 2 * i).to_f64()
+                sum = sum + d * d
+            }
+            // At least 30 dB below the tones.
+            assert std.f64.sqrt(sum / (frames * channels).to_f64()) < 210.0
+        }
+    }
+}
+
+test "float output keeps the edit length and sample fractions across thread boundaries" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        for (rate, channels, frames) in [(44100u64, 1u64, 1743u64), (48000, 2, 264193)] {
+            std.sys.Fs.write("in.wav", test_wav(rate, channels, frames))?
+            assert run(["encode", "in.wav", "-o", "a.m4a"]) == 0
+            assert run(["decode", "a.m4a", "--format", "s16", "-o", "s.wav"]) == 0
+            assert run(["decode", "a.m4a", "--format", "f32", "-o", "f.wav"]) == 0
+            assert run(["decode", "a.m4a", "--format", "f32", "--threads", "1", "-o", "one.wav"]) == 0
+            let f = std.sys.Fs.read("f.wav")?
+            let s = std.sys.Fs.read("s.wav")?
+            assert f == std.sys.Fs.read("one.wav")?
+            assert f.len() == 56 + frames * channels * 4
+            assert std.bytes.load_u16_le(f, 20) == 3 && std.bytes.load_u16_le(f, 34) == 32
+            assert std.bytes.load_u32_le(f, 44).to_u64() == frames
+            let fractions: u64 = 0
+            for i in 0..frames * channels {
+                let x = std.f32.from_bits(std.bytes.load_u32_le(f, 56 + 4 * i)) * 32768.0
+                let d = (x - std.bytes.load_i16_le(s, 44 + 2 * i).to_f32()).abs()
+                assert d <= 0.501
+                if d > 0.01 { fractions += 1 }
+            }
+            assert fractions > frames / 2
+            assert run(["decode", "a.m4a", "--format", "s24", "-o", "bad.wav"]) != 0
+        }
+    }
+}
+
+test "what is not AAC-LC with one or two channels is refused" {
+    let ok: [u8; 2] = [0x11, 0x90]
+    assert read_settings(ok)? == (3, 2)
+    for bad in [
+        [0x2bu8, 0x92, 0x08, 0x00, 0x00], // object type 5: HE-AAC
+        [0xeb, 0x09, 0x88, 0x00, 0x00], // object type 29: with parametric stereo
+        [0x11, 0x90, 0x56, 0xe5, 0x80], // SBR announced behind the settings
+        [0x09, 0x90, 0x00, 0x00, 0x00], // main profile
+        [0x11, 0xb0, 0x00, 0x00, 0x00], // six channels
+        [0x11, 0x94, 0x00, 0x00, 0x00], // 960 samples
+        [0x17, 0x80, 0x00, 0x00, 0x00], // a sampling rate of its own
+    ] {
+        let refused = false
+        try { let _ = read_settings(bad)? } catch { Refused { .. } => { refused = true } }
+        assert refused
+    }
+}
+
+test "the 5.1 WAV path needs both pairs and a final LFE, not just six channels" {
+    assert read_settings(b"\x11\xb0", true)? == (3, 6)
+    for settings in [b"\x11\xa8", b"\x11\xb8", b"\x11\xb1"] {
+        let result = try read_settings(settings, true)
+        assert result is .Err(_)
+    }
+    let k = Desk { t: Reading.new(), g: Grid.new(3), turns: Turns.new() }
+    let w = Player.new(6)
+    // ISO/IEC 14496-3, raw_data_block: silent long windows with max_sfb = 0.
+    for (back, last, expected) in [(1u64, 3u64, Wrong.Nothing), (0, 3, .Channels), (1, 0, .Channels), (1, 7, .Channels)] {
+        let b = Bits.new()
+        for (id, tag) in [(0u64, 0u64), (1, 0), (1, back), (last, 0)] {
+            if id == 7 { break }
+            b.put(id, 3)
+            b.put(tag, 4)
+            if id == 1 { b.put(0, 1); b.put(0, 22) }
+            b.put(0, 22)
+        }
+        b.put(7, 3)
+        b.close()
+        w.raw.clear()
+        w.raw.push_bytes(b.out)
+        w.raw.resize(b.out.len() + SLACK, 0)
+        assert play_packet(k, 6, 0, b.out.len(), 0, true, mut w) == expected
+    }
+}
+
+test "the text of iTunSMPB is read, or not at all" {
+    let good = read_gapless(b" 00000000 00000800 000003A7 00000000000D7859 00000000 00000000") ?? Gapless { delay: 0, padding: 0, length: 0 }
+    assert good == Gapless { delay: 2048, padding: 935, length: 882777 }
+    assert read_gapless(b"0 840 1c0 00000000000ABCDE") is .Some(_)
+    assert read_gapless(b" 00000000 FFFFFFFFFFFFFFFF FFFFFFFFFFFFFFFF FFFFFFFFFFFFFFFF") is .Some(_)
+    for bad in ["", "    ", " 00000000 00000800 000003A7", " 00000000 0000g800 0 1", " 00000000 -800 0 1", " 0 00000000000000800 0 1"] {
+        assert read_gapless(std.bytes.of_str(bad)) is .None
+    }
+}
+
+priv fn find(b: Vec<u8>, word: str) -> u64 {
+    let w = std.bytes.of_str(word)
+    let i: u64 = 0
+    while b[i..i + 4] != w { i += 1 }
+    i
+}
+
+priv fn put_box(mut out: Vec<u8>, kind: str, body: [u8]) {
+    out.push_u32_be((body.len() + 8).to_u32())
+    out.push_str(kind)
+    out.push_bytes(body)
+}
+
+/// Puts an item with this text at the end of the moov box, and takes the edit list away if wished.
+priv fn with_item(file: Vec<u8>, text: str, keep_edits: bool) -> Vec<u8> {
+    let name: Vec<u8> = [0, 0, 0, 0]
+    name.push_str("iTunSMPB")
+    let data: Vec<u8> = [0, 0, 0, 1, 0, 0, 0, 0]
+    data.push_str(text)
+    let item: Vec<u8> = []
+    put_box(mut item, "mean", b"\x00\x00\x00\x00com.apple.iTunes")
+    put_box(mut item, "name", name)
+    put_box(mut item, "data", data)
+    let list: Vec<u8> = []
+    put_box(mut list, "----", item)
+    let meta: Vec<u8> = [0, 0, 0, 0]
+    put_box(mut meta, "ilst", list)
+    let user: Vec<u8> = []
+    put_box(mut user, "meta", meta)
+    let all: Vec<u8> = []
+    put_box(mut all, "udta", user)
+    let b = file.clone()
+    let moov = find(b, "moov") - 4
+    let size = std.bytes.load_u32_be(b, moov).to_u64()
+    std.bytes.store_u32_be_slice(mut b.items.slice_mut(0, file.len()), moov, (size + all.len()).to_u32())
+    let stco = find(b, "stco") + 8
+    for i in 0..std.bytes.load_u32_be(b, stco).to_u64() {
+        let at = stco + 4 + 4 * i
+        let place = std.bytes.load_u32_be(b, at).to_u64()
+        if place > moov { std.bytes.store_u32_be_slice(mut b.items.slice_mut(0, file.len()), at, (place + all.len()).to_u32()) }
+    }
+    if !keep_edits {
+        let edts = find(b, "edts")
+        for i in 0..4u64 { b[edts + i] = b"free"[i] }
+    }
+    let out = b[..moov + size].to_vec()
+    out.push_bytes(all)
+    out.push_bytes(b[moov + size..])
+    out
+}
+
+test "a file with iTunSMPB and no edit list has the length that the item names" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let frames: u64 = 30000
+        std.sys.Fs.write("in.wav", test_wav(48000, 2, frames))?
+        assert run(["encode", "in.wav", "-o", "a.m4a"]) == 0
+        assert run(["decode", "a.m4a", "-o", "right.wav"]) == 0
+        let right = std.sys.Fs.read("right.wav")?
+        let file = std.sys.Fs.read("a.m4a")?
+        // 31 packets: 1024 samples of delay, 30000 of sound, 720 of padding.
+        let good = " 00000000 00000400 000002D0 0000000000007530 00000000 00000000"
+        std.sys.Fs.write("b.m4a", with_item(file, good, false))?
+        assert run(["decode", "b.m4a", "-o", "out.wav"]) == 0
+        assert std.sys.Fs.read("out.wav")? == right
+        // The edit list knows better than a wrong item.
+        std.sys.Fs.write("b.m4a", with_item(file, " 00000000 00000100 00000000 0000000000001000", true))?
+        assert run(["decode", "b.m4a", "-o", "out.wav"]) == 0
+        assert std.sys.Fs.read("out.wav")? == right
+        // If the item has no usable length, stts still identifies 720 padding samples.
+        for (text, samples) in [("", 31024u64), (" 0 FFFFFFFFFFFFFFFF FFFFFFFFFFFFFFFF FFFFFFFFFFFFFFFF", 31024), (" 0 400 0 FFFFFFFFFFFFFFFF", 30000), (" 0 zz 0 1", 31024)] {
+            std.sys.Fs.write("b.m4a", with_item(file, text, false))?
+            assert run(["decode", "b.m4a", "-o", "out.wav"]) == 0
+            assert std.sys.Fs.read("out.wav")?.len() == 44 + samples * 4
+        }
+    }
+}
+
+test "delay and length come from iTunSMPB only where they fit" {
+    let all: u64 = 962560
+    let whole: Vec<(u64, u64)> = [(0, all)]
+    let good = Gapless { delay: 2048, padding: 512, length: 960000 }
+    // No edit list.
+    assert heard_part(good, 0, whole, all) == .Some((2048, 962048))
+    assert heard_part(Gapless { delay: 2048, padding: 7, length: 960000 }, 0, whole, all) == .Some((2048, 962048))
+    // A length that is not there, is nothing, or would take too much away: the sound goes on to its end.
+    for length in [0u64, 1000, 960513, std.u64.MAX] {
+        assert heard_part(Gapless { delay: 2048, padding: 512, length }, 0, whole, all) == .Some((2048, all))
+    }
+    // The same for a delay: nothing is cut off.
+    for delay in [16385u64, 500000, all, all + 1, std.u64.MAX] {
+        assert heard_part(Gapless { delay, padding: 512, length: 960000 }, 0, whole, all) is .None
+    }
+    // Large numbers that prove each other.
+    assert heard_part(Gapless { delay: 500000, padding: 400000, length: 62560 }, 0, whole, all) == .Some((500000, 562560))
+    // An edit list that knows of a delay, or has pieces, wins; one that starts at 0 does so when the item is not proven.
+    assert heard_part(good, 1, [(2048, 962048)], all) is .None
+    assert heard_part(good, 1, [(1024, 961024)], all) is .None
+    assert heard_part(good, 2, [(0, 1000), (5000, 9000)], all) is .None
+    assert heard_part(good, 1, [(0, 960000)], all) == .Some((2048, 962048))
+    assert heard_part(good, 1, whole, all) == .Some((2048, 962048))
+    assert heard_part(good, 1, [(0, 192000)], all) is .None
+    assert heard_part(Gapless { delay: 2048, padding: 0, length: 960000 }, 1, whole, all) is .None
+}
+
+test "an unedited AAC track uses the final packet duration in track ticks" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        std.sys.Fs.write("in.wav", test_wav(44100, 1, 9611))?
+        assert run(["encode", "in.wav", "-o", "a.m4a"]) == 0
+        let file = std.sys.Fs.read("a.m4a")?
+        let edts = find(file, "edts")
+        let mdhd = find(file, "mdhd")
+        let stts = find(file, "stts")
+        assert std.bytes.load_u32_be(file, stts + 8) == 2
+        assert std.bytes.load_u32_be(file, stts + 12) == 10
+        assert std.bytes.load_u32_be(file, stts + 24) == 395
+        // Ten full packets including priming, then a packet lasting 395 samples.
+        // An edit list takes precedence over a disagreeing final packet length.
+        let changed = file.clone()
+        std.bytes.store_u32_be_slice(mut changed.items.slice_mut(0, file.len()), stts + 24, 1)
+        std.sys.Fs.write("edited.m4a", changed)?
+        assert run(["decode", "edited.m4a", "-o", "edited.wav"]) == 0
+        assert std.sys.Fs.read("edited.wav")?.len() == 44 + 9611 * 2
+        for i in 0..4u64 { file[edts + i] = b"free"[i] }
+        for (scale, step, tail, valid) in [
+            (44100u32, 1024u32, 395u32, 395u64), (88200, 2048, 791, 396), (90000, 2090, 806, 395),
+            (1000, 23, 9, 397), (44100, 1024, 1, 1), (44100, 1024, 1024, 1024),
+            // Zero, rounding to zero and invalid long durations cannot erase or extend the packet.
+            (44100, 1024, 0, 1024), (90000, 2090, 1, 1024), (44100, 1024, 1025, 1024),
+        ] {
+            let b = file.clone()
+            std.bytes.store_u32_be_slice(mut b.items.slice_mut(0, file.len()), mdhd + 16, scale)
+            std.bytes.store_u32_be_slice(mut b.items.slice_mut(0, file.len()), mdhd + 20, 10 * step + tail)
+            std.bytes.store_u32_be_slice(mut b.items.slice_mut(0, file.len()), stts + 16, step)
+            std.bytes.store_u32_be_slice(mut b.items.slice_mut(0, file.len()), stts + 24, tail)
+            std.sys.Fs.write("test.m4a", b)?
+            assert run(["decode", "test.m4a", "--format", "f32", "-o", "exact.wav"]) == 0
+            assert std.sys.Fs.read("exact.wav")?.len() == 56 + (10240 + valid) * 4
+            assert run(["decode", "test.m4a", "--whole-end", "-o", "whole.wav"]) == 0
+            assert std.sys.Fs.read("whole.wav")?.len() == 44 + 11264 * 2
+        }
+        // An unusable timescale must fail before opening the output.
+        let bad = file.clone()
+        std.bytes.store_u32_be_slice(mut bad.items.slice_mut(0, file.len()), mdhd + 16, 0)
+        std.sys.Fs.write("bad.m4a", bad)?
+        assert run(["decode", "bad.m4a", "-o", "whole.wav"]) != 0
+        assert std.sys.Fs.read("whole.wav")?.len() == 44 + 11264 * 2
+    }
+}
+
+test "AAC at millisecond time scale follows the duration of the last packet" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Empty, std.tasks.PoolTasks } {
+        // Rounding timestamps independently produces a mix of 21 and 22 ms at
+        // 48 kHz. FFmpeg 9 reports 16 samples of padding for a final 21 ms
+        // packet, even when the original packet contained 1024 samples.
+        for (rate, packets, drop) in [(48000u64, 10u64, 16u64), (48000, 11, 0), (44100, 10, 10)] {
+            let all = packets * FRAME
+            std.sys.Fs.write("in.wav", test_wav(rate, 1, all - FRAME))?
+            assert run(["encode", "in.wav", "-o", "full.m4a"]) == 0
+            let fd = std.sys.Fs.open("full.m4a", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let m = mp4.Movie.read(fd)?
+            m.tracks[0].edits.clear()
+            m.tracks[0].timescale = 1000
+            m.tracks[0].times = mp4.Table { at: m.head.len(), count: packets }
+            let start: u64 = 0
+            for i in 0..packets {
+                let end = mp4.scale((i + 1) * FRAME, 1000, rate)?
+                m.head.push_u32_be(1)
+                m.head.push_u32_be((end - start).to_u32())
+                start = end
+            }
+            m.tracks[0].duration = start
+            assert read_track(m, 0)?.pieces == [(0, all - drop)]
+            m.fragmented = true
+            assert read_track(m, 0)?.pieces == [(0, all)]
+        }
+    }
+}

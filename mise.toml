@@ -28,3 +28,7 @@ run = "blood test src src/x src/hirudin"
 [tasks.test-firecrawl]
 description = "Run the tests of the Firecrawl copy in vendor/"
 run = "blood test vendor/firecrawl-blood"
+
+[tasks.test-smear]
+description = "Run the tests of the sound packages of smear in vendor/"
+run = "blood test vendor/smear/libs/aac vendor/smear/libs/loud vendor/smear/libs/mp3 vendor/smear/libs/mp4"

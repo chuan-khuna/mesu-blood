@@ -1,0 +1,496 @@
+namespace mp3
+
+/// Numbers between -1 and 1 that depend only on `i`.
+@overflow(wrap)
+priv fn some(i: u64) -> f32 {
+    let z = (i + 1) * 0x9E37_79B9_7F4A_7C15
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    ((z >> 40).to_f64() / 8388608.0 - 1.0).to_f32()
+}
+
+test "analysis and synthesis give back the samples, for every order of blocks" {
+    let l = Lens.new()
+    let s = Shapes.new()
+    // Long, start, short, short, stop, long, start, short, stop, long ...
+    let kinds: [u64; 14] = [0, 1, 2, 2, 3, 0, 1, 2, 3, 0, 0, 0, 0, 0]
+    let x: Vec<f32> = Vec.filled(511, 0.0)
+    for i in 0..576 * 14u64 { x.push(some(i) * 0.5) }
+    let v = Voice.new()
+    let old: [f32; 576] = [0.0; 576]
+    let y: Vec<f32> = []
+    let places: Vec<u16> = Vec.filled(576, 0)
+    place(bands(0, 1), mut places)
+    for g in 0..14u64 {
+        let new: [f32; 576] = [0.0; 576]
+        split_bands(l, x, 511 + g * 576, mut new)
+        let rows: [f32; 640] = [0.0; 640]
+        mix(l, old, new, kinds[g], mut rows)
+        old = new
+        if kinds[g] != 2 {
+            let lines: [f32; 640] = [0.0; 640]
+            to_lines(l, rows, mut lines)
+            let end = unalias(s, mut lines, 576)
+            assert end == 576
+            to_rows(lines, 4, mut rows)
+        }
+        let steps: [f32; 576] = [0.0; 576]
+        let out: [f32; 576] = [0.0; 576]
+        unmix(s, rows, 4, kinds[g], 0, mut v, mut steps)
+        polyphase(s, steps, mut v, mut out)
+        for i in 0..576u64 { y.push(out[i]) }
+    }
+    // Which delay fits, and how well.
+    let best: f64 = 1.0e9
+    let delay: u64 = 0
+    for d in 0..1400u64 {
+        let e: f64 = 0.0
+        for i in 0..400u64 {
+            let q = (y[3000 + i] - x[511 + 3000 + i - d]).to_f64()
+            e += q * q
+        }
+        if e < best {
+            best = e
+            delay = d
+        }
+    }
+    let worst: f32 = 0.0
+    for i in 2000..576 * 14u64 { worst = std.f32.max(worst, (y[i] - x[511 + i - delay]).abs()) }
+    assert delay == 1057
+    assert worst < 0.0001
+}
+
+/// The synthesis as the standard writes it down, one number after the other: a reference that shares no code with `synth`.
+priv struct Plain { rest: Vec<f64>, v: Vec<f64> }
+
+priv fn Plain.granule(mut p: Plain, lines: [f64], kind: u64) -> Vec<f64> {
+    let pi = std.f64.PI
+    let steps: Vec<f64> = Vec.filled(576, 0.0)
+    for b in 0..32u64 {
+        let out: Vec<f64> = Vec.filled(36, 0.0)
+        if kind == 2 {
+            for w in 0..3u64 {
+                for i in 0..12u64 {
+                    let s: f64 = 0.0
+                    for k in 0..6u64 { s += lines[b * 18 + 3 * k + w] * std.f64.cos(pi / 24.0 * ((2 * i + 7) * (2 * k + 1)).to_f64()) }
+                    out[6 + 6 * w + i] += s * std.f64.sin(pi / 12.0 * (i.to_f64() + 0.5))
+                }
+            }
+        } else {
+            for i in 0..36u64 {
+                let s: f64 = 0.0
+                for k in 0..18u64 { s += lines[b * 18 + k] * std.f64.cos(pi / 72.0 * ((2 * i + 19) * (2 * k + 1)).to_f64()) }
+                out[i] = s * window_at(kind, i)
+            }
+        }
+        for t in 0..18u64 {
+            let x = out[t] + p.rest[b * 18 + t]
+            steps[t * 32 + b] = if b % 2 == 1 && t % 2 == 1 { -x } else { x }
+            p.rest[b * 18 + t] = out[t + 18]
+        }
+    }
+    let pcm: Vec<f64> = []
+    for t in 0..18u64 {
+        let v: Vec<f64> = []
+        for i in 0..64u64 {
+            let s: f64 = 0.0
+            for k in 0..32u64 { s += std.f64.cos(((16 + i) * (2 * k + 1)).to_f64() * pi / 64.0) * steps[t * 32 + k] }
+            v.push(s)
+        }
+        for i in 0..960u64 { v.push(p.v[i]) }
+        p.v = move v
+        for j in 0..32u64 {
+            let s: f64 = 0.0
+            for i in 0..8u64 {
+                s += p.v[i * 128 + j] * WINDOW[j + i * 64].to_f64() / 65536.0
+                s += p.v[i * 128 + 96 + j] * WINDOW[j + i * 64 + 32].to_f64() / 65536.0
+            }
+            pcm.push(s)
+        }
+    }
+    pcm
+}
+
+test "synthesis equals the formulas of the standard" {
+    let s = Shapes.new()
+    let v = Voice.new()
+    let p = Plain { rest: Vec.filled(576, 0.0), v: Vec.filled(1024, 0.0) }
+    let worst: f64 = 0.0
+    for g in 0..9u64 {
+        let kind = g % 4
+        // The last ones leave out the higher subbands, which takes other ways through the code.
+        let end: u64 = if g < 5 { 576 } else { 150 * (9 - g) - 100 }
+        let lines: [f32; 640] = [0.0; 640]
+        for i in 0..end { lines[i] = some(g * 1000 + i) * 0.1 }
+        let rows: [f32; 640] = [0.0; 640]
+        let groups = (end + 143) / 144
+        to_rows(lines, groups, mut rows)
+        let steps: [f32; 576] = [0.0; 576]
+        let out: [f32; 576] = [0.0; 576]
+        unmix(s, rows, groups, kind, 0, mut v, mut steps)
+        polyphase(s, steps, mut v, mut out)
+        let right = p.granule([x.to_f64() for x in lines], kind)
+        for i in 0..576u64 { worst = std.f64.max(worst, (right[i] - out[i].to_f64()).abs()) }
+    }
+    // A full accuracy decoder may be wrong by 0.00006.
+    assert worst < 0.000004
+}
+
+test "headers" {
+    let .Some(a) = read_head(0xFFFB9064) else { fail Bad { why: "refused" } }
+    assert a.rate() == 44100 && a.kbits == 128 && a.channels == 2 && a.len == 417 && a.main_at() == 36 && a.middle_side && !a.intensity
+    let .Some(b) = read_head(0xFFF314C4) else { fail Bad { why: "refused" } }
+    assert b.rate() == 24000 && b.kbits == 8 && b.channels == 1 && b.len == 24 && b.main_at() == 13 && b.granules() == 1
+    let .Some(c) = read_head(0xFFE218C4) else { fail Bad { why: "refused" } }
+    assert c.rate() == 8000 && c.check == 2 && c.len == 72
+    // No sync word, a reserved version, Layer II, free format, bit rate 15, sampling rate 3.
+    for h in [0u32, 0xFFEB9064, 0xFFFD9064, 0xFFFB0064, 0xFFFBF064, 0xFFFB9C64] { assert read_head(h) is .None }
+}
+
+test "every pair of values comes back from every table" {
+    let books = Books.new()
+    let long = bands(0, 0)
+    for c in 1..32u64 {
+        if CHOICE[c] == 255 { continue }
+        let n = CODES_N[CHOICE[c].to_u64()]
+        let most = if EXTRA[c] == 0 { n - 1 } else { 14 + (1u64 << EXTRA[c].to_u64()) }
+        for part in 0..2u64 {
+            let g = Grain.new()
+            let x: [f32; 640] = [0.0; 640]
+            for i in 0..288u64 {
+                let k = i + part * 128
+                let a = k / n % n
+                let b = k % n
+                g.v[2 * i] = (if a == 15 && EXTRA[c] > 0 { most - k % 3 } else { a }).to_i32()
+                g.v[2 * i + 1] = (if b == 15 && EXTRA[c] > 0 { most - k % 2 } else { b }).to_i32()
+                x[2 * i] = if k % 5 < 2 { -1.0 } else { 1.0 }
+                x[2 * i + 1] = if k % 7 < 3 { -1.0 } else { 1.0 }
+            }
+            g.part.pairs = 576
+            g.end = 576
+            g.part.choices = [c; 3]
+            let out = Bits.new()
+            write_grain(g, long, 0, x, mut out)
+            let bits = out.len()
+            out.close()
+            for _ in 0..MARGIN { out.out.push(0) }
+            let back: [f32; 640] = [0.0; 640]
+            assert read_lines(books, out.out, 0, bits, [c; 3], [36, 200, 576], 0, mut back) is .Some(576)
+            let good = true
+            for i in 0..576u64 { if back[i] != books.power[g.v[i].to_u64()] * (if g.v[i] == 0 { 0.0 } else { x[i] }) { good = false } }
+            assert good
+        }
+    }
+}
+
+test "the counted bits are the written ones, and the values come back" {
+    let books = Books.new()
+    let prices = Prices.new()
+    for n in 0..60u64 {
+        let short = n % 5 == 4
+        let b = bands(n % 3, if short { 1 } else { 0 })
+        let g = Grain.new()
+        g.part.kind = if short { 2 } else if n % 7 == 3 { 1 } else { 0 }
+        let x: [f32; 640] = [0.0; 640]
+        for i in 0..576u64 {
+            // Large values below, small ones above.
+            let size = std.f64.pow(2.0, (n % 14).to_f64()) * std.f64.exp(i.to_f64() * -0.02) * 2.0
+            x[i] = some(n * 600 + i)
+            g.v[i] = std.num.min((x[i].abs().to_f64() * size).to_i32(), 8206)
+        }
+        let quick = count_bits(prices, b, false, mut g)
+        let bits = count_bits(prices, b, true, mut g)
+        assert bits <= quick
+        let out = Bits.new()
+        write_grain(g, b, 0, x, mut out)
+        assert out.len() == bits
+        out.close()
+        for _ in 0..MARGIN { out.out.push(0) }
+        let p = g.part
+        let stops = [std.num.min(b.stops[p.region0], p.pairs), std.num.min(b.stops[std.num.min(p.region0 + p.region1 + 1, 39)], p.pairs), p.pairs]
+        let back: [f32; 640] = [0.0; 640]
+        assert read_lines(books, out.out, 0, bits, p.choices, stops, p.quads, mut back) is .Some(_)
+        let good = true
+        for i in 0..576u64 { if back[i].abs() != books.power[g.v[i].to_u64()] || (back[i] < 0.0) != (g.v[i] > 0 && x[i] < 0.0) { good = false } }
+        assert good
+    }
+}
+
+/// A WAV file with tones and noise.
+priv fn make_wav(kind: Kind, channels: u64, rate: u64, frames: u64) -> Vec<u8> {
+    let out = wav_header(kind, channels, rate, frames * channels * kind.bytes())
+    for i in 0..frames {
+        for ch in 0..channels {
+            let x = 0.3 * std.f64.sin(i.to_f64() * (0.05 + 0.02 * ch.to_f64())) + 0.1 * some(i * 2 + ch).to_f64() * if i / 3000 % 2 == 0 { 1.0 } else { 0.01 }
+            match kind {
+                .S16 => out.push_u16_le((x * 32767.0).to_i32().to_u16())
+                .S24 => {
+                    let v = (x * 8388607.0).to_i32().to_u32()
+                    out.push_u16_le(v.to_u16())
+                    out.push((v >> 16).to_u8())
+                }
+                .S32 => out.push_u32_le((x * 2147483647.0).to_i32().to_u32())
+                .F32 => out.push_u32_le(std.f32.to_bits(x.to_f32()))
+            }
+        }
+    }
+    out
+}
+
+test "sound that is encoded and decoded has its length and its shape" {
+    let n: u64 = 0
+    for frames in [0u64, 1, 94, 95, 1247, 1248, 20000] {
+        for kind in [Kind.S16, .S24, .S32, .F32] {
+            n += 1
+            let channels = 1 + n % 2
+            let rate = [44100u64, 48000, 32000][n % 3]
+            let wav = make_wav(kind, channels, rate, frames)
+            provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+                std.sys.Fs.write("a.wav", wav)?
+                assert run(["encode", "a.wav", "-o", "a.mp3", "--bitrate", if n % 2 == 0 { "128" } else { "320" }], 1) == 0
+                assert run(["decode", "a.mp3", "-o", "b.wav", "--format", "f32"], 1) == 0
+                let b = std.sys.Fs.read("b.wav")?
+                assert b.len() == 56 + frames * channels * 4
+                if frames == 20000 {
+                    let noise: f64 = 0.0
+                    let sound: f64 = 0.0
+                    let start = wav.len() - frames * channels * kind.bytes()
+                    for i in 0..frames * channels {
+                        let x = sample(kind, wav, start + i * kind.bytes()).to_f64()
+                        let y = std.f32.from_bits(std.bytes.load_u32_le(b, 56 + i * 4)).to_f64()
+                        noise += (x - y) * (x - y)
+                        sound += x * x
+                    }
+                    assert noise * 20.0 < sound
+                }
+            }
+        }
+    }
+}
+
+test "spare bits on isolated tones do not overflow the largest Huffman code" {
+    let frames: u64 = 24000
+    let wav = wav_header(.S16, 2, 48000, frames * 4)
+    let start = wav.len()
+    for i in 0..frames {
+        for hz in [439.0f64, 991.0] {
+            let x = 16384.0 * std.f64.cos(std.f64.TAU * hz * i.to_f64() / 48000.0)
+            wav.push_u16_le(x.to_i32().to_u16())
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        std.sys.Fs.write("tones.wav", wav)?
+        for rate in ["128", "192", "320"] {
+            assert run(["encode", "tones.wav", "-o", "tones.mp3", "--bitrate", rate.clone()], 1) == 0
+            assert run(["decode", "tones.mp3", "-o", "back.wav", "--format", "f32"], 1) == 0
+            let back = std.sys.Fs.read("back.wav")?
+            assert back.len() == 56 + frames * 8
+            for ch in 0..2u64 {
+                let noise: f64 = 0.0
+                let sound: f64 = 0.0
+                for i in 0..frames {
+                    let k = 2 * i + ch
+                    let x = sample(.S16, wav, start + k * 2).to_f64()
+                    let y = sample(.F32, back, 56 + k * 4).to_f64()
+                    noise += (x - y) * (x - y)
+                    sound += x * x
+                }
+                // At least 30 dB in each channel, including both file boundaries.
+                assert noise * 1000.0 < sound
+            }
+        }
+    }
+}
+
+test "music CRC agrees with CRC-16/ARC across arbitrary piece boundaries" {
+    let rows = music_rows()
+    assert crc16(0, b"123456789") == 0xBB3D
+    assert music_crc(rows, b"123456789") == 0xBB3D
+    assert join_music([]) == 0
+    let data: Vec<u8> = []
+    for i in 0..70123u64 { data.push((i * 113 + i / 47).to_u8()) }
+    let parts: Vec<(u64, u16)> = []
+    let at: u64 = 0
+    for length in [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 4097, 65536, 0] {
+        let block = data.view_of()[at..at + length]
+        let c = music_crc(rows, block)
+        assert c == crc16(0, block)
+        parts.push((length, c))
+        at += length
+        assert join_music(parts) == crc16(0, data.view_of()[0..at])
+    }
+}
+
+priv fn check_music(data: [u8]) fails { Bad } {
+    let .Some(tag) = read_head(std.bytes.load_u32_be(data, 0)) else { fail Bad { why: "missing tag" } }
+    let off = tag.main_at()
+    assert std.bytes.load_u16_be(data, off + 152) == crc16(0, data[tag.len..])
+    assert std.bytes.load_u16_be(data, off + 154) == crc16(0, data[0..off + 154])
+}
+
+test "threads and block lengths change nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.wav", make_wav(.S16, 2, 44100, 700000))?
+        assert run(["encode", "a.wav", "-o", "1.mp3"], 1) == 0
+        assert run(["encode", "a.wav", "-o", "3.mp3"], 3) == 0
+        let mp3 = std.sys.Fs.read("1.mp3")?
+        assert mp3 == std.sys.Fs.read("3.mp3")?
+        check_music(mp3)?
+        assert run(["decode", "1.mp3", "-o", "whole.wav", "--block", "1000000"], 1) == 0
+        let whole = std.sys.Fs.read("whole.wav")?
+        for block in ["1", "2", "7", "128"] {
+            assert run(["decode", "1.mp3", "-o", "b.wav", "--block", block.clone()], 3) == 0
+            assert std.sys.Fs.read("b.wav")? == whole
+        }
+    }
+}
+
+test "tags and rubbish around the frames are left out" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.wav", make_wav(.S16, 2, 48000, 30000))?
+        assert run(["encode", "a.wav", "-o", "a.mp3"], 1) == 0
+        assert run(["decode", "a.mp3", "-o", "a.pcm"], 1) == 0
+        let mp3 = std.sys.Fs.read("a.mp3")?
+        let more: Vec<u8> = b"ID3\x04\x00\x00\x00\x00\x02\x10".to_vec()
+        for i in 0..272u64 { more.push((i * 7 % 256).to_u8()) }
+        for i in 0..99u64 { more.push((i * 13 % 251).to_u8()) }
+        more.push_bytes(mp3)
+        more.push_str("TAG")
+        for _ in 0..125u64 { more.push(32) }
+        std.sys.Fs.write("b.mp3", more)?
+        assert run(["decode", "b.mp3", "-o", "b.pcm"], 1) == 0
+        assert std.sys.Fs.read("a.pcm")? == std.sys.Fs.read("b.pcm")?
+    }
+}
+
+test "what is no sound is refused and leaves nothing behind" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        std.sys.Fs.write("text", b"hello world, this is no sound at all".to_vec())?
+        std.sys.Fs.write("empty", [])?
+        std.sys.Fs.write("surround.wav", wav_header(.S16, 6, 48000, 0))?
+        std.sys.Fs.write("slow.wav", wav_header(.S16, 2, 22050, 0))?
+        let cut = make_wav(.S16, 2, 48000, 1000)
+        cut.truncate(2000)
+        std.sys.Fs.write("cut.wav", cut)?
+        for f in ["text", "empty", "missing"] { assert run(["decode", f.clone(), "-o", "out"], 1) == 1 }
+        for f in ["text", "empty", "surround.wav", "slow.wav", "cut.wav"] { assert run(["encode", f.clone(), "-o", "out"], 1) == 1 }
+        assert run(["encode", "slow.wav", "-o", "out", "--bitrate", "100"], 1) == 1
+        assert run(["play", "text"], 1) == 2
+        assert !std.sys.Fs.exists("out")?
+    }
+}
+
+test "damaged files end with an answer" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.wav", make_wav(.S16, 2, 44100, 9000))?
+        assert run(["encode", "a.wav", "-o", "a.mp3"], 1) == 0
+        let good = std.sys.Fs.read("a.mp3")?
+        for n in 0..300u64 {
+            let b = good.clone()
+            for i in 0..1 + n % 9 { b[((some(n * 50 + i) + 1.0).to_f64() * 0.499 * b.len().to_f64()).to_u64()] = (n * 31 + i * 77).to_u8() }
+            std.sys.Fs.write("b.mp3", b)?
+            assert run(["decode", "b.mp3", "-o", "b.wav"], 1) <= 1
+        }
+    }
+}
+
+test "VBR seeks to the measured frame positions and does not depend on threads" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let samples: u64 = 700001
+        // Nearly one piece of silence, then a change in rate across several pieces.
+        let wav = make_wav(.S16, 2, 44100, samples)
+        for i in 44..44 + 280000 * 4u64 { wav[i] = 0 }
+        std.sys.Fs.write("in.wav", wav)?
+        assert run(["encode", "in.wav", "--quality", "0", "-o", "one.mp3"], 1) == 0
+        assert run(["encode", "in.wav", "--quality", "0", "-o", "many.mp3"], 4) == 0
+        let data = std.sys.Fs.read("one.mp3")?
+        assert data == std.sys.Fs.read("many.mp3")?
+        check_music(data)?
+        let .Some(tag) = read_head(std.bytes.load_u32_be(data, 0)) else { fail Bad { why: "missing tag" } }
+        let off = tag.main_at()
+        assert std.bytes.eq(data.view_of()[off..off + 4], b"Xing")
+        assert std.bytes.load_u32_be(data, off + 4) == 15
+        let frames = frames_for(samples)
+        assert std.bytes.load_u32_be(data, off + 8).to_u64() == frames
+        assert std.bytes.load_u32_be(data, off + 12).to_u64() == data.len()
+        assert std.bytes.load_u32_be(data, off + 116) == 100
+        let delay = std.bytes.load_u24_be(data, off + 141).to_u64()
+        assert delay >> 12 == DELAY
+        assert (delay & 4095) + DELAY + samples == frames * 1152
+        let pos = tag.len
+        let starts: Vec<u64> = []
+        let largest: u64 = 0
+        for i in 0..frames {
+            let .Some(h) = read_head(std.bytes.load_u32_be(data, pos)) else { fail Bad { why: "bad frame $i" } }
+            assert h.rate() == 44100 && h.channels == 2
+            if i < 200 { assert h.kbits == 32 }
+            if i % PIECE == 0 { assert std.bytes.load_u16_be(data, pos + HEAD) >> 7 == 0 }
+            largest = std.num.max(largest, h.kbits)
+            starts.push(pos)
+            pos += h.len
+        }
+        assert largest >= 192 && pos == data.len()
+        assert data[off + 16] == 0
+        for i in 1..100u64 { assert data[off + 16 + i].to_u64() == starts[i * frames / 100] * 256 / pos }
+        assert run(["decode", "many.mp3", "--block", "3", "-o", "back.wav"], 3) == 0
+        assert std.sys.Fs.read("back.wav")?.len() == wav.len()
+        assert run(["encode", "in.wav", "--quality", "9", "-o", "small.mp3"], 2) == 0
+        assert std.sys.Fs.read("small.mp3")?.len() < data.len()
+    }
+}
+
+test "VBR gives back the exact length even for very short files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        for q in 0..10u64 {
+            let channels = 1 + q % 2
+            let samples = [0u64, 1, 94, 95, 96, 1151, 1152, 1153, 1247, 1248][q]
+            let rate = [32000u64, 44100, 48000][q % 3]
+            std.sys.Fs.write("in.wav", make_wav(.F32, channels, rate, samples))?
+            assert run(["encode", "in.wav", "--quality", "$q", "-o", "out.mp3"], 1) == 0
+            let mp3 = std.sys.Fs.read("out.mp3")?
+            check_music(mp3)?
+            let off: u64 = if channels == 1 { 21 } else { 36 }
+            assert std.bytes.eq(mp3.view_of()[off..off + 4], b"Xing")
+            assert std.bytes.load_u32_be(mp3, off + 8) == 6
+            let delay = std.bytes.load_u24_be(mp3, off + 141).to_u64()
+            assert (delay >> 12) + (delay & 4095) + samples == 6 * 1152
+            assert std.bytes.load_u32_be(mp3, off + 116).to_u64() == 100 - q * 10
+            assert run(["decode", "out.mp3", "--format", "f32", "-o", "back.wav"], 1) == 0
+            assert std.sys.Fs.read("back.wav")?.len() == 56 + samples * channels * 4
+        }
+        for q in ["-1", "0.5", "10", "bad"] { assert run(["encode", "in.wav", "--quality", q.clone(), "-o", "bad.mp3"], 1) == 1 }
+        assert run(["encode", "in.wav", "--quality", "0", "--bitrate", "192", "-o", "bad.mp3"], 1) == 1
+        assert run(["encode", "in.wav", "--bitrate", "192", "--quality", "2", "-o", "bad.mp3"], 1) == 1
+        assert !std.sys.Fs.exists("bad.mp3")?
+    }
+}
+
+test "64 kbit/s mono carries a complete Info tag, and invalid rates leave output alone" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        for rate in [32000u64, 44100, 48000] {
+            for samples in [1u64, 1248, 300001] {
+                std.sys.Fs.write("in.wav", make_wav(.S16, 1, rate, samples))?
+                assert run(["encode", "in.wav", "--bitrate", "64", "-o", "out.mp3"], 2) == 0
+                let data = std.sys.Fs.read("out.mp3")?
+                check_music(data)?
+                assert std.bytes.eq(data.view_of()[21..25], b"Info")
+                assert std.bytes.load_u32_be(data, 33).to_u64() == data.len()
+                let pos: u64 = 0
+                while pos < data.len() {
+                    let .Some(h) = read_head(std.bytes.load_u32_be(data, pos)) else { fail Bad { why: "bad frame at $pos" } }
+                    assert h.kbits == 64 && h.channels == 1 && h.rate() == rate
+                    pos += h.len
+                }
+                assert pos == data.len()
+                assert run(["decode", "out.mp3", "-o", "back.wav"], 2) == 0
+                assert std.sys.Fs.read("back.wav")?.len() == 44 + samples * 2
+            }
+        }
+        std.sys.Fs.write("in.wav", make_wav(.S16, 2, 48000, 1000))?
+        let saved = std.sys.Fs.read("out.mp3")?
+        for rate in ["64", "96", "100", "288"] {
+            assert run(["encode", "in.wav", "--bitrate", rate.clone(), "-o", "out.mp3"], 1) == 1
+            assert std.sys.Fs.read("out.mp3")? == saved
+        }
+    }
+}

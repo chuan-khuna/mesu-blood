@@ -10,7 +10,11 @@ priv const MOST_QUALITY: u64 = 4320
 pub struct VideoChoices {
     /// Where the files go. Empty for the usual folder.
     pub folder: str = ""
-    pub wish: mesu.hirudin.Wish = mesu.hirudin.Wish {}
+    pub keep: mesu.hirudin.Keep = .Everything
+    /// The shorter side of the largest picture to offer first.
+    pub most: u64 = mesu.hirudin.USUAL_QUALITY
+    /// The file for sound alone.
+    pub sound: mesu.hirudin.SoundFile = .M4a
     /// Only in the settings file: the program that YouTube believes to talk to.
     pub client: mesu.hirudin.Client = mesu.hirudin.Client.usual()
 }
@@ -20,16 +24,21 @@ pub struct VideoChoices {
 pub enum VideoChoice {
     Folder { path: str }
     Keep { keep: mesu.hirudin.Keep }
-    Quality { quality: u64 }
+    Most { quality: u64 }
+    Sound { sound: mesu.hirudin.SoundFile }
 }
 
 pub fn VideoChoices.take(mut c: VideoChoices, choice: VideoChoice) {
     match choice {
         .Folder { path } => { c.folder = path.clone() }
-        .Keep { keep } => c.wish.keep = keep
-        .Quality { quality } => c.wish.quality = quality
+        .Keep { keep } => c.keep = keep
+        .Most { quality } => c.most = quality
+        .Sound { sound } => c.sound = sound
     }
 }
+
+/// The names of the files for sound in the settings file.
+priv const SOUND_FILES: [(str, mesu.hirudin.SoundFile); 4] = [("m4a", .M4a), ("mp3-128", .Mp3 { kbits: 128 }), ("mp3-192", .Mp3 { kbits: 192 }), ("mp3-320", .Mp3 { kbits: 320 })]
 
 /// The folder for the videos until the person chooses another one.
 pub fn videos_beside(program: str) -> str { in_folder(folder_of(program), "videos") }
@@ -44,13 +53,18 @@ pub fn load_video_choices(path: str) -> VideoChoices needs { std.sys.Fs } fails 
         for e in entries {
             match e.key {
                 "output_dir" => { out.folder = path_in(path, e)? }
-                "keep" => out.wish.keep = match text_in(path, e)? {
+                "keep" => out.keep = match text_in(path, e)? {
                     "everything" => .Everything
                     "sound" => .Sound
                     "picture" => .Picture
                     _ => fail unusable(path, "keep", "\"everything\", \"sound\" or \"picture\"")
                 }
-                "quality" => out.wish.quality = number(path, e, LEAST_QUALITY, MOST_QUALITY)?
+                "quality" => out.most = number(path, e, LEAST_QUALITY, MOST_QUALITY)?
+                "sound" => {
+                    let name = text_in(path, e)?
+                    let at = SOUND_FILES.find_index({ f => f.0 == name }) ?? fail unusable(path, "sound", "\"m4a\", \"mp3-128\", \"mp3-192\" or \"mp3-320\"")
+                    out.sound = SOUND_FILES[at].1
+                }
                 "client" => { out.client = client_in(path, e)? }
                 _ => {}
             }
@@ -85,7 +99,8 @@ pub fn remember_video_choice(path: str, choice: VideoChoice) needs { std.sys.Fs 
     let (key, value, is_text): (str, str, bool) = match choice {
         .Folder { path } => ("output_dir", path.clone(), true)
         .Keep { keep } => ("keep", match keep { .Everything => "everything", .Sound => "sound", .Picture => "picture" }, true)
-        .Quality { quality } => ("quality", "$quality", false)
+        .Most { quality } => ("quality", "$quality", false)
+        .Sound { sound } => ("sound", SOUND_FILES[SOUND_FILES.find_index({ f => f.1 == sound }) ?? 0].0, true)
     }
     store(path, .Set { path: "$VIDEOS_TABLE.$key", raw_value: value, as_string: is_text })?
 }

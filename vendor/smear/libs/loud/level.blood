@@ -1,0 +1,258 @@
+/// Bringing a file to a wanted loudness.
+namespace loud
+
+/// How near the limiter must bring the loudness to the target, in LU, and how often it may try.
+const NEAR: f64 = 0.03
+const TRIES: u64 = 8
+/// A raise of the gain must bring at least this part of itself.
+const LEAST: f64 = 0.25
+/// In a long file the gain is first looked for with one block of this many, and nothing is written.
+const SOME: u64 = 8
+const LONG: u64 = 32
+/// The true peak may be this much over the limit, in dB; it is not visible in the answer.
+const ROOM: f64 = 0.004
+
+@derive(Copy, Eq)
+pub enum Way { Gain, Limiter }
+
+pub struct Levelled {
+    before: Loudness,
+    after: Loudness,
+    way: Way,
+    /// The gain in dB, and the most the limiter took away from it.
+    gain: f64,
+    lowered: f64,
+    passes: u64,
+    /// Whether the loudness is within 0.5 LU of the target.
+    reached: bool,
+}
+
+/// One pass over the file: what is done to the sound. With a step above 1 only every such block is worked on, to see what
+/// the limiter does, and nothing is written.
+@derive(Copy)
+pub struct Change { gain: f64, ceiling: Option<f64>, step: u64 = 1 }
+
+/// Writes frames `from` to `to` of `s`, times `gain` and the curve if there is one, in the same format.
+pub fn render(f: Format, s: Part, from: u64, to: u64, gain: f64, curve: Option<[f32]>, mut out: std.bytes.Bytes) {
+    let len = (to - from) * f.frame()
+    let at = (from - s.base) * f.frame()
+    if out.len() != len { out.resize(len, 0) }
+    let b = s.bytes[at..at + len]
+    match f.kind {
+        .S16 => render_kind(.S16, f.channels, b, gain, curve, mut out.slice_mut(0, len))
+        .S24 => render_kind(.S24, f.channels, b, gain, curve, mut out.slice_mut(0, len))
+        .S32 => render_kind(.S32, f.channels, b, gain, curve, mut out.slice_mut(0, len))
+        .F32 => render_kind(.F32, f.channels, b, gain, curve, mut out.slice_mut(0, len))
+    }
+}
+
+@inline(always)
+priv fn render_kind(kind: Kind, channels: u64, b: [u8], gain: f64, curve: Option<[f32]>, mut out: [u8]) {
+    let size = kind.bytes()
+    if curve is .Some(c) {
+        let at: u64 = 0
+        for i in 0..c.len() {
+            let g = gain * c[i].to_f64()
+            for _ in 0..channels {
+                scale_one(kind, b, at, g, mut out)
+                at += size
+            }
+        }
+    } else {
+        let n = b.len() / size
+        for i in 0..n { scale_one(kind, b, i * size, gain, mut out) }
+    }
+}
+
+/// Rounds to the nearest whole number and stays within the format.
+@inline(always)
+priv fn scale_one(kind: Kind, b: [u8], at: u64, g: f64, mut out: [u8]) {
+    match kind {
+        .S16 => {
+            let v = std.f64.floor(std.bytes.load_u16_le(b, at).to_i16().to_f64() * g + 0.5)
+            std.bytes.store_u16_le_slice(mut out, at, std.f64.min(std.f64.max(v, -32768.0), 32767.0).to_i32().to_u16())
+        }
+        .S24 => {
+            let x = (std.bytes.load_u24_le(b, at) << 8).to_i32() >> 8
+            let v = std.f64.min(std.f64.max(std.f64.floor(x.to_f64() * g + 0.5), -8388608.0), 8388607.0).to_i32().to_u32()
+            out[at] = v.to_u8()
+            std.bytes.store_u16_le_slice(mut out, at + 1, (v >> 8).to_u16())
+        }
+        .S32 => {
+            let v = std.f64.floor(std.bytes.load_u32_le(b, at).to_i32().to_f64() * g + 0.5)
+            std.bytes.store_u32_le_slice(mut out, at, std.f64.min(std.f64.max(v, -2147483648.0), 2147483647.0).to_i32().to_u32())
+        }
+        .F32 => std.bytes.store_u32_le_slice(mut out, at, std.f32.to_bits((sample(.F32, b, at).to_f64() * g).to_f32()))
+    }
+}
+
+priv fn write_piece(fd: std.os.Fd, at: u64, b: [u8]) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < b.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, b[done..]) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        done += n
+    }
+    true
+}
+
+/// Block `nth` of a pass; false when it failed.
+priv fn pass_block(
+    p: Plan, t: Times, input: std.os.Fd, data_at: u64, frames: u64, output: std.os.Fd, out_at: u64, c: Change, nth: u64,
+    top: std.sync.Atomic<u32>, mut w: Worker,
+) -> bool needs { std.sys.Fs } {
+    let f = p.f
+    let start = nth * c.step * p.block()
+    let stop = if frames - start < p.block() { frames } else { start + p.block() }
+    // With a limiter the block is measured too, which needs a little of the new sound around it, and that again needs
+    // more of the old sound.
+    let from = start
+    let to = stop
+    let read_from = start
+    let read_to = stop
+    if c.ceiling is .Some(_) {
+        from = if start < p.lead() { 0 } else { start - p.lead() }
+        to = if frames - stop < AFTER { frames } else { stop + AFTER }
+        read_from = if from < t.before() { 0 } else { from - t.before() }
+        read_to = if frames - to < t.after() { frames } else { to + t.after() }
+    }
+    if !read_frames(f, input, data_at, read_from, read_to, mut w.raw) {
+        w.fault = .Some(LOST.clone())
+        return false
+    }
+    let s = part(f, w.raw.view_of(), read_from)
+    let place: Option<u64> = .None
+    if c.ceiling is .Some(top_level) { place = limit_curve(p, t, s, from, to, c.gain, top_level, mut w.curves, mut w.line) }
+    if place is .Some(at) {
+        let curve = w.curves.b[at..at + (to - from)]
+        render(f, s, from, to, c.gain, .Some(curve), mut w.made)
+        let low: f32 = 1.0
+        for i in start - from..stop - from { if curve[i] < low { low = curve[i] } }
+        if low < w.lowest { w.lowest = low }
+    } else {
+        render(f, s, from, to, c.gain, .None, mut w.made)
+    }
+    if c.step == 1 && !write_piece(output, out_at + start * f.frame(), w.made.view_of()[(start - from) * f.frame()..(stop - from) * f.frame()]) {
+        w.fault = .Some("cannot write the output")
+        return false
+    }
+    if c.ceiling is .Some(_) {
+        let ticks = measure_block(p, part(f, w.made.view_of(), from), start, mut w.lanes, mut w.line, top)
+        w.blocks.push(nth)
+        w.ticks.push(move ticks)
+    }
+    true
+}
+
+pub struct Passed { sound: Sound, lowest: f64 }
+
+/// Reads, changes and writes the whole file. With a ceiling the new sound is measured on the way.
+pub fn pass(p: Plan, input: std.os.Fd, data_at: u64, frames: u64, output: std.os.Fd, out_at: u64, c: Change, mut workers: Vec<Worker>) -> Passed
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Bad }
+{
+    let t = times(p.f.rate)
+    let blocks = (blocks_in(p, frames) + c.step - 1) / c.step
+    let next = std.sync.Atomic.new(0u64)
+    let top = std.sync.Atomic.new(0u32)
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, w =>
+        w[0].lowest = 1.0
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= blocks { break }
+            if !pass_block(p, t, input, data_at, frames, output, out_at, c, k, top, mut w[0]) { break }
+        }
+    }
+    first_fault(workers)?
+    let lowest: f64 = 1.0
+    for w in workers { if w.lowest.to_f64() < lowest { lowest = w.lowest.to_f64() } }
+    let ticks: Vec<f64> = []
+    if c.ceiling is .Some(_) { gather(mut workers, blocks, mut ticks) }
+    Passed { sound: Sound { ticks, peak: std.f32.from_bits(top.load(.Relaxed)).to_f64() }, lowest }
+}
+
+/// The gain in dB that brings the sound to `target`. Quiet parts can start to count when they are turned up, so this is
+/// repeated until it no longer moves.
+pub fn gain_for(ticks: [f64], target: f64) -> Option<f64> {
+    let g: f64 = 0.0
+    for _ in 0..20 {
+        let .Some(l) = integrated(ticks, from_db(g)) else { return .None }
+        let step = target - l
+        g = g + step
+        if step.abs() < 0.0001 { break }
+    }
+    .Some(g)
+}
+
+/// The energies of every `step`-th block.
+priv fn some_of(p: Plan, ticks: [f64], step: u64) -> Vec<f64> {
+    let size = p.block() / p.hop * TICKS
+    let out: Vec<f64> = []
+    for i in 0..ticks.len() { if i / size % step == 0 { out.push(ticks[i]) } }
+    out
+}
+
+/// Writes the sound of `input` with the loudness `target` (LUFS) and a true peak of at most `limit` (dBTP).
+pub fn level(p: Plan, input: std.os.Fd, data_at: u64, frames: u64, output: std.os.Fd, out_at: u64, target: f64, limit: f64, mut workers: Vec<Worker>) -> Levelled
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Bad }
+{
+    let sound = measure_file(p, input, data_at, frames, mut workers)?
+    let before = loudness(sound.ticks, sound.peak)
+    let .Some(start) = gain_for(sound.ticks, target) else { fail Bad { why: "nothing in this file is louder than -70 LUFS, or it is shorter than 0.4 s" } }
+    let gain = start
+    if db(sound.peak) + gain <= limit {
+        let g = from_db(gain)
+        let _ = pass(p, input, data_at, frames, output, out_at, Change { gain: g, ceiling: .None }, mut workers)?
+        let ticks: Vec<f64> = []
+        for e in sound.ticks { ticks.push(e * g * g) }
+        return Levelled { before, after: loudness(ticks, sound.peak * g), way: .Gain, gain, lowered: 0.0, passes: 1, reached: true }
+    }
+    // The limiter takes some loudness away, so the gain is raised until the result fits.
+    let ceiling = limit
+    let last: Option<(f64, f64)> = .None
+    // How much of a raise arrives. When it is little, more gain would only flatten the sound.
+    let slope: f64 = 1.0
+    let ending = false
+    let passes: u64 = 0
+    let n: u64 = 0
+    let step = if blocks_in(p, frames) < LONG { 1u64 } else { SOME }
+    let sampled = some_of(p, sound.ticks, step)
+    loop {
+        n += 1
+        if step == 1 { passes += 1 }
+        let r = pass(p, input, data_at, frames, output, out_at, Change { gain: from_db(gain), ceiling: .Some(from_db(ceiling)), step }, mut workers)?
+        let loud = integrated(r.sound.ticks, 1.0) ?? -70.0
+        if step > 1 {
+            // What the limiter takes away in these blocks, it is taken to take away in all.
+            let free = integrated(sampled, from_db(gain)) ?? -70.0
+            loud = (integrated(sound.ticks, from_db(gain)) ?? -70.0) + loud - free
+        }
+        let over = db(r.sound.peak) - limit
+        let miss = target - loud
+        if last is .Some((g, l)) && (gain - g).abs() > 0.001 { slope = std.f64.clamp((loud - l) / (gain - g), 0.0, 1.0) }
+        let stuck = miss > NEAR && slope < LEAST
+        if step > 1 {
+            if over > ROOM { ceiling = ceiling - over }
+            if miss.abs() <= NEAR || stuck || n >= TRIES {
+                step = 1
+                last = .None
+                n = 0
+                continue
+            }
+        } else {
+            if over <= ROOM && (miss.abs() <= NEAR || stuck || ending || n >= TRIES) {
+                let after = loudness(r.sound.ticks, r.sound.peak)
+                return Levelled { before, after, way: .Limiter, gain, lowered: -db(r.lowest), passes, reached: miss.abs() <= 0.5 }
+            }
+            if stuck || ending || n >= TRIES {
+                // The same sound, lower by what is too much.
+                gain = gain - over
+                ceiling = ceiling - over
+                ending = true
+                continue
+            }
+            if over > ROOM { ceiling = ceiling - over }
+        }
+        last = .Some((gain, loud))
+        if miss.abs() > NEAR { gain = gain + miss / slope }
+    }
+}

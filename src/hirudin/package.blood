@@ -3,7 +3,11 @@
 Package {
     name: "mesu.hirudin"
     ffi: Ffi { symbols: ["WinHttp*"], windows: Link { libs: ["winhttp"] } }
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "aac", source: .Path { path: "../../vendor/smear/libs/aac" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "mp3", source: .Path { path: "../../vendor/smear/libs/mp3" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "mp4", source: .Path { path: "../../vendor/smear/libs/mp4" }, caps: [.Fs, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [

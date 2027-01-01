@@ -57,6 +57,8 @@ pub enum Ask {
     StartLikes { job: LikesJob }
     TellLikes { command: mesu.x.Command }
     RememberVideos { choice: VideoChoice }
+    /// Asks YouTube what it has for a link.
+    LookAtVideo { link: mesu.hirudin.Link, client: mesu.hirudin.Client }
     StartVideo { job: mesu.hirudin.Job }
     /// Stops the run of the YouTube tool.
     StopVideo
@@ -315,7 +317,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 .Images => at_once_id(s.choices().at_once)
                 .Pages => pages_at_once_id(s.choices().pages.at_once)
                 .Likes => likes_at_once_id(s.likes.choices.at_once)
-                .Videos => video_quality_id(s.videos.choices.wish.quality)
+                .Videos => video_quality_id(s.videos.choices.most)
             })
         }
         .GeneratorAsked => {

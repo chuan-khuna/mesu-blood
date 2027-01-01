@@ -29,15 +29,49 @@ test "the choice stays within the wish, and takes what plays everywhere" {
         a_sound("en", "mp4a", 130, 10), a_sound("th", "mp4a", 131, 5), a_sound("en-drc", "mp4a", 130, 9), a_sound("surround", "ec-3", 384, 10), a_sound("en-low", "mp4a", 50, 10),
     ]
     assert chosen(all, Wish {})? == ["avc11080", "en"]
-    assert chosen(all, Wish { quality: 1000 })? == ["avc1720", "en"]
-    assert chosen(all, Wish { quality: 100 })? == ["avc1720", "en"]
-    assert chosen(all, Wish { quality: 4320 })? == ["av012160", "en"]
+    assert chosen(all, Wish { quality: .UpTo { most: 1000 } })? == ["avc1720", "en"]
+    assert chosen(all, Wish { quality: .UpTo { most: 100 } })? == ["avc1720", "en"]
+    assert chosen(all, Wish { quality: .UpTo { most: 4320 } })? == ["av012160", "en"]
     assert chosen(all, Wish { keep: .Sound })? == ["en"] && chosen(all, Wish { keep: .Picture })? == ["avc11080"]
-    assert chosen([a_picture(1440, "av01", -1), a_picture(1440, "av01")], Wish { keep: .Picture, quality: 1440 })? == ["av011440"]
+    assert chosen([a_picture(1440, "av01", -1), a_picture(1440, "av01")], Wish { keep: .Picture, quality: .UpTo { most: 1440 } })? == ["av011440"]
     let old: Vec<Format> = [a_picture(1080, "av01"), a_picture(720, "avc1"), a_picture(720, "av01")]
-    assert chosen(old, Wish { keep: .Picture })? == ["avc1720"] && chosen(old, Wish { keep: .Picture, quality: 1440 })? == ["av011080"]
-    assert chosen([a_picture(480, "av01"), a_picture(720, "avc1")], Wish { keep: .Picture, quality: 480 })? == ["av01480"]
+    assert chosen(old, Wish { keep: .Picture })? == ["avc1720"] && chosen(old, Wish { keep: .Picture, quality: .UpTo { most: 1440 } })? == ["av011080"]
+    assert chosen([a_picture(480, "av01"), a_picture(720, "avc1")], Wish { keep: .Picture, quality: .UpTo { most: 480 } })? == ["av01480"]
     assert (try chosen([a_picture(720, "avc1")], Wish {})) == .Err(.NothingFits)
+}
+
+test "a person gets exactly the size that they saw, and MP3 only from sound that allows it" {
+    let all: Vec<Format> = [
+        a_picture(720, "avc1", 1), a_picture(2160, "av01"), a_picture(1080, "av01"), a_picture(720, "av01"), a_picture(1080, "av01", 1),
+        a_sound("en", "mp4a.40.2", 130, 10), a_sound("en-low", "mp4a.40.5", 50, 10),
+    ]
+    let post = Post { title: "T", author: "A", seconds: 9, formats: all.clone() }
+    let info = info_of(Link { id: "aaaaaaaaaaa" }, post)
+    assert info.title == "T" && info.author == "A" && info.seconds == 9
+    assert info.pictures == [Picture { quality: 2160, bytes: 1, plays_everywhere: false }, Picture { quality: 1080, bytes: 1, plays_everywhere: false }, Picture { quality: 720, bytes: 1, plays_everywhere: true }]
+    assert info.sound == .Some(Sound { bytes: 1, can_be_mp3: true })
+    for p in info.pictures {
+        let files = choose(post, Wish { keep: .Picture, quality: .Exactly { quality: p.quality } })?
+        assert files.len() == 1 && files[0].quality == p.quality && files[0].codec.starts_with("avc1") == p.plays_everywhere && files[0].worth == (if p.quality == 2160 { 0 } else { 1 })
+    }
+    assert (try chosen(all, Wish { quality: .Exactly { quality: 480 } })) == .Err(.NothingFits)
+    // The size that is offered first is the one that a run without a look takes.
+    for most in [144u64, 720, 1080, 1440, 2160, 4320] {
+        let quality = info.usual_quality(most) ?? 0
+        assert choose(post, Wish { quality: .UpTo { most } })?[0].quality == quality
+    }
+    assert info.usual_quality(1080) == .Some(720) && info.usual_quality(1440) == .Some(1080)
+
+    let mp3 = Wish { keep: .Sound, sound: .Mp3 { kbits: 192 } }
+    assert chosen(all, mp3)? == ["en"]
+    let low = Post { title: "", author: "", formats: [a_sound("low", "mp4a.40.5", 50, 0)] }
+    let empty = info_of(Link { id: "aaaaaaaaaaa" }, low)
+    assert empty.pictures.is_empty() && empty.usual_quality(1080) is .None && empty.sound == .Some(Sound { bytes: 1, can_be_mp3: false })
+    assert (try choose(low, mp3)) is .Err(.NothingFits) && choose(low, Wish { keep: .Sound })?.len() == 1
+    let wide = a_sound("wide", "mp4a.40.2", 384, 0)
+    wide.channels = 6
+    assert (try chosen([wide], mp3)) == .Err(.NothingFits)
+    assert info_of(Link { id: "aaaaaaaaaaa" }, Post { title: "", author: "", formats: [a_picture(720, "avc1")] }).sound is .None
 }
 
 test "the answer of YouTube gives only what this program can use" {
@@ -54,7 +88,7 @@ test "the answer of YouTube gives only what this program can use" {
     let post = read_player("{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"title\":\"T\",\"author\":\"A\",\"lengthSeconds\":\"10\"},\"streamingData\":{\"adaptiveFormats\":[${std.text.join(list, ",")}]}}")?
     assert [f.id.clone() for f in post.formats] == ["140-en_4___", "140-th_3-drc", "137"]
     assert [f.worth for f in post.formats] == [10, 4, -1]
-    assert post.formats[2].quality == 1080
+    assert post.formats[2].quality == 1080 && post.seconds == 10 && [f.channels for f in post.formats] == [2, 2, 0]
 }
 
 priv fn name_for(title: str) -> str { file_name(Post { title: title.clone(), author: "", formats: [] }, "ID", [a_sound("s", "mp4a", 1, 0)]) }
@@ -64,6 +98,7 @@ test "a title cannot lead out of the folder or break a name" {
     assert name_for("..\\..\\x") == "＼..＼x [ID].m4a"
     assert name_for("CON. x") == "_CON. x [ID].m4a" && name_for("com1") == "_com1 [ID].m4a"
     assert name_for("") == "video [ID].m4a" && name_for(" .\n. ") == "video [ID].m4a"
+    assert file_name(Post { title: "a", author: "", formats: [] }, "ID", [a_sound("s", "mp4a", 1, 0)], .Mp3 { kbits: 320 }) == "a (320k) [ID].mp3"
     assert name_for("วันหนึ่งที่ทะเล") == "วันหนึ่งที่ทะเล [ID].m4a"
     let long = ""
     for _ in 0..100 { long.push("🎬") }

@@ -1,0 +1,137 @@
+/// A whole MP3 file to a WAV file, on all cores.
+///
+/// The frames are cut into blocks of a fixed length. A block starts with an empty memory one or two frames early; after
+/// these all that a decoder remembers has been replaced, and the samples are the same as in one long run. The sound data can
+/// start up to 511 bytes earlier still, so these bytes are fetched too.
+namespace mp3
+
+/// Frames in a block, if nothing else is asked for.
+pub const USUAL_BLOCK: u64 = 128
+
+pub struct Job { x: Index, block: u64, kind: Kind, channels: u64, out_at: u64, total: u64 }
+
+/// What one thread needs.
+pub struct Worker { d: Decoder, raw: std.bytes.Bytes, made: std.bytes.Bytes, starts: Vec<u64>, fault: Option<str> }
+
+pub fn Worker.new() -> Worker { Worker { d: Decoder.new(), raw: std.bytes.Bytes.new(), made: std.bytes.Bytes.new(), starts: [], fault: .None } }
+
+priv fn head_of(x: Index, i: u64) -> Head { read_head(x.frames[i].head) ?? x.first }
+
+/// Reads `len` bytes at `at` behind what is in `into`.
+priv fn read_more(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let end = into.len() + len
+    let from = at
+    while into.len() < end {
+        let n = std.sys.Fs.read_at(fd, from, end - into.len(), mut into) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        from += n
+    }
+    true
+}
+
+priv fn write_piece(fd: std.os.Fd, at: u64, b: [u8]) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < b.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, b[done..]) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        done += n
+    }
+    true
+}
+
+/// Decodes block `k` into `w.made`; false when that failed.
+priv fn decode_block(j: Job, t: Tools, input: std.os.Fd, k: u64, mut w: Worker) -> bool needs { std.sys.Fs } {
+    let x = j.x
+    let from = k * j.block
+    let to = std.num.min(from + j.block, x.frames.len())
+    let one = x.first.is_one()
+    let early: u64 = if one { 1 } else { 2 }
+    let warm = if from < early { 0 } else { from - early }
+    // Back to the frames whose data the first one may use.
+    let base = warm
+    let have: u64 = 0
+    while base > 0 && have < MOST_BACK {
+        base -= 1
+        let h = head_of(x, base)
+        have += h.len - h.main_at()
+    }
+    w.raw.clear()
+    w.d.reset()
+    w.starts.clear()
+    let i = base
+    while i < to {
+        // Frames that touch are read together.
+        let start = x.frames[i].at
+        let end = start
+        while i < to && x.frames[i].at == end {
+            end += head_of(x, i).len
+            i += 1
+        }
+        if !read_more(input, start, end - start, mut w.raw) {
+            w.fault = .Some("cannot read the input")
+            return false
+        }
+    }
+    let at: u64 = 0
+    for f in base..to {
+        let h = head_of(x, f)
+        w.starts.push(w.d.data.len())
+        w.d.add(h, w.raw.view_of()[at..at + h.len])
+        at += h.len
+    }
+    for _ in 0..MARGIN / 8 { w.d.data.push_u64_le(0) }
+    let size = 576 * j.channels * j.kind.bytes()
+    let need = (to - from) * x.first.granules() * size
+    if w.made.len() != need { w.made.resize(need, 0) }
+    at = 0
+    let out: u64 = 0
+    for f in base..to {
+        let h = head_of(x, f)
+        if f >= warm {
+            let lost = w.d.lost
+            for g in 0..h.granules() {
+                w.d.granule(t, h, w.raw.view_of()[at..at + h.len], w.starts[f - base], g)
+                if f >= from {
+                    let right: u64 = if h.channels == 2 { 1 } else { 0 }
+                    write_samples(j.kind, w.d.pcm[0], w.d.pcm[right], j.channels, mut w.made.slice_mut(out, out + size))
+                    out += size
+                }
+            }
+            w.d.end_frame(h)
+            if f < from { w.d.lost = lost }
+        }
+        at += h.len
+    }
+    true
+}
+
+/// Decodes all blocks and writes them to their places. Returns how many granules could not be read.
+pub fn unpack(j: Job, t: Tools, input: std.os.Fd, output: std.os.Fd, mut workers: Vec<Worker>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let blocks = (j.x.frames.len() + j.block - 1) / j.block
+    let next = std.sync.Atomic.new(0u64)
+    let frame = j.channels * j.kind.bytes()
+    let per = j.block * j.x.first.granules() * 576
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, w =>
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= blocks { break }
+            // The samples of this block, counted from the first one that is wanted.
+            let first = k * per
+            let last = first + per
+            let lo = std.num.max(first, j.x.skip)
+            let hi = std.num.min(last, j.x.skip + j.total)
+            if lo >= hi { continue }
+            if !decode_block(j, t, input, k, mut w[0]) { break }
+            if !write_piece(output, j.out_at + (lo - j.x.skip) * frame, w[0].made.view_of()[(lo - first) * frame..(hi - first) * frame]) {
+                w[0].fault = .Some("cannot write the output")
+                break
+            }
+        }
+    }
+    let lost: u64 = 0
+    for w in workers {
+        if w.fault is .Some(why) { fail Bad { why: why.clone() } }
+        lost += w.d.lost
+    }
+    lost
+}

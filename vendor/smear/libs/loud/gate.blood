@@ -1,0 +1,119 @@
+/// From the energy of every 10 ms to the numbers of BS.1770, EBU R 128, Tech 3341 and Tech 3342.
+namespace loud
+
+/// Energies of 10 ms ("ticks") in 100 ms. Integrated loudness and range move in steps of 100 ms, as the documents say.
+/// The highest momentary and short-term loudness are looked for in steps of 10 ms; steps of 100 ms can miss a short burst
+/// by half a dB, and signals 13 and 14 of Tech 3341 test that.
+pub const TICKS: u64 = 10
+
+/// Loudness of a mean square.
+pub fn lufs(e: f64) -> f64 { -0.691 + 10.0 * std.f64.log10(e) }
+
+/// The mean square of a loudness.
+pub fn energy(l: f64) -> f64 { std.f64.pow(10.0, (l + 0.691) / 10.0) }
+
+pub fn db(x: f64) -> f64 { 20.0 * std.f64.log10(x) }
+
+pub fn from_db(x: f64) -> f64 { std.f64.pow(10.0, x / 20.0) }
+
+const SILENCE: f64 = -70.0
+
+/// The means of `n` neighbouring energies, one for every full window.
+priv fn windows(e: [f64], n: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i + n <= e.len() {
+        let s: f64 = 0.0
+        for k in i..i + n { s = s + e[k] }
+        out.push(s / n.to_f64())
+        i += 1
+    }
+    out
+}
+
+/// The mean of all values above `floor`.
+priv fn mean_above(z: [f64], floor: f64) -> Option<f64> {
+    let s: f64 = 0.0
+    let n: u64 = 0
+    for i in 0..z.len() {
+        if z[i] > floor {
+            s = s + z[i]
+            n += 1
+        }
+    }
+    if n == 0 { .None } else { .Some(s / n.to_f64()) }
+}
+
+/// Means of ten ticks each.
+priv fn tenths(ticks: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while i + TICKS <= ticks.len() {
+        let s: f64 = 0.0
+        for k in i..i + TICKS { s = s + ticks[k] }
+        out.push(s / TICKS.to_f64())
+        i += TICKS
+    }
+    out
+}
+
+/// Integrated loudness: blocks of 400 ms every 100 ms, those above -70 LUFS, and of these those less than 10 LU below their mean.
+/// `gain` is a factor on the sound.
+pub fn integrated(ticks: [f64], gain: f64) -> Option<f64> {
+    let z = windows(tenths(ticks), 4)
+    let silent = energy(SILENCE) / (gain * gain)
+    let .Some(all) = mean_above(z, silent) else { return .None }
+    let floor = if all * 0.1 > silent { all * 0.1 } else { silent }
+    let .Some(m) = mean_above(z, floor) else { return .None }
+    .Some(lufs(m * gain * gain))
+}
+
+/// The loudest window of `n` ticks.
+pub fn loudest(ticks: [f64], n: u64) -> Option<f64> {
+    let top: f64 = 0.0
+    let sum: f64 = 0.0
+    for i in 0..ticks.len() {
+        // Summed afresh now and then, so that rounding does not build up.
+        if i >= n && i % n == n - 1 {
+            sum = 0.0
+            for k in i + 1 - n..i { sum = sum + ticks[k] }
+        } else if i >= n {
+            sum = sum - ticks[i - n]
+        }
+        sum = sum + ticks[i]
+        if i + 1 >= n && sum > top { top = sum }
+    }
+    // Digital silence is not quite 0, see TINY.
+    if top > 1.0e-20 { .Some(lufs(top / n.to_f64())) } else { .None }
+}
+
+/// Loudness range, Tech 3342: windows of 3 s every 100 ms, those above -70 LUFS, of these those less than 20 LU below their
+/// mean, and then the distance from the 10th to the 95th percentile.
+pub fn range(ticks: [f64]) -> Option<f64> {
+    let z = windows(tenths(ticks), 30)
+    let silent = energy(SILENCE)
+    let .Some(all) = mean_above(z, silent) else { return .None }
+    let floor = if all * 0.01 > silent { all * 0.01 } else { silent }
+    let kept: Vec<u64> = []
+    // Positive floats sort like their bits.
+    for v in z { if v > floor { kept.push(std.f64.to_bits(v)) } }
+    if kept.is_empty() { return .None }
+    kept.sort_u64()
+    let last = (kept.len() - 1).to_f64()
+    let low = std.f64.from_bits(kept[std.f64.round(last * 0.10).to_u64()])
+    let high = std.f64.from_bits(kept[std.f64.round(last * 0.95).to_u64()])
+    .Some(lufs(high) - lufs(low))
+}
+
+/// The answer of a measurement. Missing: the sound is too short or too quiet for that number.
+pub struct Loudness { integrated: Option<f64>, range: Option<f64>, momentary: Option<f64>, short: Option<f64>, peak: Option<f64> }
+
+pub fn loudness(ticks: [f64], peak: f64) -> Loudness {
+    Loudness {
+        integrated: integrated(ticks, 1.0),
+        range: range(ticks),
+        momentary: loudest(ticks, 4 * TICKS),
+        short: loudest(ticks, 30 * TICKS),
+        peak: if peak > 0.0 { .Some(db(peak)) } else { .None },
+    }
+}

@@ -1,0 +1,6 @@
+/// Reads MP4 and MOV files and writes small ones, without decoding anything.
+Package {
+    name: "mp4"
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Env, .Fs, .Scheduler, .Stdio]
+}

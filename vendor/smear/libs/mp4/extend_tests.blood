@@ -1,0 +1,117 @@
+/// New tracks beside old ones.
+namespace mp4
+
+priv fn film(front: bool) -> Vec<u8> needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let packets = pattern(3000)
+    std.sys.Fs.write("packets", packets)?
+    let input = {
+        let fd = std.sys.Fs.open("packets", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        Input.of("packets", fd)?
+    }
+    let t = take_of(0, [(0, 1000), (1000, 500), (1500, 1500)])
+    t.edits.push(Edit { length: 120, start: 0, rate: 0x10000 })
+    write_file([move input], one_track(), [move t], Look { timescale: 1000 }, "front.mp4")?
+    let d = std.sys.Fs.read("front.mp4")?
+    if front { return d }
+    // The same with the headers behind the media data and a box behind them.
+    let fd = std.sys.Fs.open("front.mp4", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = Movie.read(fd)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(d.view_of()[0..m.type_size])
+    let behind = m.moov_at + m.moov_size
+    out.push_bytes(d.view_of()[behind..])
+    let moov = std.bytes.Bytes.new()
+    let tables: Vec<Places> = []
+    put_moved(mut moov, m.head.view_of(), Atom { kind: MOOV, body: m.moov }, 0, false, mut tables)?
+    shift_places(mut moov, tables, m, 0, m.moov_size)?
+    out.push_bytes(moov)
+    put_free(mut out, 100)
+    out.into_vec()
+}
+
+priv fn extra() -> Extra {
+    Extra { handler: tag("sbtl"), entry: boxed("tx3g", [0u8, 0, 0, 0, 0, 0, 0, 1]), name: "Words", tag: "pt-BR", forced: true, samples: [(2, 100), (5, 50)], data: b"\x00\x00\x00\x03abc" }
+}
+
+/// The packets of a track as bytes.
+priv fn content(path: str, track: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = Movie.read(fd)?
+    let out = std.bytes.Bytes.new()
+    let walk = Samples.new(track)
+    while walk.next(m)? is .Some(p) { let _ = std.sys.Fs.read_at(fd, p.pos, p.size, mut out)? }
+    out.into_vec()
+}
+
+priv fn check_film(path: str) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = Movie.read(fd)?
+    assert m.tracks.len() == 3 && !m.incomplete && m.duration == 150
+    assert m.tracks[1].id == 2 && m.tracks[2].id == 3
+    let d = m.head.view_of()
+    assert get32(d, m.header, m.header.len - 4)? == 4
+    assert get32(d, m.tracks[1].track_header, 0)? == 2 && get16(d, m.tracks[1].track_header, 34)? == get16(d, m.tracks[2].track_header, 34)?
+    assert content(path, 0)? == pattern(3000) && content(path, 1)? == extra().data && content(path, 2)? == extra().data
+}
+
+test "a new track in front, behind and in place" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, Blocks.No } {
+        for front in [true, false] {
+            let d = film(front)?
+            std.sys.Fs.write("in.mp4", d)?
+            {
+                let fd = std.sys.Fs.open("in.mp4", .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                let m = Movie.read(fd)?
+                assert add_tracks_wide(fd, Input.of("in.mp4", fd)?, mut m, [extra(), extra()], "out.mp4")?.is_empty()
+            }
+            check_film("out.mp4")?
+            assert add_tracks_in_place("in.mp4", [extra(), extra()])? == front
+            check_film("in.mp4")?
+            // Only the name of the old headers has changed in the old part of the file.
+            let changed = std.sys.Fs.read("in.mp4")?
+            let other: u64 = 0
+            for i in 0..d.len() { if d[i] != changed[i] { other += 1 } }
+            assert other == 4
+        }
+    }
+}
+
+test "headers that a stopped run has left do not count" {
+    provide { std.sys.MemFs } {
+        for front in [true, false] {
+            // The film as it is when the new headers are written and the old ones are still valid.
+            let old = film(front)?
+            std.sys.Fs.write("in.mp4", old)?
+            let other = extra()
+            other.name = "Other"
+            let _ = add_tracks_in_place("in.mp4", [move other])?
+            let stopped = std.sys.Fs.read("in.mp4")?
+            for i in 0..old.len() { std.bytes.set_byte(mut stopped, i, old[i]) }
+            std.sys.Fs.write("in.mp4", stopped)?
+            let _ = add_tracks_in_place("in.mp4", [extra(), extra()])?
+            check_film("in.mp4")?
+        }
+    }
+}
+
+test "nothing is written behind a part without a size" {
+    provide { std.sys.MemFs } {
+        let d = film(true)?
+        // The media data goes to the end of the file.
+        let at = std.bytes.find(d, 0, d.len(), "mdat") - 4
+        std.bytes.set_byte(mut d, at + 2, 0)
+        std.bytes.set_byte(mut d, at + 3, 0)
+        std.sys.Fs.write("in.mp4", d)?
+        let refused = try {
+            let _ = add_tracks_in_place("in.mp4", [extra()])?
+            false
+        } catch { Bad { why } => why.contains("nothing can be written behind"), _ => ? }
+        assert refused
+        assert std.sys.Fs.read("in.mp4")? == d
+    }
+}

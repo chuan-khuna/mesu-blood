@@ -7,8 +7,10 @@ test "the choices for videos are kept beside those of the other tools" {
         std.sys.Fs.make_dir_all("D:\\app")?
         assert load_video_choices(VIDEO_SETTINGS)? == VideoChoices {}
         std.sys.Fs.write(VIDEO_SETTINGS, std.bytes.of_str("retries = 1 # mine\n\n[x_likes]\nlink = \"ada_l\"\n"))?
-        for choice in [VideoChoice.Folder { path: "D:\\clips" }, .Keep { keep: .Sound }, .Quality { quality: 720 }] { remember_video_choice(VIDEO_SETTINGS, choice)? }
-        assert load_video_choices(VIDEO_SETTINGS)? == VideoChoices { folder: "D:\\clips", wish: mesu.hirudin.Wish { keep: .Sound, quality: 720 } }
+        for choice in [VideoChoice.Folder { path: "D:\\clips" }, .Keep { keep: .Sound }, .Most { quality: 720 }, .Sound { sound: .Mp3 { kbits: 320 } }] { remember_video_choice(VIDEO_SETTINGS, choice)? }
+        assert load_video_choices(VIDEO_SETTINGS)? == VideoChoices { folder: "D:\\clips", keep: .Sound, most: 720, sound: .Mp3 { kbits: 320 } }
+        remember_video_choice(VIDEO_SETTINGS, .Sound { sound: .M4a })?
+        assert load_video_choices(VIDEO_SETTINGS)?.sound is .M4a
         assert load_choices(VIDEO_SETTINGS)?.retries == 1 && load_likes_choices(VIDEO_SETTINGS)?.link == "ada_l"
         assert std.sys.Fs.read_text(VIDEO_SETTINGS)?.contains("# mine")
     }
@@ -22,7 +24,7 @@ test "the settings file can replace the client, and a mistake in it is named" {
         assert c.folder == "D:\\app\\clips"
         assert c.client.name == "OTHER" && c.client.number == "7" && c.client.version == mesu.hirudin.Client.usual().version
         assert c.client.device == [mesu.hirudin.Detail { name: "osName", value: "Thing" }]
-        for (text, word) in [("[youtube]\nkeep = \"all\"", "`keep`"), ("[youtube]\nquality = 7", "`quality`"), ("youtube = 1", "`youtube`"), ("[youtube]\nclient = 1", "`client`")] {
+        for (text, word) in [("[youtube]\nkeep = \"all\"", "`keep`"), ("[youtube]\nquality = 7", "`quality`"), ("[youtube]\nsound = \"mp3\"", "`sound`"), ("youtube = 1", "`youtube`"), ("[youtube]\nclient = 1", "`client`")] {
             std.sys.Fs.write(VIDEO_SETTINGS, std.bytes.of_str(text))?
             assert (try load_video_choices(VIDEO_SETTINGS)) is .Err(e) && e.problem.contains(word)
         }

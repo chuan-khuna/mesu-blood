@@ -1,0 +1,87 @@
+/// The metadata item iTunSMPB, which gives the encoder's delay of AAC sound.
+namespace mp4
+
+test "the text of the item is read as hexadecimal numbers" {
+    let real = " 00000000 00000800 00000276 000000000004E98A 00000000 00000000 00000000 00000000"
+    assert read_gapless(real) == .Some(Gapless { delay: 2048, padding: 630, length: 321930 })
+    assert read_gapless("0 a B ffffffffffffffff") == .Some(Gapless { delay: 10, padding: 11, length: std.u64.MAX })
+    for bad in ["", " 0 1 2", "0 1 2 x", "0 1 2 -3", "0 1 2 10000000000000000", "0 1 2 "] { assert read_gapless(bad) is .None }
+}
+
+test "the item is followed as far as its numbers fit the samples" {
+    let x = Gapless { delay: 2048, padding: 512, length: 97440 }
+    assert heard_part(x, .None, false, 100_000) == .Some((2048, 99_488))
+    // Padding or length that does not fit: the delay still counts.
+    assert heard_part(Gapless { delay: 2048, padding: 0, length: 97440 }, .None, false, 100_000) == .Some((2048, 99_488))
+    for length in [0u64, 10, 97_953, std.u64.MAX] {
+        assert heard_part(Gapless { delay: 2048, padding: 512, length }, .None, false, 100_000) == .Some((2048, 100_000))
+    }
+    // A delay that leaves nothing, or is no delay any more.
+    for delay in [100_000u64, 99_999, 20_000, std.u64.MAX] { assert heard_part(Gapless { delay, padding: 0, length: 5 }, .None, false, 100_000) is .None }
+    assert heard_part(Gapless { delay: 20_000, padding: 30_000, length: 50_000 }, .None, false, 100_000) == .Some((20_000, 70_000))
+    // An edit list decides, unless it plays the delay too and the numbers prove each other.
+    assert heard_part(x, .Some((1024, 97_440)), false, 100_000) is .None
+    assert heard_part(x, .Some((0, 100_000)), true, 100_000) is .None
+    assert heard_part(x, .Some((0, 90_000)), false, 100_000) is .None
+    assert heard_part(x, .Some((0, 100_000)), false, 100_000) == .Some((2048, 99_488))
+    assert heard_part(Gapless { delay: 2048, padding: 0, length: 97440 }, .Some((0, 100_000)), false, 100_000) is .None
+}
+
+/// A sound file with six packets of 100 samples and the item.
+priv fn with_item(text: str, picture: bool, move edits: Vec<i64>) -> Vec<u8> {
+    let item = glue([wrap("mean", glue([words([0]), std.bytes.of_str("com.apple.iTunes")])), wrap("name", glue([words([0]), std.bytes.of_str("iTunSMPB")])), wrap("data", glue([words([1, 0]), std.bytes.of_str(text)]))])
+    let user = wrap("udta", wrap("meta", glue([words([0]), wrap("ilst", wrap("----", item))])))
+    let sound = Sample { handler: "soun", entry: "mp4a", sizes: [0, 5, 6], chunks: [0, 1, 28], groups: [0, 1, 1, 6, 1], times: [0, 1, 6, 100], edits }
+    whole(if picture { [trak(sound, 1), trak(Sample {}, 2)] } else { [trak(sound, 1)] }, [move user])
+}
+
+/// From and to of what the first track of a file plays, in its samples, and how many packets it has.
+priv fn played(path: str) -> (i64, i64, u64) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = Movie.read(fd)?
+    let p = plan(m, 0)?
+    (p.parts[0].from, std.num.min(p.parts[0].to, 9999), count(m, 0))
+}
+
+test "cut, audio and join write the item as an edit list, and pack keeps it" {
+    // Six packets of 100 samples: 250 of delay, 300 of sound, 50 of padding.
+    let text = " 00000000 000000FA 00000032 000000000000012C 00000000"
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, Blocks.No } {
+        std.sys.Fs.write("in.m4a", with_item(text, false, []))?
+        assert mp4.tool.run(["audio", "in.m4a", "-o", "a.m4a"]) == 0
+        assert played("a.m4a")? == (250, 550, 6)
+        // The packet with the first sound that is heard, and the one before it for the decoder.
+        assert mp4.tool.run(["cut", "in.m4a", "--from", "0", "--to", "9", "-o", "c.m4a"]) == 0
+        assert played("c.m4a")? == (150, 450, 5)
+        assert mp4.tool.run(["cut", "in.m4a", "--from", "0", "--to", "0.1", "-o", "s.m4a"]) == 0
+        assert played("s.m4a")? == (150, 250, 3)
+        assert mp4.tool.run(["join", "in.m4a", "in.m4a", "-o", "j.m4a"]) == 0
+        assert played("j.m4a")? == (250, 850, 12)
+        assert mp4.tool.run(["pack", "in.m4a", "-o", "p.m4a"]) == 0
+        assert played("p.m4a")? == (-4 * TIME_LIMIT, 9999, 6)
+        let fd = std.sys.Fs.open("p.m4a", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert find_gapless(Movie.read(fd)?) == .Some(Gapless { delay: 250, padding: 50, length: 300 })
+    }
+}
+
+test "the item is left aside where something else decides" {
+    let text = " 00000000 000000FA 00000032 000000000000012C 00000000"
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, Blocks.No } {
+        // An edit list with another start; one that plays everything does not know of the delay.
+        std.sys.Fs.write("in.m4a", with_item(text, false, [0, 1, 400, 100, 0x10000]))?
+        assert mp4.tool.run(["audio", "in.m4a", "-o", "a.m4a"]) == 0
+        assert played("a.m4a")? == (100, 500, 6)
+        std.sys.Fs.write("in.m4a", with_item(text, false, [0, 1, 600, 0, 0x10000]))?
+        assert mp4.tool.run(["audio", "in.m4a", "-o", "a.m4a"]) == 0
+        assert played("a.m4a")? == (250, 550, 6)
+        // A picture beside the sound, and numbers that are not those of this file.
+        std.sys.Fs.write("in.m4a", with_item(text, true, []))?
+        assert mp4.tool.run(["audio", "in.m4a", "-o", "a.m4a"]) == 0
+        assert played("a.m4a")? == (0, 600, 6)
+        std.sys.Fs.write("in.m4a", with_item(" 0 FA 0 FFFFFFFFFFFFFFFF", false, []))?
+        assert mp4.tool.run(["audio", "in.m4a", "-o", "a.m4a"]) == 0
+        assert played("a.m4a")? == (0, 600, 6)
+    }
+}

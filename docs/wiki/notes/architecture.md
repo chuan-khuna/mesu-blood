@@ -7,7 +7,7 @@ How the app fits together, and why. It is one window with four tools: Images, [F
 
 One Blood package, `mesu`, with one namespace. The folders only sort the files, so a move between them needs no
 change in the code. Firecrawl is a package in `vendor/`, the engine of the X tool is one in `src/x/`, and that of the
-YouTube tool is one in `src/hirudin/`.
+YouTube tool is one in `src/hirudin/`, which uses [four packages of smear](sound-to-mp3.md) in `vendor/`.
 
 - `core/run.blood` does a whole run of the image tool. Commands come in on one channel and events go out on another, so it knows
   nothing about the window.
@@ -17,8 +17,8 @@ YouTube tool is one in `src/hirudin/`.
   threads leaves the state as an `Ask`. `State.tool` says which tool is on the screen. The others go on working.
 - `app/gallery.blood` holds the files of a run: those that arrive, the saved and the failed ones. Images, X likes and
   YouTube each have one, and `ui/gallery_view.blood` draws both.
-- `app/window.blood` owns the loop. Each tool has a task for its runs, one task does chores (dialogs, disk), and two make
-  thumbnails.
+- `app/window.blood` owns the loop. Each tool has a task for its runs, one task asks YouTube about a pasted link, one does chores
+  (dialogs, disk), and two make thumbnails.
 
 ## Decisions
 

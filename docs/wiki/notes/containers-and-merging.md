@@ -49,6 +49,7 @@ Positions in the file must be relative to the `moof`. The script stops if they a
 - **MPEG-TS from HLS into MP4**: take the packets apart, turn start codes into lengths, build the tables. Much more work than
   joining. A `.ts` file can be kept as it is at first.
 - **WebM**: another container. It is not needed for quality: YouTube had av1 in mp4 up to 2160p.
-- **MP3, GIF**: need codecs. Blood has none, so this means ffmpeg. Saving the m4a or opus that the site has is faster and better.
+- **MP3**: [the packages of smear](sound-to-mp3.md) make it from AAC. Saving the m4a that the site has is still better.
+- **GIF**: needs a video decoder. smear has some, and nobody tried them here.
 
 Write to a temporary file and rename it, as [every download](resumable-downloads.md) does.

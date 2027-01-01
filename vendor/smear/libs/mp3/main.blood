@@ -1,0 +1,179 @@
+namespace mp3
+
+const USAGE: str = """
+    bbmp3 decode IN.mp3 -o OUT.wav
+
+    bbmp3 encode IN.wav [--bitrate KBITS | --quality N] -o OUT.mp3
+
+    decode writes the sound of an MP3 file (MPEG-1, 2 and 2.5 Layer III) as WAV and prints one line of JSON.
+
+      -o FILE          the WAV to write
+      --format KIND    s16 (default), s24 or f32
+      --threads N      threads (default and maximum: the number of processors)
+      --block N        frames a thread decodes at a time (default 128); the samples do not depend on it
+
+    encode writes MP3 from WAV with one or two channels at 32000, 44100 or 48000 Hz.
+
+      --bitrate KBITS  constant bit rate, 64 (mono), 128 (default), 160, 192, 224, 256 or 320
+      --quality N      variable bit rate, 0 (best) to 9
+    """
+
+priv struct Asked { input: str, output: str, kind: Kind, threads: u64, block: u64, kbits: u64, quality: Option<u64> }
+
+priv fn whole_number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail Bad { why: "$flag needs a whole number, not '$v'" } }
+    if n < lo || n > hi { fail Bad { why: "$flag must be from $lo to $hi" } }
+    n
+}
+
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { Bad } {
+    let q = Asked { input: "", output: "", kind: .S16, threads: width, block: USUAL_BLOCK, kbits: 128, quality: .None }
+    let fixed = false
+    let i: u64 = 1
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if !f.starts_with("-") {
+            if !q.input.is_empty() { fail Bad { why: "more than one input: '${q.input}' and '$f'" } }
+            q.input = move f
+            continue
+        }
+        if i >= a.len() { fail Bad { why: "$f needs a value, or is not an option" } }
+        let v = a[i].clone()
+        i += 1
+        if f == "-o" {
+            q.output = move v
+        } else if f == "--format" {
+            q.kind = if v == "s16" { .S16 } else if v == "s24" { .S24 } else if v == "f32" { .F32 } else { fail Bad { why: "--format is s16, s24 or f32" } }
+        } else if f == "--threads" {
+            let n = whole_number(f, v, 1, 4096)?
+            q.threads = if n < width { n } else { width }
+        } else if f == "--block" {
+            q.block = whole_number(f, v, 1, 1000000000)?
+        } else if f == "--bitrate" {
+            fixed = true
+            q.kbits = whole_number(f, v, 64, 320)?
+            if q.kbits != 64 && q.kbits != 320 && (q.kbits < 128 || q.kbits > 256 || q.kbits % 32 != 0) {
+                fail Bad { why: "--bitrate is 64 (mono), 128, 160, 192, 224, 256 or 320" }
+            }
+        } else if f == "--quality" && a[0] == "encode" {
+            q.quality = .Some(whole_number(f, v, 0, 9)?)
+        } else {
+            fail Bad { why: "unknown option $f" }
+        }
+    }
+    if fixed && q.quality is .Some(_) { fail Bad { why: "choose either --bitrate or --quality" } }
+    if q.input.is_empty() { fail Bad { why: "no input" } }
+    if q.output.is_empty() { fail Bad { why: "no output; it is given with -o" } }
+    q
+}
+
+/// Whether it is a file and not, say, /dev/null.
+priv fn is_plain(a: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    x.kind == .File
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let y = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    x.inode == y.inode && x.dev == y.dev
+}
+
+priv fn write_wav(q: Asked, move x: Index, input: std.os.Fd, output: std.os.Fd) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let all = x.frames.len() * x.first.granules() * 576
+    let total = if all > x.skip + x.drop { all - x.skip - x.drop } else { 0 }
+    let channels = x.channels
+    let rate = x.first.rate()
+    let head = wav_header(q.kind, channels, rate, total * channels * q.kind.bytes())
+    std.sys.Fs.write_all(output, head)?
+    let j = Job { x: move x, block: q.block, kind: q.kind, channels, out_at: head.len(), total }
+    let t = Tools.new()
+    let workers: Vec<Worker> = []
+    let blocks = j.x.frames.len() / q.block + 1
+    for _ in 0..std.num.min(q.threads, blocks) { workers.push(Worker.new()) }
+    let lost = unpack(j, t, input, output, mut workers)?
+    let size = total * channels * q.kind.bytes()
+    if size % 2 == 1 { let _ = std.sys.Fs.write_at(output, head.len() + size, b"\x00")? }
+    "{\"rate\":$rate,\"channels\":$channels,\"samples\":$total,\"frames\":${j.x.frames.len()},\"skipped_start\":${j.x.skip},\"skipped_end\":${j.x.drop},\"lost_granules\":$lost,\"junk_bytes\":${j.x.junk}}\n"
+}
+
+priv fn write_mp3(q: Asked, s: Sound, input: std.os.Fd, output: std.os.Fd) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let row: u64 = if s.rate == 44100 { 0 } else if s.rate == 48000 { 1 } else { 2 }
+    let p = Press.new(row, s.channels, q.kbits)
+    p.quality = q.quality
+    let frames = p.frames(s.frames)
+    let writers: Vec<Writer> = []
+    for _ in 0..std.num.min(q.threads, frames / PIECE + 1) { writers.push(Writer.new()) }
+    let (bytes, over) = press(p, s, input, output, mut writers)?
+    let kbits = if q.quality is .Some(_) { ((bytes - p.head.len) * s.rate + frames * 72000) / (frames * 144000) } else { q.kbits }
+    let db = ""
+    std.text.push_f64(mut db, over, 1u8)
+    "{\"rate\":${s.rate},\"channels\":${s.channels},\"samples\":${s.frames},\"kbits\":$kbits,\"frames\":${frames},\"bytes\":$bytes,\"noise_over_masks_db\":$db}\n"
+}
+
+/// What the input was found to be.
+priv enum Found { Mp3 { x: Index }, Wav { s: Sound } }
+
+priv fn work(q: Asked, encode: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    if same_file(q.input, q.output) { fail Bad { why: "the input and -o are the same file" } }
+    let input = std.sys.Fs.open(q.input, .Read)?
+    // An input of the wrong kind must not cost an output that is there already.
+    let found: Result<Found, Bad> = try {
+        if encode {
+            let s = read_wav(input)?
+            if q.kbits == 64 && s.channels != 1 { fail Bad { why: "--bitrate 64 requires mono sound" } }
+            .Ok(.Wav(s))
+        } else { .Ok(.Mp3(find_frames(input)?)) }
+    } catch {
+        Bad { why } => .Err(Bad { why })
+        std.sys.IoError { .. } => .Err(Bad { why: "cannot read ${q.input}" })
+    }
+    let what = match move found {
+        .Ok(x) => move x
+        .Err(e) => {
+            std.sys.Fs.close(move input) ?? ()
+            fail e
+        }
+    }
+    let output = std.sys.Fs.open(q.output, .ReadWriteCreateTrunc) catch {
+        e => {
+            std.sys.Fs.close(move input) ?? ()
+            fail e
+        }
+    }
+    let done: Result<str, Bad> = try {
+        match move what {
+            .Mp3(x) => .Ok(write_wav(q, move x, input, output)?)
+            .Wav(s) => .Ok(write_mp3(q, s, input, output)?)
+        }
+    } catch {
+        Bad { why } => .Err(Bad { why })
+        std.sys.IoError { .. } => .Err(Bad { why: "cannot read ${q.input} or write ${q.output}" })
+    }
+    std.sys.Fs.close(move input) ?? ()
+    std.sys.Fs.close(move output) ?? ()
+    if done.is_err() && is_plain(q.output) { std.sys.Fs.remove(q.output) ?? () }
+    std.sys.Stdio.write_out(done?)?
+}
+
+/// Runs one command with up to `width` threads; the answer is the exit status.
+pub fn run(a: Vec<str>, width: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if a.is_empty() || (a[0] != "decode" && a[0] != "encode") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        work(read_flags(a, width)?, a[0] == "encode")?
+        0
+    } catch {
+        Bad { why } => {
+            std.sys.Stdio.eprintln("bbmp3: $why")
+            1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bbmp3: cannot read or write $path")
+            1
+        }
+    }
+}

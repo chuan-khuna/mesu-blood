@@ -1,0 +1,71 @@
+/// The step from real AAC to MP3. The sound comes from smear's own AAC maker, cut into fragments as YouTube does it.
+namespace mesu.hirudin
+
+/// More than one piece for the makers, and no whole number of frames.
+priv const SAMPLES: u64 = 400_001
+priv const MP3_NAME: str = "D:/videos/A day at sea (192k) [aaaaaaaaaaa].mp3"
+
+priv layer SoundMachine = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Env.Empty, std.sys.Stdio.Null, std.tasks.PoolTasks }
+
+/// A tone in each channel, as 16-bit sound.
+priv fn tones(rate: u64, channels: u64) -> Vec<u8> {
+    let out = mp3.wav_header(.S16, channels, rate, SAMPLES * channels * 2)
+    for i in 0..SAMPLES {
+        for c in 0..channels { out.push_u16_le((9000.0 * std.f64.sin(i.to_f64() * (0.03 + 0.05 * c.to_f64()))).to_i32().to_u16()) }
+    }
+    out
+}
+
+/// The tones as a file of YouTube.
+priv fn sound_of_youtube(rate: u64, channels: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, mp4.Bad } {
+    std.sys.Fs.write("in.wav", tones(rate, channels))?
+    assert aac.run(["encode", "in.wav", "--bitrate", "128k", "-o", "in.m4a"]) == 0
+    let file = std.sys.Fs.open("in.m4a", .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    let movie = mp4.Movie.read(file)?
+    let input = mp4.Input.of("in.m4a", file)?
+    let walk = mp4.Samples.new(0)
+    let packets: Vec<mp4.Packet> = []
+    while walk.next(movie)? is .Some(p) { packets.push(p) }
+    let out = mp4.init_segment(movie, [mp4.Take { track: 0, packets: [] }], mp4.Look { timescale: 1000 })?.into_vec()
+    let n: u64 = 0
+    while n * 100 < packets.len() {
+        let part = packets[n * 100..std.num.min((n + 1) * 100, packets.len())].to_vec()
+        let _ = mp4.write_segment(input, movie, [mp4.Take { track: 0, packets: part }], n + 1, "part.m4s")?
+        out.append_move(std.sys.Fs.read("part.m4s")?)
+        n += 1
+    }
+    out
+}
+
+priv fn site_with(move sound: Vec<u8>) -> mesu.hirudin.sim.Site {
+    mesu.hirudin.sim.Site { videos: [mesu.hirudin.sim.Video { id: ID, files: [mesu.hirudin.sim.sound(140, move sound)] }, video(KNOWN_VIDEO)] }
+}
+
+test "sound becomes an MP3 file with its whole length, and nothing else stays" {
+    for (rate, channels) in [(44100u64, 2u64), (48000, 1)] {
+        provide { SoundMachine } {
+            let data = sound_of_youtube(rate, channels)?
+            provide { mesu.hirudin.sim.Web(site_with(data)) } {
+                assert is_saved(ending(job(Wish { keep: .Sound, sound: .Mp3 { kbits: 192 } })), MP3_NAME)
+                assert names()? == ["A day at sea (192k) [aaaaaaaaaaa].mp3"]
+                // The header of the file tells how many samples are padding, and the decoder leaves them out.
+                assert mp3.run(["decode", MP3_NAME, "-o", "out.wav"], 2) == 0
+                let back = std.sys.Fs.read("out.wav")?
+                let first = tones(rate, channels)
+                // The sound of AAC begins with a part that is padding too, and the file of YouTube does not say so.
+                assert back.len() >= first.len() && back.len() < first.len() + 4096 * channels * 2
+                let wanted = 192_000 / 8 * (back.len() / 2 / channels) / rate
+                let size = std.sys.Fs.stat(MP3_NAME)?.len
+                assert size >= wanted && size < wanted + 4096
+            }
+        }
+    }
+}
+
+test "sound that cannot become an MP3 file is a problem of this video, and is not tried from the disk again" {
+    provide { Machine, mesu.hirudin.sim.Web(site()) } {
+        assert ending(job(Wish { keep: .Sound, sound: .Mp3 { kbits: 192 } })) is .Failed { trouble: .OnlyThisVideo { lacks } } && lacks.contains("MP3")
+        assert names()?.is_empty()
+    }
+}

@@ -25,10 +25,19 @@ An item in the queue has exactly one state, and each holds only what it needs:
 
 ## In Mesu
 
-`app/videos.blood` keeps the list, and [Hirudin](hirudin.md) saves one video at a time. The field takes several links with spaces between
-them, and new ones can be added during a run. A link that is none stays in the field.
+The person wants another order than cobalt's: paste a link, see what the video has, choose, and only then click **Download**. So the
+link does not start anything but a look.
 
-- **Stop** ends the run, puts its video back in front, and keeps the list. **Continue** is the same button as Start.
+- **The field is one value, `VideoLook`**: nothing, asking, known, failed, or several. The look starts as soon as the link is complete. An answer
+  for a link that is no longer in the field is dropped.
+- **The choices are only those that the video has**, each with the size of its file. When a choice is impossible, the line says why, and
+  **Download** is off.
+- **Several links** get one choice for all, and nobody asks about each of them.
+- **Download** moves the videos to the list and empties the field for the next link, also during a run.
+
+`app/videos.blood` keeps the list, and [Hirudin](hirudin.md) saves one video at a time.
+
+- **Stop** ends the run, puts its video back in front, and keeps the list. **Continue** goes on.
 - **Retry** puts the failed videos behind the others.
 - There is one bar for the whole video, counted in bytes, and no list of steps.
-- The list is not in a file. After a new start of the program the person pastes the link again, and the `.part` files go on.
+- The list is not in a file. After a new start of the program the person pastes the link again and makes the same choices, and the `.part` files go on.

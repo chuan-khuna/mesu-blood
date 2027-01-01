@@ -21,12 +21,18 @@ priv layer PageEngine.Script: PageEngine needs { std.sys.Fs, std.sys.Clock, std.
 }
 
 /// The real run of the YouTube tool, against a made-up YouTube with one video.
-priv layer VideoEngine.Script: VideoEngine needs { std.sys.Fs, std.sys.Clock } {
-    fn run(job: mesu.hirudin.Job, stop: std.sync.Channel<()>, events: std.sync.Channel<mesu.hirudin.Event>) {
-        let files: Vec<mesu.hirudin.sim.File> = [mesu.hirudin.sim.picture(137, 1080, mesu.hirudin.sim.Film { is_video: true, fragments: [5, 5] }.file()), mesu.hirudin.sim.sound(140, mesu.hirudin.sim.Film { is_video: false, fragments: [9, 9] }.file())]
-        let site = mesu.hirudin.sim.Site { videos: [mesu.hirudin.sim.Video { id: "aaaaaaaaaaa", files }] }
-        provide { mesu.hirudin.sim.Web(site) } { mesu.hirudin.run(job, stop, events) }
+priv layer VideoEngine.Script: VideoEngine needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn look(link: mesu.hirudin.Link, client: mesu.hirudin.Client, stop: std.sync.Channel<()>) -> mesu.hirudin.Looked {
+        provide { mesu.hirudin.sim.Web(one_video()) } { mesu.hirudin.look(link, client, stop) }
     }
+    fn run(job: mesu.hirudin.Job, stop: std.sync.Channel<()>, events: std.sync.Channel<mesu.hirudin.Event>) {
+        provide { mesu.hirudin.sim.Web(one_video()) } { mesu.hirudin.run(job, stop, events) }
+    }
+}
+
+priv fn one_video() -> mesu.hirudin.sim.Site {
+    let files: Vec<mesu.hirudin.sim.File> = [mesu.hirudin.sim.picture(137, 1080, mesu.hirudin.sim.Film { is_video: true, fragments: [5, 5] }.file()), mesu.hirudin.sim.sound(140, mesu.hirudin.sim.Film { is_video: false, fragments: [9, 9] }.file())]
+    mesu.hirudin.sim.Site { videos: [mesu.hirudin.sim.Video { id: "aaaaaaaaaaa", files }] }
 }
 
 /// The real run of the X tool, against a made-up X that has lost one of its photos.
@@ -270,7 +276,7 @@ test "a person chooses a login and a folder, saves the likes of X, opens a photo
     assert said == ["open \\pic0.jpg"]
 }
 
-test "a person chooses a folder, saves a video of two links, opens it and closes" {
+test "a person chooses a folder, looks at a video, saves it, opens it and closes" {
     let log = std.sync.Channel.new<str>(0)
     defer std.sync.Channel.release(move log)
     provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
@@ -289,19 +295,25 @@ test "a person chooses a folder, saves a video of two links, opens it and closes
                         let input = match stage {
                             0 => press(mut r, "YouTube")
                             1 => press(mut r, "Choose folder")
-                            2 => if !l.choices.folder.is_empty() { type_at(video_links_id(), "youtu.be/bbbbbbbbbbb youtu.be/aaaaaaaaaaa") } else { [] }
-                            3 => if l.links.ends_with("youtu.be/aaaaaaaaaaa") { press(mut r, "Start") } else { [] }
-                            4 => if !l.phase.is_active() && l.files.done() == 2 { reason = l.files.failed[0].reason.clone(); press(mut r, "Open A day at sea (1080p) [aaaaaaaaaaa].mp4, by Ada") } else { [] }
-                            5 => if s.notice.is_some() { [event(ui.engine.EV_QUIT)] } else { [] }
+                            2 => if !l.choices.folder.is_empty() { type_at(video_links_id(), "youtu.be/bbbbbbbbbbb") } else { [] }
+                            3 => if l.look is .Failed { problem, .. } { reason = problem.clone(); type_at(video_links_id(), " youtu.be/aaaaaaaaaaa") } else { [] }
+                            4 => if l.look is .Several { .. } { press(mut r, "Download") } else { [] }
+                            5 => if !l.phase.is_active() && l.files.done() == 2 { type_at(video_links_id(), "youtu.be/aaaaaaaaaaa") } else { [] }
+                            6 => press(mut r, "WITHOUT SOUND")
+                            7 => press(mut r, "Download")
+                            8 => if !l.phase.is_active() && l.files.done() == 3 { press(mut r, "Open A day at sea (1080p) [aaaaaaaaaaa].mp4, by Ada") } else { [] }
+                            9 => if s.notice.is_some() { [event(ui.engine.EV_QUIT)] } else { [] }
                             _ => []
                         }
                         if !input.is_empty() { stage += 1 }
                         input
                     }
-                    assert stage == 6
+                    assert stage == 10
                     assert reason.contains("Video unavailable")
                     let files = std.sys.Fs.list("D:\\clips")?
-                    assert files.len() == 1 && files[0].name == "A day at sea (1080p) [aaaaaaaaaaa].mp4"
+                    let names = [f.name.clone() for f in files]
+                    names.sort()
+                    assert names == ["A day at sea (1080p) [aaaaaaaaaaa].mp4", "A day at sea (1080p, no sound) [aaaaaaaaaaa].mp4"]
                     assert load_video_choices(settings_beside(PROGRAM))?.folder == "D:\\clips"
                 }
             }

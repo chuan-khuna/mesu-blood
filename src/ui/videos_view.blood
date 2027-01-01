@@ -13,6 +13,10 @@ pub fn video_quality_id(quality: u64) -> ui.Id {
 priv const VIDEO_QUALITIES: [u64; 6] = [360, 480, 720, 1080, 1440, 2160]
 priv const KEEPS: [(str, str, mesu.hirudin.Keep); 3] = [("everything", "Video", .Everything), ("sound", "Only sound", .Sound), ("picture", "Without sound", .Picture)]
 
+priv const SOUNDS: [(str, mesu.hirudin.SoundFile); 4] = [("M4A", .M4a), ("MP3 128", .Mp3 { kbits: 128 }), ("MP3 192", .Mp3 { kbits: 192 }), ("MP3 320", .Mp3 { kbits: 320 })]
+/// The button beside the bar.
+priv const STOP_W: f32 = 58.0
+
 priv const VIDEO_FILES: GalleryWords = GalleryWords {
     coming: "Videos appear here as soon as they are saved."
     none_saved: "Videos that you save appear here."
@@ -27,31 +31,68 @@ priv fn draw_videos(s: State, p: Palette, mut v: ui.View<Msg>) {
     draw_gallery(s.videos.files, p, mut v, VIDEO_FILES, s.videos.phase.is_active(), !s.is_closing, .Videos(.RetryAsked))
 }
 
-/// The links, the buttons and the choices. All of it works during a run too, for the videos that come after.
+/// The links, and the choices for what they name. All of it works during a run too, for the videos that come after.
 priv fn draw_videos_setup(s: State, p: Palette, mut v: ui.View<Msg>) {
     let l: view Videos = s.videos
-    let is_active = l.phase.is_active()
     let area = v.style(ui.Style { pad: ui.Insets.xy(MARGIN, 10.0) })
     v.col("setup", ui.Box { style: area, gap: 10.0 }) { mut v =>
         v.row("go", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             let spec = field_spec(mut v, p, 0.0, l.links, l.link_problem.is_some())
             spec.w = .Fill
-            v.field("links", "Links to YouTube videos, with a space between them", l.links, spec) { move text => .Videos(.LinksEdited { text }) }
-            v.on_key(.Enter, ui.Mods {}, .Videos(.StartAsked))
-            let label = if is_active { "Add" } else if !l.waiting.is_empty() && l.links.is_empty() { "Continue" } else { "Start" }
-            button(mut v, p, "start", label, .Primary, !s.is_closing, .Videos(.StartAsked))
-            if is_active { button(mut v, p, "stop", "Stop", .Plain, !(l.phase is .Stopping), .Videos(.StopAsked)) }
-            else if !l.waiting.is_empty() { button(mut v, p, "clear", "Clear list", .Quiet, true, .Videos(.ClearAsked)) }
+            v.field("links", "Link to a YouTube video, or several with a space between them", l.links, spec) { move text => .Videos(.LinksEdited { text }) }
+            v.on_key(.Enter, ui.Mods {}, .Videos(.EnterPressed))
+            button(mut v, p, "find", "Find", .Plain, !s.is_closing && (l.look is .Nothing | .Known { .. } | .Failed { .. }), .Videos(.FindAsked))
         }
         if l.link_problem is .Some(problem) { draw_problem(p, mut v, "link_problem", problem) }
-        v.row("keep", ui.Box { gap: 20.0, align: .Center }) { mut v =>
-            side_word(mut v, p, "keep")
-            for (key, label, keep) in KEEPS { choice(mut v, p, key, label, .Setting, l.choices.wish.keep == keep, .Videos(.Chosen(.Keep { keep }))) }
-            line(mut v, "meaning", wish_words(l.choices.wish), 13.0, TEXT, p.muted)
-        }
+        if !(l.look is .Nothing) { draw_look(s, p, mut v) }
         draw_path(p, mut v, "folder", "save to", l.next_folder(), p.text, "Choose folder", .Videos(.FolderAsked))
         draw_notice(s, p, mut v)
     }
+}
+
+/// What the field holds, and the choices for it.
+priv fn draw_look(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let l: view Videos = s.videos
+    let has_choices = l.look is .Known { .. } | .Several { .. }
+    v.row("look", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            line(mut v, "title", look_title(l), 15.0, STRONG, if has_choices { p.text } else { p.muted })
+            v.describe_live_polite()
+            if l.look is .Failed { problem, .. } { draw_problem(p, mut v, "problem", problem) } else { line(mut v, "detail", look_detail(l), 13.0, TEXT, p.muted) }
+        }
+        if has_choices { button(mut v, p, "download", "Download", .Primary, !s.is_closing && l.can_download(), .Videos(.DownloadAsked)) }
+    }
+    if !has_choices { return }
+    v.row("keep", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        side_word(mut v, p, "keep")
+        for (key, label, keep) in KEEPS { choice(mut v, p, key, label, .Setting, l.choices.keep == keep, .Videos(.Chosen(.Keep { keep }))) }
+    }
+    v.row("form", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        if l.choices.keep is .Sound {
+            side_word(mut v, p, "format")
+            segments(mut v, p, "choices") { mut v =>
+                for i in 0..SOUNDS.len() { segment(mut v, p, i, SOUNDS[i].0, l.choices.sound == SOUNDS[i].1, .Videos(.Chosen(.Sound { sound: SOUNDS[i].1 }))) }
+            }
+        } else if l.look is .Known { info } {
+            side_word(mut v, p, "picture")
+            segments(mut v, p, "choices") { mut v =>
+                for i in 0..info.pictures.len() { segment(mut v, p, i, "${info.pictures[i].quality}p", l.picked == info.pictures[i].quality, .Videos(.Picked { quality: info.pictures[i].quality })) }
+            }
+        } else {
+            side_word(mut v, p, "at most")
+            segments(mut v, p, "choices") { mut v => draw_most(l, p, mut v) }
+        }
+    }
+    v.row("result", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+        side_word(mut v, p, "file")
+        let gap = l.gap()
+        line(mut v, "words", if gap is .Some(words) { words.clone() } else { file_words(l) }, 13.0, TEXT, if gap.is_some() { p.danger } else { p.text })
+    }
+}
+
+/// The largest picture for links that nobody asked about.
+priv fn draw_most(l: Videos, p: Palette, mut v: ui.View<Msg>) {
+    for i in 0..VIDEO_QUALITIES.len() { segment(mut v, p, i, "${VIDEO_QUALITIES[i]}p", l.choices.most == VIDEO_QUALITIES[i], .Videos(.Chosen(.Most { quality: VIDEO_QUALITIES[i] }))) }
 }
 
 /// How the run goes: a title, totals, and a bar for the video that loads now.
@@ -71,8 +112,16 @@ priv fn draw_videos_run(s: State, p: Palette, mut v: ui.View<Msg>) {
             draw_total(p, mut v, "failed", "failed", l.files.failed.len(), if l.files.failed.is_empty() { p.text } else { p.danger })
         }
         if l.phase.is_active() {
-            bar(mut v, p, "bar", l.part(), ui.Size { w, h: 14.0 }, s.scale)
-            v.describe_range(l.part() * 100.0, 0.0, 100.0)
+            v.row("going", ui.Box { gap: 20.0, align: .Center }) { mut v =>
+                bar(mut v, p, "bar", l.part(), ui.Size { w: std.num.max(w - STOP_W - 20.0, 1.0), h: 14.0 }, s.scale)
+                v.describe_range(l.part() * 100.0, 0.0, 100.0)
+                button(mut v, p, "stop", "Stop", .Plain, !(l.phase is .Stopping), .Videos(.StopAsked))
+            }
+        } else if !l.waiting.is_empty() {
+            v.row("list", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                button(mut v, p, "continue", "Continue", .Primary, !s.is_closing, .Videos(.ContinueAsked))
+                button(mut v, p, "clear", "Clear list", .Quiet, true, .Videos(.ClearAsked))
+            }
         }
     }
 }
@@ -83,15 +132,12 @@ priv fn videos_color(l: Videos, p: Palette) -> ui.Color {
 
 /// The settings of this tool. Each choice counts at once.
 priv fn draw_videos_settings(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let quality = s.videos.choices.wish.quality
     dialog(s, p, mut v, "YOUTUBE SETTINGS") { mut v =>
-        setting(p, mut v, "quality", "Largest picture", "Default: 1080p") { mut v =>
-            segments(mut v, p, "choices") { mut v =>
-                for i in 0..VIDEO_QUALITIES.len() { segment(mut v, p, i, "${VIDEO_QUALITIES[i]}p", quality == VIDEO_QUALITIES[i], .Videos(.Chosen(.Quality { quality: VIDEO_QUALITIES[i] }))) }
-            }
+        setting(p, mut v, "quality", "Usual picture", "Default: 1080p") { mut v =>
+            segments(mut v, p, "choices") { mut v => draw_most(s.videos, p, mut v) }
         }
         let plain = ink(mut v, 12.0, TEXT, p.muted)
-        v.text_box("format", "Up to 1080p the file is in H.264, which plays everywhere. Above that YouTube has only AV1, which not every player can show.", .Fill, .Hug, plain)
+        v.text_box("format", "Mesu offers this size first, and you can choose another one for each video. Up to 1080p it prefers H.264, which plays everywhere. Above that YouTube has only AV1, which not every player can show.", .Fill, .Hug, plain)
         line(mut v, "when", "Changes are saved at once and count from the next link.", 12.0, TEXT, p.muted)
     }
 }

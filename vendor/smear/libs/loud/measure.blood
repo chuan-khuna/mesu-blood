@@ -1,0 +1,280 @@
+/// Measuring on all cores.
+///
+/// The sound is cut into blocks at places that depend only on its format. A block is eight stretches, which are filtered
+/// side by side. Every stretch starts 300 ms early with empty filters, so that what came before no longer matters.
+/// The answer is therefore the same for any number of threads.
+namespace loud
+
+/// Hops of 100 ms that the filters run before a stretch counts. The slowest part fades by 2080 dB per second, so
+/// what is missing is more than 600 dB below the sound before.
+pub const EARLY: u64 = 3
+/// Hops in a stretch, at most and at least.
+const LONGEST: u64 = 30
+const SHORTEST: u64 = 5
+/// Bytes in a block that long stretches may not exceed.
+const BLOCK_BYTES: u64 = 16777216
+/// Samples of one channel that are looked at together for the true peak.
+const PART: u64 = 4096
+/// Added to every sample so that the filters never work on denormal numbers, which are slow. It is 600 dB below full scale.
+const TINY: f64 = 1.0e-30
+
+pub struct Plan { f: Format, w: Vec<f64>, c: Curve, b: Between, hop: u64, stretch: u64 }
+
+pub fn Plan.new(f: Format) -> Plan {
+    let hop = f.rate / 10
+    let n = BLOCK_BYTES / (LANES * hop * f.frame())
+    let hops = if n > LONGEST { LONGEST } else if n < SHORTEST { SHORTEST } else { n }
+    Plan { f, w: weights(f), c: curve(f.rate), b: between(f.rate), hop, stretch: hops * hop }
+}
+
+/// Frames in a block, and frames needed before and after it.
+pub fn Plan.block(p: Plan) -> u64 { LANES * p.stretch }
+pub fn Plan.lead(p: Plan) -> u64 { EARLY * p.hop }
+
+/// Frames `base` and following, as they are in the file. There is nothing after the last one.
+pub struct Part { bytes: [u8], base: u64, end: u64 }
+
+pub fn part(f: Format, bytes: [u8], base: u64) -> Part { Part { bytes, base, end: base + bytes.len() / f.frame() } }
+
+/// The energy of every 10 ms, over all channels, and the highest point.
+pub struct Sound { ticks: Vec<f64>, peak: f64 }
+
+/// What one thread needs.
+pub struct Worker {
+    raw: std.bytes.Bytes,
+    made: std.bytes.Bytes,
+    lanes: Vec<f64>,
+    line: Vec<f32>,
+    curves: Curves,
+    blocks: Vec<u64>,
+    ticks: Vec<Vec<f64>>,
+    lowest: f32,
+    fault: Option<str>,
+}
+
+pub fn Worker.new(p: Plan) -> Worker {
+    Worker {
+        raw: std.bytes.Bytes.new(),
+        made: std.bytes.Bytes.new(),
+        lanes: Vec.filled(p.hop * LANES, 0.0),
+        line: Vec.filled(PART + MARGIN, 0.0),
+        curves: Curves.new(),
+        blocks: [],
+        ticks: [],
+        lowest: 1.0,
+        fault: .None,
+    }
+}
+
+/// Puts samples of one channel into stream `lane` of the eight.
+priv fn fill_lane(f: Format, b: [u8], lane: u64, mut out: [f64]) {
+    match f.kind {
+        .S16 => fill_kind(.S16, f.frame(), b, lane, mut out)
+        .S24 => fill_kind(.S24, f.frame(), b, lane, mut out)
+        .S32 => fill_kind(.S32, f.frame(), b, lane, mut out)
+        .F32 => fill_kind(.F32, f.frame(), b, lane, mut out)
+    }
+}
+
+@inline(always)
+priv fn fill_kind(kind: Kind, step: u64, b: [u8], lane: u64, mut out: [f64]) {
+    let n = out.len() / LANES
+    for i in 0..n { out[i * LANES + lane] = sample(kind, b, i * step).to_f64() + TINY }
+}
+
+/// Fills `line` with one channel from frame `from` minus `BEFORE` on; where there is no sound it is 0.
+pub fn fill_line(f: Format, s: Part, ch: u64, from: u64, mut line: [f32]) {
+    let gap = if from < BEFORE { BEFORE - from } else { 0 }
+    let first = from + gap - BEFORE
+    let there = if first < s.end { s.end - first } else { 0 }
+    let n = if there < line.len() - gap { there } else { line.len() - gap }
+    for i in 0..gap { line[i] = 0.0 }
+    if n > 0 {
+        let at = (first - s.base) * f.frame() + ch * f.kind.bytes()
+        take_channel(f, s.bytes[at..], mut line[gap..gap + n])
+    }
+    for i in gap + n..line.len() { line[i] = 0.0 }
+}
+
+/// Raises `top`, which holds the bits of a positive f32; those sort like the numbers.
+priv fn raise(top: std.sync.Atomic<u32>, v: f32) {
+    let bits = std.f32.to_bits(v)
+    let seen = top.load(.Relaxed)
+    while bits > seen {
+        let (now, done) = top.compare_exchange(seen, bits, .Relaxed, .Relaxed)
+        if done { return }
+        seen = now
+    }
+}
+
+/// Measures the block that starts at frame `start` and returns the energies of its complete hops. `s` holds the block, the
+/// 300 ms before it and `AFTER` frames after it, as far as they exist.
+pub fn measure_block(p: Plan, s: Part, start: u64, mut lanes: Vec<f64>, mut line: Vec<f32>, top: std.sync.Atomic<u32>) -> Vec<f64> {
+    let f = p.f
+    let stop = if s.end - start < p.block() { s.end } else { start + p.block() }
+    let full = (stop - start) / p.hop
+    let per = p.stretch / p.hop
+    let ticks: Vec<f64> = Vec.filled(full * TICKS, 0.0)
+    for ch in 0..f.channels {
+        if p.w[ch] == 0.0 { continue }
+        let m = Memory.empty()
+        let scale = p.w[ch] * TICKS.to_f64() / p.hop.to_f64()
+        for h in 0..EARLY + per {
+            // The first stretch is the last to end.
+            if h >= EARLY + full { break }
+            for lane in 0..LANES {
+                let at = start + lane * p.stretch + h * p.hop
+                let n: u64 = 0
+                if at >= p.lead() && at - p.lead() < s.end {
+                    let from = at - p.lead()
+                    n = if s.end - from < p.hop { s.end - from } else { p.hop }
+                    fill_lane(f, s.bytes[(from - s.base) * f.frame() + ch * f.kind.bytes()..], lane, mut lanes.items.slice_mut(0, n * LANES))
+                }
+                for i in n..p.hop { lanes[i * LANES + lane] = TINY }
+            }
+            for t in 0..TICKS {
+                let e = filter(p.c, lanes[p.hop * t / TICKS * LANES..p.hop * (t + 1) / TICKS * LANES], mut m)
+                if h < EARLY { continue }
+                for lane in 0..LANES {
+                    let i = lane * per + h - EARLY
+                    if i < full { ticks[i * TICKS + t] += e[lane] * scale }
+                }
+            }
+        }
+    }
+    let best = std.f32.from_bits(top.load(.Relaxed))
+    let at = start
+    while at < stop {
+        let n = if stop - at < PART { stop - at } else { PART }
+        for ch in 0..f.channels {
+            fill_line(f, s, ch, at, mut line)
+            best = highest_point(p.b, line, n, best)
+        }
+        at += n
+    }
+    raise(top, best)
+    ticks
+}
+
+/// Puts the energies of all blocks in their order.
+pub fn gather(mut workers: Vec<Worker>, blocks: u64, mut ticks: Vec<f64>) {
+    let place: Vec<(u64, u64)> = Vec.filled(blocks, (0, 0))
+    for i in 0..workers.len() {
+        for j in 0..workers[i].blocks.len() { place[workers[i].blocks[j]] = (i, j) }
+    }
+    for at in place { for e in workers[at.0].ticks[at.1] { ticks.push(e) } }
+    for w in mut workers {
+        w.blocks.clear()
+        w.ticks.clear()
+    }
+}
+
+pub fn first_fault(workers: Vec<Worker>) fails { Bad } {
+    for w in workers { if w.fault is .Some(why) { fail Bad { why: why.clone() } } }
+}
+
+pub fn make_workers(p: Plan, threads: u64) -> Vec<Worker> {
+    let out: Vec<Worker> = []
+    for _ in 0..threads { out.push(Worker.new(p)) }
+    out
+}
+
+/// Blocks needed for `frames` frames.
+pub fn blocks_in(p: Plan, frames: u64) -> u64 { frames / p.block() + if frames % p.block() == 0 { 0 } else { 1 } }
+
+/// Reads frames `from` to `to` of the sound at `data_at`.
+pub fn read_frames(f: Format, fd: std.os.Fd, data_at: u64, from: u64, to: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let len = (to - from) * f.frame()
+    read_piece(fd, data_at + from * f.frame(), len, mut into) catch { std.sys.IoError { .. } => return false }
+    into.len() == len
+}
+
+pub const LOST: str = "cannot read the sound"
+
+/// Reads and measures block `k`; false when that failed.
+priv fn file_block(p: Plan, fd: std.os.Fd, data_at: u64, frames: u64, k: u64, top: std.sync.Atomic<u32>, mut w: Worker) -> bool needs { std.sys.Fs } {
+    let start = k * p.block()
+    let from = if start < p.lead() { 0 } else { start - p.lead() }
+    let to = if frames - start < p.block() + AFTER { frames } else { start + p.block() + AFTER }
+    if !read_frames(p.f, fd, data_at, from, to, mut w.raw) {
+        w.fault = .Some(LOST.clone())
+        return false
+    }
+    let ticks = measure_block(p, part(p.f, w.raw.view_of(), from), start, mut w.lanes, mut w.line, top)
+    w.blocks.push(k)
+    w.ticks.push(move ticks)
+    true
+}
+
+/// Floating-point samples can hold any number. 180 dB over full scale is no sound, and sums of such samples overflow.
+const HIGHEST: f64 = 1.0e9
+
+priv fn believable(move ticks: Vec<f64>, peak: f64) -> Sound fails { Bad } {
+    let fine = peak <= HIGHEST
+    for e in ticks { if !(e <= HIGHEST * HIGHEST * 16.0) { fine = false } }
+    if !fine { fail Bad { why: "samples go beyond 180 dB over full scale; this is probably no sound in 32 bit floating point" } }
+    Sound { ticks, peak }
+}
+
+/// Measures the sound of an open file.
+pub fn measure_file(p: Plan, fd: std.os.Fd, data_at: u64, frames: u64, mut workers: Vec<Worker>) -> Sound
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Bad }
+{
+    let blocks = blocks_in(p, frames)
+    let next = std.sync.Atomic.new(0u64)
+    let top = std.sync.Atomic.new(0u32)
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, w =>
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= blocks { break }
+            if !file_block(p, fd, data_at, frames, k, top, mut w[0]) { break }
+        }
+    }
+    first_fault(workers)?
+    let ticks: Vec<f64> = []
+    gather(mut workers, blocks, mut ticks)
+    believable(move ticks, std.f32.from_bits(top.load(.Relaxed)).to_f64())?
+}
+
+/// Measures raw samples from standard input. Some blocks for each thread are read, then measured, and so on.
+pub fn measure_stream(p: Plan, mut workers: Vec<Worker>) -> Sound needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let size = p.f.frame()
+    let group = workers.len()
+    let want = (group * p.block() + p.lead() + AFTER) * size
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let ticks: Vec<f64> = []
+    let top = std.sync.Atomic.new(0u32)
+    let base: u64 = 0
+    let start: u64 = 0
+    let over = false
+    while !over {
+        while buf.len() < want {
+            if std.sys.Stdio.read_in_max(mut buf, want - buf.len())? == 0 {
+                over = true
+                break
+            }
+        }
+        let end = base + buf.len() / size
+        if end <= start { break }
+        let ready = blocks_in(p, end - start)
+        if !over { ready = group }
+        let next = std.sync.Atomic.new(0u64)
+        let s = part(p.f, buf.view_of(), base)
+        std.tasks.par_for_chunks_mut(mut workers, 1) { _, w =>
+            loop {
+                let k = next.fetch_add(1, .Relaxed)
+                if k >= ready { break }
+                let ticks = measure_block(p, s, start + k * p.block(), mut w[0].lanes, mut w[0].line, top)
+                w[0].blocks.push(k)
+                w[0].ticks.push(move ticks)
+            }
+        }
+        gather(mut workers, ready, mut ticks)
+        start += ready * p.block()
+        if over { break }
+        let keep = start - p.lead()
+        buf.consume((keep - base) * size)
+        base = keep
+    }
+    believable(move ticks, std.f32.from_bits(top.load(.Relaxed)).to_f64())?
+}

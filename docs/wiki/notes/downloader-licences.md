@@ -8,6 +8,7 @@
 | cobalt, `api/` | AGPL-3.0 | a port is a derived work, so the whole program is under AGPL-3.0 |
 | cobalt, `web/` | CC BY-NC-SA 4.0 | do not copy code or pictures. Learn from it |
 | cobalt, name and mascots | all rights reserved | do not use |
+| [smear](sound-to-mp3.md) | MIT | its packages may be in the program, with the licence beside them |
 | ffmpeg | LGPL or GPL, by build | as a separate program |
 
 - **Mesu holds AGPL-3.0 code already**, [Firecrawl](firecrawl.md). A port from `api/` adds no new duty. It does make it harder to

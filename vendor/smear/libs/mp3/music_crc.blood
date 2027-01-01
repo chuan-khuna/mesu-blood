@@ -1,0 +1,62 @@
+/// The LAME music CRC covers the concatenation of the audio frames in file order.
+/// Exclude the Info/Xing frame itself and any ID3 tags.
+namespace mp3
+
+/// Eight slices of the same reflected CRC-16 used for the tag. Row k gives the
+/// contribution of a byte followed by k zero bytes.
+fn music_rows() -> Vec<u16> {
+    let v: Vec<u16> = Vec.filled(8 * 256, 0)
+    for i in 0..256u64 { v[i] = crc16(0, [i.to_u8()]) }
+    for i in 256..8 * 256u64 {
+        let c = v[i - 256]
+        v[i] = (c >> 8) ^ v[(c & 255).to_u64()]
+    }
+    v
+}
+
+/// Compute the CRC of a completed piece before its worker reuses the buffer.
+fn music_crc(rows: Vec<u16>, data: [u8]) -> u16 {
+    let v = rows.view_of()[0..2048]
+    let c: u16 = 0
+    let end = data.len() / 8
+    for i in 0..end {
+        let x = std.bytes.load_u64_le(data, i * 8) ^ c.to_u64()
+        let a = v[1792 + (x & 255)] ^ v[1536 + ((x >> 8) & 255)] ^ v[1280 + ((x >> 16) & 255)] ^ v[1024 + ((x >> 24) & 255)]
+        let b = v[768 + ((x >> 32) & 255)] ^ v[512 + ((x >> 40) & 255)] ^ v[256 + ((x >> 48) & 255)] ^ v[x >> 56]
+        c = a ^ b
+    }
+    crc16(c, data[end * 8..])
+}
+
+/// A linear map of the 16 state bits, stored by columns.
+priv fn apply_crc(columns: [u16; 16], state: u16) -> u16 {
+    let out: u16 = 0
+    for i in 0..16u64 { if (state >> i.to_u16()) & 1 != 0 { out = out ^ columns[i] } }
+    out
+}
+
+/// For each (length, CRC), advance the previous CRC by that many zero bytes
+/// and XOR in the independently computed CRC of this piece. Squaring the map
+/// doubles the length it advances, so only logarithmic work remains per piece.
+fn join_music(parts: [(u64, u16)]) -> u16 {
+    let powers: Vec<[u16; 16]> = []
+    let c: u16 = 0
+    for (bytes, value) in parts {
+        let n = bytes
+        let k: u64 = 0
+        while n > 0 && c != 0 {
+            if k == powers.len() {
+                let next: [u16; 16] = [0; 16]
+                for i in 0..16u64 {
+                    next[i] = if k == 0 { crc16(1u16 << i.to_u16(), [0u8]) } else { apply_crc(powers[k - 1], powers[k - 1][i]) }
+                }
+                powers.push(next)
+            }
+            if n & 1 != 0 { c = apply_crc(powers[k], c) }
+            n >>= 1
+            k += 1
+        }
+        c = c ^ value
+    }
+    c
+}

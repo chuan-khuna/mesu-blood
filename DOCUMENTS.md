@@ -168,31 +168,46 @@ This tool saves public videos, with or without their sound, or only the sound.
 > **Note:** The terms of YouTube do not allow downloads in general. Save only what you may keep.
 
 1. Click **YouTube**.
-2. Paste the link to a video. For more videos, type a space between the links.
+2. Paste the link to a video. The program asks YouTube at once, and shows the title, the length and the choices.
 3. Choose what to keep:
    - **VIDEO** saves an MP4 file with picture and sound.
-   - **ONLY SOUND** saves an M4A file.
+   - **ONLY SOUND** saves a file with the sound.
    - **WITHOUT SOUND** saves an MP4 file that is silent.
-4. If you want another folder for the files, click **Choose folder**.
-5. Click **Start**.
+4. Choose the size of the picture, or the format of the sound. The line **file** shows what you get, and about how large it is.
+5. If you want another folder for the files, click **Choose folder**.
+6. Click **Download**.
 
-The videos load one after the other.
+You can paste the next link at once. The videos load one after the other.
+
+### Choose the sound
+
+- **M4A** is the sound as YouTube has it. Nothing is lost, and almost every phone and program plays it.
+- **MP3 128**, **MP3 192** and **MP3 320** are for a player that knows only MP3. The number is the size in kbit/s. The program makes the
+  file on this computer. Each MP3 loses a little, and a larger number loses less. It cannot be better than M4A.
+
+### Save several videos with one choice
+
+1. Paste the links with a space between them. The program does not ask about each of them, so it shows no titles.
+2. Choose what to keep. The size is the largest that you want. A video without that size gives the next smaller one.
+3. Click **Download**.
 
 ### During and after a run
 
-- To save more videos during a run, paste their links and click **Add**.
 - After **Stop**, click **Continue** to go on. The program keeps what arrived.
-- If you close the window, the list is gone, but not what arrived. Paste the same link the next time, and it goes on.
+- If you close the window, the list is gone, but not what arrived. Paste the same link the next time, and make the same choices.
+  Then it goes on.
 - **Clear list** removes the videos that wait.
 - If a video failed, open **FAILED** to read why, and click **Retry failed videos**.
 - When the connection or YouTube itself has a problem, the whole list stops. Click **Continue** to try again.
 
 ### Good to know
 
-- The choices count for the links that you add after them.
-- The picture has at most 1080p until you choose another limit in the [settings](#youtube). Up to 1080p the file is in H.264,
-  which plays everywhere. Above that YouTube has only AV1, which not every player can show.
-- For some videos H.264 ends at 720p. To get a larger picture in AV1, choose 1440p in the settings.
+- The program remembers what you keep, the format of the sound and the folder. It offers the size from the [settings](#youtube) first.
+- Up to 1080p most files are in H.264, which plays everywhere. Above that YouTube has only AV1, which not every player can show. The
+  line **file** tells when a size is AV1.
+- For some videos H.264 ends at 720p. Then the program offers 720p first, and you can choose 1080p in AV1.
+- For a few seconds, an MP3 needs about 10 MB of the disk for each minute of sound.
+- If YouTube did not answer, click **Find** to ask again.
 - When the folder already has the video, the program does not load it again.
 - A file whose name ends with `.part` belongs to a video that is not complete. If you no longer want that video, delete it.
 - The tool does not save playlists, live videos, videos for members or videos with an age limit.
@@ -255,7 +270,10 @@ These are in the table `[youtube]` of the file.
 
 | Setting | What it does | Default | In the file |
 | --- | --- | --- | --- |
-| Largest picture | From 360p to 2160p. The file takes any number from 144 to 4320. | 1080p | `quality` |
+| Usual picture | The size that the program offers first, and the largest one for several links. The file takes any number from 144 to 4320. | 1080p | `quality` |
+
+The program also keeps your last choices here: `output_dir`, `keep` (`everything`, `sound` or `picture`) and `sound` (`m4a`, `mp3-128`,
+`mp3-192` or `mp3-320`).
 
 The table `[youtube.client]` repairs the tool when YouTube closes the program that Mesu pretends to be.
 [The note about the tool](docs/wiki/notes/hirudin.md#when-youtube-changes) tells how.
@@ -265,7 +283,7 @@ The table `[youtube.client]` repairs the tool when YouTube closes the program th
 | Key | What it does |
 | --- | --- |
 | Ctrl+Enter | Starts the run of **Images**, from the box with the links |
-| Enter | Starts the run of **Firecrawl**, **X likes** or **YouTube**, from the address, the id or the links |
+| Enter | Starts the run of **Firecrawl** or **X likes**, from the address or the id. In **YouTube** it is the same as **Download**. |
 | Tab | Goes to the next control |
 | Arrow keys, Home, End | Go through the saved files or pages |
 | Page Up, Page Down | Scroll the list |
@@ -289,5 +307,6 @@ The table `[youtube.client]` repairs the tool when YouTube closes the program th
 | YouTube does not give this video to visitors | Read its sentence. The video can be private, removed, for members, or behind an age limit. |
 | YouTube probably changed | [The note about the tool](docs/wiki/notes/hirudin.md#when-youtube-changes) tells how to repair the program. |
 | Mesu cannot save this video, although others work | Nothing helps now. The message names what is missing. |
-| A saved video does not play | If it has more than 1080p, your player does not know AV1. Use another player, or choose 1080p and save it again. |
+| A saved video does not play | If it has more than 1080p, your player does not know AV1. Use another player, or choose a size without the note about AV1 and save it again. |
+| Mesu cannot make an MP3 file from the sound of this video | Choose **M4A** |
 | The settings file has a mistake | Correct the line that the message names, and start the program again. Or delete `settings.toml` to go back to the defaults. |

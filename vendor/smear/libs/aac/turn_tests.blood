@@ -1,0 +1,68 @@
+namespace aac
+
+/// Noise that is the same every time.
+pub fn test_noise(n: u64, seed: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let s = seed
+    for _ in 0..n {
+        s = (s * 1103515245 + 12345) % 2147483648
+        out.push((s.to_f64() / 1073741824.0 - 1.0).to_f32())
+    }
+    out
+}
+
+/// The transform as the formula says it.
+priv fn slow(z: Vec<f64>, k: u64) -> f64 {
+    let n = z.len()
+    let sum: f64 = 0.0
+    for i in 0..n {
+        sum = sum + z[i] * std.f64.cos(std.f64.TAU / n.to_f64() * (i.to_f64() + (n / 2 + 1).to_f64() / 2.0) * (k.to_f64() + 0.5))
+    }
+    2.0 * sum
+}
+
+test "the long transform equals the formula" {
+    let t = Turns.new()
+    let x = test_noise(2048, 7)
+    let m = Room.new()
+    let out: Vec<f32> = Vec.filled(1024, 0.0)
+    for left in 0..4u64 {
+        let right = 3 - left
+        forward_long(t, x, left, right, mut m, mut out)
+        let z: Vec<f64> = []
+        for i in 0..1024u64 { z.push(x[i].to_f64() * t.halves[left * 1024 + i].to_f64()) }
+        for i in 0..1024u64 { z.push(x[1024 + i].to_f64() * t.halves[right * 1024 + 1023 - i].to_f64()) }
+        for k in 0..64u64 {
+            let at = (k * 211) % 1024
+            assert (out[at].to_f64() - slow(z, at)).abs() < 0.0005
+        }
+    }
+}
+
+test "the short transforms equal the formula" {
+    let t = Turns.new()
+    let x = test_noise(2048, 9)
+    let m = Room.new()
+    let out: Vec<f32> = Vec.filled(1024, 0.0)
+    forward_short(t, x, 1, 0, mut m, mut out)
+    for w in 0..8u64 {
+        let z: Vec<f64> = []
+        for i in 0..128u64 { z.push(x[448 + 128 * w + i].to_f64() * t.small[(if w == 0 { 128u64 } else { 0u64 }) + i].to_f64()) }
+        for i in 0..128u64 { z.push(x[576 + 128 * w + i].to_f64() * t.small[127 - i].to_f64()) }
+        for k in 0..32u64 {
+            let at = (k * 37) % 128
+            assert (out[w * 128 + at].to_f64() - slow(z, at)).abs() < 0.0002
+        }
+    }
+}
+
+test "the windows let the sound through unchanged" {
+    let t = Turns.new()
+    for kind in 0..4u64 {
+        for i in 0..1024u64 {
+            let a = t.halves[kind * 1024 + i]
+            let b = t.halves[(kind + 4) * 1024 + i]
+            assert (a * a + b * b - 1.0).abs() < 0.000001
+        }
+    }
+}

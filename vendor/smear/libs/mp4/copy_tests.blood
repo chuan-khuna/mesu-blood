@@ -1,0 +1,381 @@
+/// The copying of media data: stripes, threads and shared blocks.
+namespace mp4
+
+/// A file system in memory that shares blocks: it checks what the kernel demands and copies the bytes. It
+/// refuses the `no`th call from 1 on, or none if that is zero.
+priv layer Pretend(calls: std.sync.Atomic<u64>, no: u64): Blocks needs { std.sys.Fs } {
+    fn share(from: std.os.Fd, at: u64, to: std.os.Fd, place: u64, len: u64) -> bool {
+        if calls.fetch_add(1, .Relaxed) + 1 == no { return false }
+        assert len > 0 && at % BLOCK == 0 && place % BLOCK == 0 && len % BLOCK == 0
+        let b = std.bytes.Bytes.new()
+        try {
+            assert std.sys.Fs.read_at(from, at, len, mut b)? == len
+            write_whole(to, place, b)?
+            true
+        } catch { _ => false }
+    }
+    fn insert(fd: std.os.Fd, at: u64, len: u64) -> bool {
+        try {
+            let size = std.sys.Fs.size(fd)?
+            let b = std.bytes.Bytes.new()
+            assert at % BLOCK == 0 && len % BLOCK == 0 && at < size
+            assert std.sys.Fs.read_at(fd, at, size - at, mut b)? == size - at
+            write_whole(fd, at, Vec.filled<u8>(len, 0))?
+            write_whole(fd, at + len, b)?
+            true
+        } catch { _ => false }
+    }
+    fn collapse(_fd: std.os.Fd, _at: u64, _len: u64) -> bool { false }
+    fn reserve(_fd: std.os.Fd, _at: u64, _len: u64) -> bool { true }
+    fn punch(_fd: std.os.Fd, _at: u64, _len: u64) -> bool { true }
+    fn next_hole(fd: std.os.Fd, _from: u64) -> Option<u64> { try { .Some(std.sys.Fs.size(fd)?) } catch { _ => .None } }
+    fn next_data(_fd: std.os.Fd, _from: u64) -> Option<u64> { .None }
+}
+
+/// Bytes that differ from place to place, also between places that are a power of two apart.
+priv fn pattern(len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len + 8)
+    let i: u64 = 0
+    while out.len() < len {
+        out.push_u32_le((i * 2_654_435_761 & 0xFFFF_FFFF).to_u32())
+        i += 1
+    }
+    out.truncate(len)
+    out.into_vec()
+}
+
+/// A take of packets with the given places and sizes.
+priv fn take_of(track: u64, places: Vec<(u64, u64)>) -> Take {
+    let packets: Vec<Packet> = []
+    for i in 0..places.len() {
+        packets.push(Packet { dts: i.to_i64() * 10, pts: i.to_i64() * 10, duration: 10, size: places[i].1, pos: places[i].0, key: true, entry: 1 })
+    }
+    Take { track, packets: move packets }
+}
+
+priv fn one_track() -> Movie {
+    let entry = video_entry("avc1", boxed("avcC", [1u8, 100, 0, 30, 0xFF, 0xE0, 0]), 320, 180, 1, 1)
+    Movie.made([NewTrack { handler: VIDEO, timescale: 250, width: 320, height: 180, entries: [move entry] }])
+}
+
+priv fn input_of(path: str) -> Input needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    Input.of(path, fd)?
+}
+
+/// Checks that every packet of `path` has the bytes that the take names in `source`.
+priv fn check_same(path: str, source: Vec<u8>, places: Vec<(u64, u64)>) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = Movie.read(fd)?
+    assert !m.incomplete
+    let found = packets_of(m, 0)?
+    assert found.len() == places.len()
+    let all = std.sys.Fs.read(path)?
+    for i in 0..found.len() {
+        assert found[i].size == places[i].1
+        assert all.view_of()[found[i].pos..found[i].pos + found[i].size] == source.view_of()[places[i].0..places[i].0 + places[i].1]
+    }
+}
+
+/// Long and short stretches with gaps between them, 80 MB together, so that several threads work.
+priv fn scattered() -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 17
+    for i in 0..400u64 {
+        let size = 1 + i * 7919 % 400_000
+        out.push((at, size))
+        at += size
+        if i % 37 == 0 { at += 1 + i * 131 % 9000 }
+    }
+    out
+}
+
+test "threads and one thread write the same file" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Blocks.No } {
+        let places = scattered()
+        let last = places[places.len() - 1]
+        let source = pattern(last.0 + last.1)
+        std.sys.Fs.write("in", source.clone())?
+        let x: Vec<Input> = [input_of("in")?]
+        write_file(x, one_track(), [take_of(0, places)], Look { timescale: 1000 }, "one")?
+        write_file_wide(x, one_track(), [take_of(0, places)], Look { timescale: 1000 }, "many")?
+        assert std.sys.Fs.read("one")? == std.sys.Fs.read("many")?
+        check_same("many", source, places)?
+        assert !std.sys.Fs.exists("many.part")?
+    }
+}
+
+test "shared blocks give the same packets, also when sharing stops in the middle" {
+    let places = scattered()
+    let last = places[places.len() - 1]
+    let source = pattern(last.0 + last.1)
+    for no in [0u64, 1, 2, 5] {
+        provide { std.sys.MemFs, std.tasks.PoolTasks, Pretend(std.sync.Atomic.new(0u64), no) } {
+            std.sys.Fs.write("in", source.clone())?
+            let x: Vec<Input> = [input_of("in")?]
+            write_file(x, one_track(), [take_of(0, places)], Look { timescale: 1000 }, "one")?
+            write_file_wide(x, one_track(), [take_of(0, places)], Look { timescale: 1000 }, "new")?
+            check_same("new", source, places)?
+            let more = std.sys.Fs.read("new")?.len() - std.sys.Fs.read("one")?.len()
+            // The first call only asks. After a no, nothing is moved for it.
+            if no == 1 { assert more == 0 } else { assert more > 0 && more < 14 * BLOCK }
+        }
+    }
+}
+
+test "pack puts the media data where its blocks can be shared" {
+    // The file type box has 28 bytes, then the media data with its 8 bytes comes and the headers last.
+    let data = pattern(3_000_000)
+    let places: Vec<(u64, u64)> = [(36, 1_000_000), (1_000_036, 2_000_000)]
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Pretend(std.sync.Atomic.new(0u64), 0) } {
+        std.sys.Fs.write("raw", data.clone())?
+        write_file([input_of("raw")?], one_track(), [take_of(0, [(0, 1_000_000), (1_000_000, 2_000_000)])], Look { timescale: 1000 }, "front")?
+        // Headers first or last: the longest stretch is behind them or in front of them.
+        let front = std.sys.Fs.read("front")?
+        let at: u64 = 0
+        let boxes: Vec<(u64, u64)> = []
+        while next_atom(front, mut at, front.len())? is .Some(a) { boxes.push((a.body.at - 8, at)) }
+        assert boxes.len() == 3
+        let back = front.view_of()[0..boxes[0].1].to_vec()
+        back.push_bytes(front.view_of()[boxes[2].0..boxes[2].1])
+        back.push_bytes(front.view_of()[boxes[1].0..boxes[1].1])
+        // The two places in the stco box are the last 8 bytes of the headers.
+        let n = back.len()
+        let mdat = boxes[0].1 + 8
+        for k in 0..4u64 {
+            std.bytes.set_byte(mut back, n - 8 + k, (mdat >> (24 - 8 * k)).to_u8())
+            std.bytes.set_byte(mut back, n - 4 + k, ((mdat + 1_000_000) >> (24 - 8 * k)).to_u8())
+        }
+        std.sys.Fs.write("back", back)?
+        for name in ["front", "back"] {
+            let fd = std.sys.Fs.open(name, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = pack_wide(fd, input_of(name)?, Movie.read(fd)?, "new")?
+            check_same("new", data, [(0, 1_000_000), (1_000_000, 2_000_000)])?
+            let new = std.sys.Fs.read("new")?
+            let old = std.sys.Fs.read(name)?.len()
+            assert new.len() >= old && new.len() < old + 2 * BLOCK
+        }
+    }
+    assert places.len() == 2
+}
+
+test "a failure on a thread leaves nothing behind" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Blocks.No } {
+        std.sys.Fs.write("in", pattern(90_000_000))?
+        let x: Vec<Input> = [input_of("in")?]
+        // The file changes after its headers were read.
+        std.sys.Fs.write("in", pattern(1000))?
+        let told = ""
+        try { write_file_wide(x, one_track(), [take_of(0, [(0, 40_000_000), (40_000_000, 45_000_000)])], Look { timescale: 1000 }, "new")? } catch {
+            Bad { why } => told = why.clone(),
+            std.sys.IoError { path, .. } => told = path.clone(),
+        }
+        assert told == "in changed while it was read"
+        assert !std.sys.Fs.exists("new")? && !std.sys.Fs.exists("new.part")?
+    }
+}
+
+test "headers that end shortly before their room still name the right places" {
+    // The room is 8192 bytes; the headers fill it, or end 1 to 11 bytes before it.
+    provide { std.sys.MemFs } {
+        // How often the free box had to become larger than the room.
+        let near: u64 = 0
+        // The size of the headers without more tables, from the first round.
+        let used: u64 = 0
+        for short in 0..13u64 {
+            let x = Pour.new()
+            let fd = std.sys.Fs.open("new.mp4", .ReadWriteCreateTrunc)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let done = std.bytes.Bytes.new()
+            let places: Vec<(u64, u64)> = []
+            for i in 0..18u64 {
+                places.push((x.place(), 1_000_000 + i))
+                x.piece.push_bytes(pattern(1_000_000 + i))
+                if x.next(mut done, 0, x.piece.len()) is .Some(at) { write_whole(fd, at, done)? }
+            }
+            assert x.start() > 0
+            let m = one_track()
+            let t = take_of(0, places)
+            // More tables of any size: a box that readers skip.
+            if short > 0 { t.more = boxed("free", Vec.filled<u8>(8192 - used - 8 - (short - 1), 0)) }
+            x.finish(fd, m, [move t], Look { timescale: 1000 })?
+            let r = std.sys.Fs.open("new.mp4", .Read)?
+            defer std.sys.Fs.close_quiet(move r)
+            let found = packets_of(Movie.read(r)?, 0)?
+            let head = std.bytes.Bytes.new()
+            for i in 0..18u64 {
+                head.clear()
+                assert std.sys.Fs.read_at(r, found[i].pos, 12, mut head)? == 12
+                assert head.view_of()[..] == pattern(12).view_of()[..]
+            }
+            if short == 0 {
+                let all = std.sys.Fs.read("new.mp4")?
+                let at: u64 = 0
+                while next_atom(all, mut at, all.len())? is .Some(a) { if a.kind == MOOV { used = at + 8 } }
+            }
+            if found[0].pos > 8192 { near += 1 }
+        }
+        assert near == 7
+    }
+}
+
+/// A file with its headers at the end and `tail` behind them, and what a list of its packets says.
+priv fn headers_last(tail: Vec<u8>) -> Vec<u8> {
+    let all = whole([trak(Sample { syncs: [0, 1, 1] }, 1)], [])
+    all.push_bytes(tail)
+    all
+}
+
+/// Whether the file has the packets of the source and room in front of the media data.
+priv fn check_moved(path: str, before: str, names: str) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    assert boxes(path)? == names
+    let all = std.sys.Fs.read(path)?
+    assert list_file(path, 0)? == before.replace(" 28 ", " ${28 + BLOCK} ").replace(" 38 ", " ${38 + BLOCK} ").replace(" 48 ", " ${48 + BLOCK} ").replace(" 58 ", " ${58 + BLOCK} ")
+    for i in 0..40u64 { assert all[BLOCK + 28 + i].to_u64() == i }
+    assert !std.sys.Fs.exists("$path$NOTE_NAME")? && !std.sys.Fs.exists("$path$NOTE_NAME.part")?
+}
+
+test "pack in place puts the headers in front in the same file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, Pretend(std.sync.Atomic.new(0u64), 0) } {
+        let tails: Vec<Vec<u8>> = [Vec.new<u8>(), wrap("skip", words([1, 2, 3]))]
+        for tail in tails {
+            std.sys.Fs.write("a.mp4", headers_last(tail))?
+            let before = list_file("a.mp4", 0)?
+            assert mp4.tool.run(["pack", "a.mp4", "--in-place"]) == 0
+            check_moved("a.mp4", before, if tail.is_empty() { "ftyp moov free mdat " } else { "ftyp moov free mdat free skip " })?
+            let done = std.sys.Fs.read("a.mp4")?
+            assert pack_in_place("a.mp4")? == .Already
+            assert std.sys.Fs.read("a.mp4")? == done
+        }
+    }
+}
+
+priv fn plan_of(path: str) -> Note needs { std.sys.Fs, Blocks } fails { Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let x = make_plan(fd, path)?
+    let .Some(n) = x else { fail Bad { why: "no plan" } }
+    n.clone()
+}
+
+/// Writes the note and does the first `count` steps after it.
+priv fn do_steps(path: str, count: u64) needs { std.sys.Fs, Blocks } fails { Bad, std.sys.IoError } {
+    let n = plan_of(path)?
+    write_note("$path$NOTE_NAME", n)?
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if count > 0 {
+        assert Blocks.insert(fd, 0, n.room)
+        set_inserted("$path$NOTE_NAME", 1)?
+    }
+    // Half of the headers, then all of them, then the end.
+    if count > 1 { write_whole(fd, 0, n.front.view_of()[0..if count == 2 { n.front.len() / 2 } else { n.front.len() }])? }
+    if count > 3 { std.sys.Fs.truncate(fd, n.moov_at + n.room)? }
+}
+
+test "a pack in place that was stopped is completed or taken back" {
+    provide { std.sys.MemFs, Pretend(std.sync.Atomic.new(0u64), 0) } {
+        let source = headers_last([])
+        std.sys.Fs.write("a.mp4", source)?
+        let before = list_file("a.mp4", 0)?
+        for step in 0..5u64 {
+            std.sys.Fs.write("a.mp4", source)?
+            do_steps("a.mp4", step)?
+            assert pack_in_place("a.mp4")? == if step == 0 { Outcome.Done } else { Outcome.Finished }
+            check_moved("a.mp4", before, "ftyp moov free mdat ")?
+        }
+    }
+}
+
+priv fn refused(path: str) -> bool needs { std.sys.Fs, Blocks } {
+    try { let _ = pack_in_place(path)?
+        false } catch { _ => true }
+}
+
+test "pack in place leaves a file alone that it cannot change" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, Blocks.No } {
+        let source = headers_last([])
+        std.sys.Fs.write("a.mp4", source)?
+        assert mp4.tool.run(["pack", "a.mp4", "--in-place"]) == 1
+        assert mp4.tool.run(["pack", "a.mp4", "--in-place", "-o", "b.mp4"]) == 2
+        assert mp4.tool.run(["pack", "--in-place"]) == 2
+        assert std.sys.Fs.read("a.mp4")? == source
+        assert !std.sys.Fs.exists("a.mp4$NOTE_NAME")?
+        // Fragments and files that were cut off need new tables.
+        std.sys.Fs.write("b.mp4", in_fragments(40))?
+        assert mp4.tool.run(["pack", "b.mp4", "--in-place"]) == 1
+    }
+    provide { std.sys.MemFs, Pretend(std.sync.Atomic.new(0u64), 0) } {
+        let source = headers_last([])
+        std.sys.Fs.write("a.mp4", source)?
+        // A note of someone else, a damaged one, and one that belongs to another state of the file.
+        std.sys.Fs.write("a.mp4$NOTE_NAME", pattern(500))?
+        assert refused("a.mp4")
+        write_note("a.mp4$NOTE_NAME", plan_of("a.mp4")?)?
+        let good = std.sys.Fs.read("a.mp4$NOTE_NAME")?
+        for at in [0u64, 16, 40, 63, 64, good.len() - 1] {
+            let bad = good.clone()
+            let old = bad[at]
+            std.bytes.set_byte(mut bad, at, old ^ 1)
+            std.sys.Fs.write("a.mp4$NOTE_NAME", bad)?
+            assert refused("a.mp4")
+        }
+        std.sys.Fs.write("a.mp4$NOTE_NAME", good)?
+        set_inserted("a.mp4$NOTE_NAME", 1)?
+        assert refused("a.mp4")
+        assert std.sys.Fs.read("a.mp4")? == source
+    }
+}
+
+test "packets in memory and packets of a file go into one file" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, Pretend(std.sync.Atomic.new(0u64), 0) } {
+        let bytes = pattern(70_000_000)
+        std.sys.Fs.write("in", bytes.clone())?
+        // Sizes around the pieces of the copy, from both inputs in turns.
+        let places: Vec<(u64, u64)> = []
+        let at: u64 = 0
+        for i in 0..260u64 {
+            let size = if i % 5 == 0 { PIECE } else { 1 + i * 7919 % 400_000 }
+            places.push((at, size))
+            at += size
+        }
+        let t = take_of(0, places)
+        for i in 0..places.len() { t.origins.push(Origin { input: i / 20 % 2, until: i + 1 }) }
+        let x: Vec<Input> = [input_of("in")?, Input.held(bytes.clone())]
+        write_file(x, one_track(), [move t], Look { timescale: 1000 }, "one")?
+        check_same("one", bytes, places)?
+        let u = take_of(0, places)
+        for i in 0..places.len() { u.origins.push(Origin { input: i / 20 % 2, until: i + 1 }) }
+        write_file_wide(x, one_track(), [move u], Look { timescale: 1000 }, "many")?
+        check_same("many", bytes, places)?
+        // Held bytes that end too early are a fault and not a trap.
+        let told = ""
+        try { write_file_wide([Input.held(pattern(500))], one_track(), [take_of(0, [(0, 400), (450, 60)])], Look { timescale: 1000, again: 1000 }, "bad")? } catch {
+            Bad { why } => told = why.clone(),
+            std.sys.IoError { path, .. } => told = path.clone(),
+        }
+        assert told == "a packet lies outside the bytes it should come from"
+        assert !std.sys.Fs.exists("bad")? && !std.sys.Fs.exists("bad.part")?
+    }
+}
+
+test "tracks of two inputs lie in turns" {
+    provide { std.sys.MemFs } {
+        // Two packets a second in the first track, five in the second; both inputs hold theirs one behind the other.
+        let a = take_of(0, [(0, 100), (100, 100), (200, 100), (300, 100)])
+        for i in 0..4u64 { a.packets[i].dts = i.to_i64() * 125 }
+        let b = take_of(1, [(i * 10, 10) for i in 0..10u64])
+        for i in 0..10u64 { b.packets[i].dts = i.to_i64() * 50 }
+        a.origins = [Origin { input: 0, until: 4 }]
+        b.origins = [Origin { input: 1, until: 10 }]
+        let entry = video_entry("avc1", boxed("avcC", [1u8, 100, 0, 30, 0xFF, 0xE0, 0]), 320, 180, 1, 1)
+        let m = Movie.made([NewTrack { handler: VIDEO, timescale: 250, width: 320, height: 180, entries: [entry.clone()] }, NewTrack { handler: VIDEO, timescale: 250, width: 320, height: 180, entries: [move entry] }])
+        let inputs: Vec<Input> = [Input.held(Vec.zeroed_u8(400)), Input.held(Vec.zeroed_u8(100))]
+        let (_, ranges) = lay_out(inputs, m, [move a, move b], Look { timescale: 1000, turns: true }, false)?
+        assert [r.input for r in ranges] == [0, 1, 0, 1]
+        assert [r.len for r in ranges] == [200, 50, 200, 50]
+    }
+}

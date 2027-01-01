@@ -4,8 +4,8 @@ Can cobalt or yt-dlp be written again in Blood, with a window? This note answers
 
 **Since 2027-01-01 the first part exists**: [Hirudin](hirudin.md) saves videos from YouTube, and it is the fourth tool of Mesu.
 
-**cobalt: yes.** It is 21 sites and one clear path from link to file. Only MP3, GIF
-and other new codecs stay out of reach without ffmpeg. **yt-dlp: its core yes, its sites one by one.**
+**cobalt: yes.** It is 21 sites and one clear path from link to file. Only GIF
+and some codecs are still missing. **yt-dlp: its core yes, its sites one by one.**
 On 2027-01-01 the person said that the goal is a rewrite of yt-dlp in Blood, not a window around it. The core can be written. Its
 2,040 extractors are too many to take over at once, and hundreds of commits a year keep them alive. Blood is not the obstacle there. The
 sites are. [Hirudin](hirudin.md) says in which order.
@@ -21,7 +21,8 @@ sites are. [Hirudin](hirudin.md) says in which order.
 | [Join video and sound](containers-and-merging.md) | nothing | written: `src/hirudin/mp4.blood` |
 | [HLS and DASH](fragment-downloads.md) | nothing | write the parsers; AES-CBC from Windows |
 | [YouTube](youtube.md) | no JavaScript yet | a client that needs none, in use since 2027-01-01 |
-| MP3, GIF, other codecs | nothing | keep the original sound (m4a, opus) |
+| [MP3](sound-to-mp3.md) | not in Blood itself | the packages of smear, in use |
+| GIF, other codecs | not in Blood itself | keep what the site has; smear has packages that nobody tried here |
 | [Look like a browser](browser-impersonation.md) | no | leave such sites out |
 | [Logins](browser-cookies.md) | has SQLite, AES-GCM | public content first, a cookie file later |
 
@@ -43,7 +44,8 @@ The order of the work is in [Hirudin](hirudin.md#order).
 
 ## Decisions
 
-- **No other programs.** This follows from the goal of a rewrite. So there is no MP3 and no GIF for now.
+- **No other programs.** This follows from the goal of a rewrite. Packages in Blood inside the
+  program are fine: MP3 comes from [smear](sound-to-mp3.md). There is no GIF for now.
 - **YouTube is in it**, as the person wants it [to work reliably](youtube-reliability.md). No other site needs so many
   repairs in yt-dlp: 77 of 291 commits for extractors in 2026. Its terms of service also do not allow downloads in general.
 - **Who repairs it?** Each site can change on any day. yt-dlp's repairs are public domain: after each of its releases, look at the

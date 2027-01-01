@@ -1,0 +1,71 @@
+namespace aac
+
+/// A channel of noise that falls towards high frequencies, with some empty bands and some bands of noise.
+priv fn test_channel(s: Shape, t: Counts, seed: u64, loud: f32, with_noise: bool) -> Coded {
+    let c = Coded.new()
+    let x = test_noise(1024, seed)
+    let r = test_noise(MOST_BANDS, seed + 1)
+    let power: Vec<f32> = []
+    let peak: Vec<f32> = Vec.filled(MOST_BANDS, 0.0)
+    for b in 0..s.all {
+        let g = loud * std.f64.exp(-0.1 * (b % s.bands).to_f64() + 1.5 * r[b].to_f64()).to_f32()
+        for i in s.edge[b]..s.edge[b + 1] {
+            x[i] = x[i] * g
+            let p = std.f64.pow(x[i].abs().to_f64(), 0.75).to_f32()
+            power.push(p)
+            if p > peak[b] { peak[b] = p }
+        }
+        c.scale[b] = if r[b] > 0.9 { -1 } else { 100 + (r[b] * 25.0).to_i32() }
+        c.noise[b] = with_noise && r[b] < -0.6
+        if c.noise[b] { c.scale[b] = 40 + (r[b] * 30.0).to_i32() }
+    }
+    quantise(s, t, 0.4054, x, power, peak, mut c)
+    c
+}
+
+test "the bits of a channel are counted as they are written" {
+    let t = Counts.new()
+    let shapes = make_shapes(3)
+    for n in 0..60u64 {
+        let s = shapes[n % 10]
+        for loud in [0.3f32, 3.0, 40.0, 900.0, 60000.0] {
+            let c = test_channel(s, t, n * 7 + 1, loud, n % 3 == 0)
+            choose_books(s, t, mut c)
+            let o = Bits.new()
+            write_channel(s, c, c.used, .None, mut o)
+            let written = o.out.len() * 8 + o.n
+            assert written <= c.bits
+            // One bit more is counted when the first bands have no lines.
+            assert written + 40 > c.bits
+        }
+    }
+}
+
+test "the highest number of a band is the one that is there" {
+    let t = Counts.new()
+    let s = make_shapes(3)[0]
+    let differ: u64 = 0
+    // Powers around the places where a line goes from one number to the next, with many step sizes.
+    for scale in 60..140u64 {
+        let g = t.fine[scale]
+        for whole in 1..20u64 {
+            let c = Coded.new()
+            let power: Vec<f32> = Vec.filled(1024, 0.0)
+            let peak: Vec<f32> = Vec.filled(MOST_BANDS, 0.0)
+            for b in 0..s.all {
+                c.scale[b] = scale.to_i32()
+                let p = ((whole.to_f64() - 0.4054) / g.to_f64()).to_f32()
+                p = std.f32.from_bits(std.f32.to_bits(p) + (b % 5).to_u32() - 2)
+                power[s.edge[b]] = p
+                peak[b] = p
+            }
+            quantise(s, t, 0.4054, power, power, peak, mut c)
+            for b in 0..s.all {
+                assert c.top[b] == c.q[s.edge[b]]
+                if (peak[b] * g + 0.4054).to_i32() != c.top[b] { differ += 1 }
+            }
+        }
+    }
+    // The case is there at all.
+    assert differ > 0
+}

@@ -1,0 +1,258 @@
+namespace loud
+
+const USAGE: str = """
+    bbloud measure FILE.wav
+    bbloud measure --rate HZ --channels N --format KIND [--mask HEX] -
+    bbloud level --to LUFS [--peak DBTP] IN.wav -o OUT.wav
+
+    measure prints one line of JSON: integrated loudness (LUFS), loudness range (LU), the highest momentary and short-term
+    loudness (LUFS) and the true peak (dBTP). A number is null when the sound is too short or too quiet for it.
+    With - it reads raw samples from standard input.
+
+      --rate HZ        frames per second, 8000 to 384000
+      --channels N     1 to 8
+      --format KIND    s16, s24, s32 or f32, little endian
+      --mask HEX       loudspeakers as in WAVE_FORMAT_EXTENSIBLE, for example 3F for 5.1
+
+    level writes the same sound at another loudness. It uses one gain for the whole file. Only when that would lift the
+    true peak over the limit, a limiter lowers the peaks; "method" in the answer says which of the two happened.
+
+      --to LUFS        wanted loudness, -70 to 0, for example -16
+      --peak DBTP      highest true peak, -20 to 0 (default -1.5)
+      -o FILE          the WAV to write, in the format of the input
+
+      --threads N      threads (default and maximum: the number of processors)
+    """
+
+priv struct Asked {
+    input: str,
+    output: str,
+    target: Option<f64>,
+    peak: f64,
+    rate: u64,
+    channels: u64,
+    kind: Option<Kind>,
+    mask: u32,
+    threads: u64,
+}
+
+priv fn whole(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail Bad { why: "$flag needs a whole number, not '$v'" } }
+    if n < lo || n > hi { fail Bad { why: "$flag must be from $lo to $hi" } }
+    n
+}
+
+priv fn decimal(flag: str, v: str, lo: f64, hi: f64) -> f64 fails { Bad } {
+    let x = std.num.parse_f64(v) catch { _ => fail Bad { why: "$flag needs a number, not '$v'" } }
+    if !(x >= lo && x <= hi) { fail Bad { why: "$flag must be from ${lo.to_i64()} to ${hi.to_i64()}" } }
+    x
+}
+
+priv fn hex(flag: str, v: str) -> u32 fails { Bad } {
+    let digits = if v.starts_with("0x") { v[2..].clone() } else { v.clone() }
+    let n: u64 = 0
+    if digits.is_empty() || digits.len() > 8 { fail Bad { why: "$flag needs a hexadecimal number, not '$v'" } }
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else {
+            fail Bad { why: "$flag needs a hexadecimal number, not '$v'" }
+        }
+        n = n * 16 + d.to_u64()
+    }
+    n.to_u32()
+}
+
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { Bad } {
+    let q = Asked { input: "", output: "", target: .None, peak: -1.5, rate: 0, channels: 0, kind: .None, mask: 0, threads: width }
+    let i: u64 = 1
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if !f.starts_with("-") || f == "-" {
+            if !q.input.is_empty() { fail Bad { why: "more than one input: '${q.input}' and '$f'" } }
+            q.input = move f
+            continue
+        }
+        if i >= a.len() { fail Bad { why: "$f needs a value, or is not an option" } }
+        let v = a[i].clone()
+        i += 1
+        if f == "--to" {
+            q.target = .Some(decimal(f, v, -70.0, 0.0)?)
+        } else if f == "--peak" {
+            q.peak = decimal(f, v, -20.0, 0.0)?
+        } else if f == "-o" {
+            q.output = move v
+        } else if f == "--rate" {
+            q.rate = whole(f, v, MIN_RATE, MAX_RATE)?
+        } else if f == "--channels" {
+            q.channels = whole(f, v, 1, MAX_CHANNELS)?
+        } else if f == "--format" {
+            q.kind = .Some(if v == "s16" { .S16 } else if v == "s24" { .S24 } else if v == "s32" { .S32 } else if v == "f32" { .F32 } else {
+                fail Bad { why: "--format is s16, s24, s32 or f32" }
+            })
+        } else if f == "--mask" {
+            q.mask = hex(f, v)?
+        } else if f == "--threads" {
+            let n = whole(f, v, 1, 4096)?
+            q.threads = if n < width { n } else { width }
+        } else {
+            fail Bad { why: "unknown option $f" }
+        }
+    }
+    if q.input.is_empty() { fail Bad { why: "no input" } }
+    q
+}
+
+priv fn push_number(mut out: str, name: str, v: Option<f64>) {
+    out.push(",\"$name\":")
+    if v is .Some(x) {
+        // No minus sign in front of zero.
+        std.text.push_f64(mut out, if x.abs() < 0.005 { 0.0 } else { x }, 2u8)
+    } else {
+        out.push("null")
+    }
+}
+
+priv fn push_loudness(mut out: str, l: Loudness) {
+    push_number(mut out, "integrated", l.integrated)
+    push_number(mut out, "range", l.range)
+    push_number(mut out, "momentary_max", l.momentary)
+    push_number(mut out, "short_term_max", l.short)
+    push_number(mut out, "true_peak", l.peak)
+}
+
+/// How the sound was understood.
+priv fn push_format(mut out: str, f: Format, frames: Option<u64>) {
+    out.push("{\"format\":\"${f.kind.name()}\",\"channels\":${f.channels},\"rate\":${f.rate}")
+    if frames is .Some(n) { push_number(mut out, "seconds", .Some(n.to_f64() / f.rate.to_f64())) }
+}
+
+priv fn measure(q: Asked) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let out: str = ""
+    if q.input == "-" {
+        let .Some(kind) = q.kind else { fail Bad { why: "raw samples need --rate, --channels and --format" } }
+        if q.rate == 0 || q.channels == 0 { fail Bad { why: "raw samples need --rate, --channels and --format" } }
+        let f = Format { kind, channels: q.channels, rate: q.rate, mask: if q.mask == 0 { usual_mask(q.channels) } else { q.mask } }
+        let p = Plan.new(f)
+        let workers = make_workers(p, q.threads)
+        let s = measure_stream(p, mut workers)?
+        push_format(mut out, f, .None)
+        push_loudness(mut out, loudness(s.ticks, s.peak))
+    } else {
+        if q.rate != 0 || q.channels != 0 || q.mask != 0 || q.kind is .Some(_) { fail Bad { why: "--rate, --channels, --format and --mask are for raw samples from standard input" } }
+        let fd = std.sys.Fs.open(q.input, .Read)?
+        let done: Result<str, Bad> = try { .Ok(measure_wav(q, fd)?) } catch {
+            Bad { why } => .Err(Bad { why })
+            std.sys.IoError { .. } => .Err(Bad { why: "cannot read ${q.input}" })
+        }
+        std.sys.Fs.close(move fd) ?? ()
+        out = done?
+    }
+    out.push("}\n")
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn measure_wav(q: Asked, fd: std.os.Fd) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let w = read_wav(fd)?
+    let p = Plan.new(w.f)
+    let workers = make_workers(p, q.threads)
+    let s = measure_file(p, fd, w.data_at, w.frames, mut workers)?
+    let out: str = ""
+    push_format(mut out, w.f, .Some(w.frames))
+    push_loudness(mut out, loudness(s.ticks, s.peak))
+    out
+}
+
+/// Whether it is a file and not, say, /dev/null.
+priv fn is_plain(a: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    x.kind == .File
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let y = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    x.inode == y.inode && x.dev == y.dev
+}
+
+priv fn level_wav(q: Asked, w: Wav, target: f64, input: std.os.Fd, output: std.os.Fd) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let p = Plan.new(w.f)
+    let workers = make_workers(p, q.threads)
+    let (head, tail) = new_header(w, read_extras(input, w)?)
+    std.sys.Fs.write_all(output, head)?
+    let r = level(p, input, w.data_at, w.frames, output, head.len(), target, q.peak, mut workers)?
+    if !tail.is_empty() { let _ = std.sys.Fs.write_at(output, head.len() + w.frames * w.f.frame(), tail)? }
+    let out: str = ""
+    push_format(mut out, w.f, .Some(w.frames))
+    out.push(if r.way == .Gain { ",\"method\":\"gain\"" } else { ",\"method\":\"gain and limiter\"" })
+    push_number(mut out, "gain_db", .Some(r.gain))
+    push_number(mut out, "limiter_max_db", .Some(r.lowered))
+    out.push(",\"passes\":${r.passes},\"reached\":${r.reached},\"before\":{")
+    let l: str = ""
+    push_loudness(mut l, r.before)
+    out.push(l[1..])
+    out.push("},\"after\":{")
+    let m: str = ""
+    push_loudness(mut m, r.after)
+    out.push(m[1..])
+    out.push("}")
+    out
+}
+
+priv fn level_file(q: Asked) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let .Some(target) = q.target else { fail Bad { why: "level needs --to" } }
+    if q.output.is_empty() { fail Bad { why: "level needs -o" } }
+    if q.input == "-" { fail Bad { why: "level reads a WAV file, not standard input" } }
+    if same_file(q.input, q.output) { fail Bad { why: "the input and -o are the same file" } }
+    let input = std.sys.Fs.open(q.input, .Read)?
+    // An input that is no sound must not cost an output that is there already.
+    let sound: Result<Wav, Bad> = try { .Ok(read_wav(input)?) } catch {
+        Bad { why } => .Err(Bad { why })
+        std.sys.IoError { .. } => .Err(Bad { why: "cannot read ${q.input}" })
+    }
+    let w = match sound {
+        .Ok(w) => w
+        .Err(e) => {
+            std.sys.Fs.close(move input) ?? ()
+            fail e
+        }
+    }
+    let output = std.sys.Fs.open(q.output, .ReadWriteCreateTrunc) catch {
+        e => {
+            std.sys.Fs.close(move input) ?? ()
+            fail e
+        }
+    }
+    let done: Result<str, Bad> = try { .Ok(level_wav(q, w, target, input, output)?) } catch {
+        Bad { why } => .Err(Bad { why })
+        std.sys.IoError { .. } => .Err(Bad { why: "cannot read ${q.input} or write ${q.output}" })
+    }
+    std.sys.Fs.close(move input) ?? ()
+    std.sys.Fs.close(move output) ?? ()
+    if done.is_err() && is_plain(q.output) { std.sys.Fs.remove(q.output) ?? () }
+    let out = done?
+    out.push("}\n")
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Runs one command line and returns the exit status. For programs that have this one inside.
+pub fn command_line(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    if a.is_empty() || (a[0] != "measure" && a[0] != "level") {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    try {
+        let q = read_flags(a, std.tasks.Tasks.width())?
+        if a[0] == "measure" { measure(q)? } else { level_file(q)? }
+        0
+    } catch {
+        Bad { why } => {
+            std.sys.Stdio.eprintln("bbloud: $why")
+            1
+        }
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bbloud: cannot read or write $path")
+            1
+        }
+    }
+}

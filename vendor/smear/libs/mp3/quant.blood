@@ -1,0 +1,207 @@
+/// Whole numbers for a spectrum, and the cheapest way to write them down.
+namespace mp3
+
+/// How many bits each pair of values costs in each of the fifteen code tables, signs included. The sixteenth number counts
+/// the values of 15 and more, which need extra bits. A table that cannot hold a pair has `NEVER`.
+pub struct Prices { pairs: Vec<i16>, quads: [u64; 32] }
+
+const NEVER: i16 = 200
+const TABLES: u64 = 15
+/// The first choice of each code table, as in `CHOICE`.
+const FIRST_CHOICE: [u64; 15] = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 24]
+
+pub fn Prices.new() -> Prices {
+    let p = Prices { pairs: Vec.filled(4096, 0), quads: [0; 32] }
+    for x in 0..16u64 {
+        for y in 0..16u64 {
+            let at = (x * 16 + y) * 16
+            let signs: i16 = (if x > 0 { 1 } else { 0 }) + (if y > 0 { 1i16 } else { 0 })
+            for t in 0..TABLES {
+                let n = CODES_N[t]
+                p.pairs[at + t] = if x < n && y < n { (CODES[CODES_AT[t] + x * n + y] >> 24).to_i16() + signs } else { NEVER }
+            }
+            p.pairs[at + 15] = (if x == 15 { 1 } else { 0 }) + (if y == 15 { 1i16 } else { 0 })
+        }
+    }
+    for t in 0..2u64 {
+        for v in 0..16u64 {
+            let ones = (v & 1) + (v >> 1 & 1) + (v >> 2 & 1) + (v >> 3)
+            p.quads[t * 16 + v] = (QUADS[t * 16 + v] >> 24).to_u64() + ones
+        }
+    }
+    p
+}
+
+/// One granule of one channel, ready to be written.
+pub struct Grain {
+    part: Part,
+    /// Scalefactors in the order of `Bands`, and the bits they take.
+    factors: [u64; 40],
+    factor_bits: u64,
+    /// The values without signs, and the line behind the last pair and the last four.
+    v: [i32; 640],
+    pairs: u64,
+    end: u64,
+    /// All bits.
+    bits: u64,
+}
+
+pub fn Grain.new() -> Grain { Grain { part: Part {}, factors: [0; 40], factor_bits: 0, v: [0; 640], pairs: 0, end: 0, bits: 0 } }
+
+/// The cheapest table for a region with the prices `d` and the largest value `top`: bits and choice.
+@inline(always)
+@overflow(wrap)
+priv fn cheapest(d: [i16; 16], top: u64) -> (u64, u64) {
+    if top == 0 { return (0, 0) }
+    let best: u64 = 1000000
+    let pick: u64 = 0
+    if top < 16 {
+        for t in 0..13u64 {
+            if d[t].to_u16().to_u64() < best {
+                best = d[t].to_u16().to_u64()
+                pick = FIRST_CHOICE[t]
+            }
+        }
+    }
+    if top >= 15 {
+        let far = d[15].to_u16().to_u64()
+        let extra = top - 15
+        for t in 13..15u64 {
+            let c = FIRST_CHOICE[t]
+            while c < FIRST_CHOICE[t] + 7 && (extra >> EXTRA[c].to_u64()) != 0 { c += 1 }
+            let bits = d[t].to_u16().to_u64() + far * EXTRA[c].to_u64()
+            if bits < best {
+                best = bits
+                pick = c
+            }
+        }
+    }
+    (best, pick)
+}
+
+/// Bits and table for the bands `from` to `to`, whose prices are the differences of `sums`.
+@inline(always)
+@overflow(wrap)
+priv fn span(sums: [i16; 640], tops: [u64; 40], from: u64, to: u64) -> (u64, u64) {
+    let top: u64 = 0
+    for i in from..to { if tops[i] > top { top = tops[i] } }
+    cheapest(std.simd.i16x16.load_slice(sums, to * 16).wrapping_sub(std.simd.i16x16.load_slice(sums, from * 16)).to_array(), top)
+}
+
+/// Finds the regions, the tables and the bits for the values in `g.v`. With `full` all ways to cut the pairs into three
+/// regions are compared, otherwise only one. Returns the bits of the spectrum.
+@inline(never)
+@overflow(wrap)
+pub fn count_bits(p: Prices, b: Bands, full: bool, mut g: Grain) -> u64 {
+    let v = g.v
+    let last: u64 = 576
+    while last > 0 && v[last - 1] == 0 && v[last - 2] == 0 { last -= 2 }
+    // From the end on, fours of 0 and 1.
+    let pairs = last
+    let a: u64 = 0
+    let c: u64 = 0
+    while pairs >= 4 && (v[pairs - 1] | v[pairs - 2] | v[pairs - 3] | v[pairs - 4]) <= 1 {
+        let k = (v[pairs - 4] * 8 + v[pairs - 3] * 4 + v[pairs - 2] * 2 + v[pairs - 1]).to_u64() & 15
+        a += p.quads[k]
+        c += p.quads[16 + k]
+        pairs -= 4
+    }
+    g.end = last
+    g.pairs = pairs
+    g.part.pairs = pairs
+    g.part.quads = if c < a { 1 } else { 0 }
+    let bits = if c < a { c } else { a }
+    // The prices up to the end of each band, and the largest value in it.
+    let sums: [i16; 640] = [0; 640]
+    let tops: [u64; 40] = [0; 40]
+    let sum = std.simd.i16x16.splat(0)
+    let l: u64 = 0
+    let n: u64 = 0
+    let prices = p.pairs.view_of()[0..4096]
+    while l < pairs {
+        let stop = b.stops[n]
+        if stop > pairs { stop = pairs }
+        let top: i32 = 0
+        while l < stop {
+            let x = v[l]
+            let y = v[l + 1]
+            if x > top { top = x }
+            if y > top { top = y }
+            let i = (if x > 15 { 15 } else { x }) * 16 + if y > 15 { 15 } else { y }
+            sum = sum.wrapping_add(std.simd.i16x16.load_slice(prices, (i.to_u64() & 255) * 16))
+            l += 2
+        }
+        tops[n] = top.to_u64()
+        n += 1
+        sum.store_slice(mut sums, n * 16)
+    }
+    if g.part.kind != 0 {
+        let first = if g.part.shape() == 1 { 9u64 } else { 8 }
+        let cut = if first < n { first } else { n }
+        let (x, s) = span(sums, tops, 0, cut)
+        let (y, t) = span(sums, tops, cut, n)
+        g.part.region0 = first - 1
+        g.part.region1 = 36
+        g.part.choices = [s, t, 0]
+        return bits + x + y
+    }
+    let best: u64 = 10000000
+    if n == 0 {
+        g.part.choices = [0; 3]
+        g.part.region0 = 0
+        g.part.region1 = 0
+        return bits
+    }
+    // The last region for each place where it can start.
+    let rest: [(u64, u64); 32] = [(0, 0); 32]
+    if full { for i in 2..n { rest[i] = span(sums, tops, i, n) } }
+    let lo: u64 = 1
+    let hi: u64 = 17
+    if !full {
+        lo = std.num.min(1 + n / 3, 16)
+        hi = lo + 1
+    }
+    for i in lo..hi {
+        if i > n && i > 1 { break }
+        let (x, s) = span(sums, tops, 0, std.num.min(i, n))
+        if x >= best { continue }
+        let k_lo: u64 = 1
+        let k_hi: u64 = 9
+        if !full {
+            k_lo = std.num.min(1 + n / 4, 8)
+            k_hi = k_lo + 1
+        }
+        for k in k_lo..k_hi {
+            let from = std.num.min(i, n)
+            let to = std.num.min(i + k, n)
+            let (y, t) = span(sums, tops, from, to)
+            let (z, u) = if to >= n { (0u64, 0u64) } else if full { rest[to] } else { span(sums, tops, to, n) }
+            if x + y + z < best {
+                best = x + y + z
+                g.part.choices = [s, t, u]
+                g.part.region0 = i - 1
+                g.part.region1 = k - 1
+            }
+            if to >= n { break }
+        }
+    }
+    bits + best
+}
+
+/// The numbers for all lines: `power` holds the sizes to the power 3/4, `scales` a factor for each band.
+@inline(never)
+@overflow(wrap)
+pub fn quantise(power: [f32; 640], b: Bands, scales: [f32; 40], round: f32, mut v: [i32; 640]) {
+    let half = std.simd.f32x8.splat(round)
+    let l: u64 = 0
+    for i in 0..b.count {
+        let f = std.simd.f32x8.splat(scales[i])
+        let stop = b.stops[i]
+        while l < stop {
+            std.simd.f32x8.fma(std.simd.f32x8.load_slice(power, l), f, half).to_i32().store_slice(mut v, l)
+            l += 8
+        }
+        l = stop
+    }
+    for i in 576..584u64 { v[i] = 0 }
+}

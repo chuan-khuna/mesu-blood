@@ -1,0 +1,73 @@
+/// The four bytes at the start of a frame, and what follows from them.
+namespace mp3
+
+pub struct Bad { why: str }
+
+/// Bytes of a header.
+pub const HEAD: u64 = 4
+/// The longest frame there can be: 320 kbit/s at 32000 Hz with a padding byte.
+pub const LONGEST_FRAME: u64 = 1441
+/// Frames can point back at most this many bytes into the sound data of earlier frames.
+pub const MOST_BACK: u64 = 511
+
+const RATES: [u64; 9] = [44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000]
+/// kbit/s of MPEG-1, and of MPEG-2 and 2.5.
+const KBITS: [u64; 30] = [
+    0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160,
+]
+
+/// A header that was found to be possible. `row` is 0 to 8: the sampling rates in the order of the tables.
+@derive(Copy, Eq)
+pub struct Head {
+    row: u64,
+    channels: u64,
+    kbits: u64,
+    /// Bytes of the whole frame.
+    len: u64,
+    /// Bytes of check sum behind the header: 0 or 2.
+    check: u64,
+    middle_side: bool,
+    intensity: bool,
+}
+
+/// Reads a header, as a number with the first byte highest. Free format, other layers and forbidden values give nothing.
+@overflow(wrap)
+pub fn read_head(h: u32) -> Option<Head> {
+    if (h >> 21) != 0x7FF { return .None }
+    let version = ((h >> 19) & 3).to_u64()
+    if version == 1 || ((h >> 17) & 3) != 1 { return .None }
+    let step = ((h >> 12) & 15).to_u64()
+    let pick = ((h >> 10) & 3).to_u64()
+    if step == 0 || step == 15 || pick == 3 { return .None }
+    let one = version == 3
+    // MPEG-2.5 has the same steps as MPEG-2.
+    let row = pick + if one { 0 } else if version == 2 { 3 } else { 6 }
+    let kbits = KBITS[step + if one { 0 } else { 15 }]
+    let slots = if one { 144000u64 } else { 72000 }
+    let len = slots * kbits / RATES[row] + ((h >> 9) & 1).to_u64()
+    let mode = (h >> 6) & 3
+    let check: u64 = if (h & 0x10000) == 0 { 2 } else { 0 }
+    let head = Head {
+        row,
+        channels: if mode == 3 { 1 } else { 2 },
+        kbits,
+        len,
+        check,
+        middle_side: mode == 1 && (h & 0x20) != 0,
+        intensity: mode == 1 && (h & 0x10) != 0,
+    }
+    if len < head.main_at() { return .None }
+    .Some(head)
+}
+
+pub fn Head.rate(h: Head) -> u64 { RATES[h.row] }
+pub fn Head.is_one(h: Head) -> bool { h.row < 3 }
+/// Granules of 576 samples in a frame.
+pub fn Head.granules(h: Head) -> u64 { if h.row < 3 { 2 } else { 1 } }
+/// Bytes of side information.
+pub fn Head.side(h: Head) -> u64 {
+    if h.row < 3 { if h.channels == 1 { 17 } else { 32 } } else { if h.channels == 1 { 9 } else { 17 } }
+}
+/// Where the sound data of the frame start.
+pub fn Head.main_at(h: Head) -> u64 { HEAD + h.check + h.side() }

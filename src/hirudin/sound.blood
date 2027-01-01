@@ -1,0 +1,63 @@
+/// Makes an MP3 file from the sound of YouTube. Both steps are packages of smear, see `vendor/smear/README.md`.
+namespace mesu.hirudin
+
+/// Puts an MP3 file in the place of the M4A file at `path`. The sound between the two steps lies on the disk, with about
+/// 10 MB for each minute. `wav` and `made` are names for what this function needs, and nothing is left there.
+priv fn turn_into_mp3(path: str, wav: str, made: str, kbits: u64) needs { std.sys.Fs, std.tasks.Tasks, Front } fails { Trouble, Stopped, std.sys.IoError } {
+    defer { let _ = try std.sys.Fs.remove(wav) }
+    try {
+        unpack(path, wav)?
+        go_on()?
+        pack(wav, made, kbits)?
+        std.sys.Fs.rename(made, path)?
+    } catch {
+        e => {
+            let _ = try std.sys.Fs.remove(made)
+            fail e
+        }
+    }
+}
+
+priv fn unpack(path: str, wav: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble, std.sys.IoError } {
+    let (rate, channels) = sound_in(path)?
+    try { aac.decode_track(path, 0, rate, channels, false, false, wav)? } catch {
+        aac.Refused { why } => fail no_mp3(why)
+        mp4.Bad { why } => fail no_mp3(why)
+        _ => ?
+    }
+}
+
+/// Samples in a second, and channels.
+priv fn sound_in(path: str) -> (u64, u64) needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    try {
+        let song = aac.read_song(mp4.Movie.read(file)?)?
+        (song.rate, song.channels)
+    } catch {
+        aac.Refused { why } => fail no_mp3(why)
+        mp4.Bad { why } => fail no_mp3(why)
+        _ => ?
+    }
+}
+
+priv fn pack(wav: str, made: str, kbits: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble, std.sys.IoError } {
+    let input = std.sys.Fs.open(wav, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let output = std.sys.Fs.open(made, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move output)
+    try {
+        let sound = mp3.read_wav(input)?
+        let row: u64 = match sound.rate { 44100 => 0, 48000 => 1, _ => 2 }
+        let writers = [mp3.Writer.new() for _ in 0..std.num.max(std.tasks.Tasks.width(), 1)]
+        let _ = mp3.press(mp3.Press.new(row, sound.channels, kbits), sound, input, output, mut writers)?
+    } catch {
+        mp3.Bad { why } => fail no_mp3(why)
+        _ => ?
+    }
+}
+
+/// The packages say in words alone when the disk was the problem, as in "cannot write the output".
+priv fn no_mp3(why: str) -> Trouble {
+    if why.starts_with("cannot ") { .Disk { reason: "the MP3 step $why" } } else { .Changed { lacks: "sound that can become an MP3 file ($why)" } }
+}

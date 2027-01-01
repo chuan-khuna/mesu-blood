@@ -10,10 +10,15 @@ priv const TWINS: [(str, str); 9] = [
     ("<", "＜"), (">", "＞"), (":", "："), ("\"", "＂"), ("/", "／"), ("\\", "＼"), ("|", "｜"), ("?", "？"), ("*", "＊"),
 ]
 
-priv fn file_name(post: Post, id: str, tracks: Vec<Format>) -> str {
+priv fn file_name(post: Post, id: str, tracks: Vec<Format>, sound: SoundFile = .M4a) -> str {
     let title = title_for_file(post.title)
     let quality = tracks[0].quality
-    if quality == 0 { return "$title [$id].m4a" }
+    if quality == 0 {
+        return match sound {
+            .M4a => "$title [$id].m4a"
+            .Mp3 { kbits } => "$title (${kbits}k) [$id].mp3"
+        }
+    }
     "$title (${quality}p${if tracks.len() == 1 { ", no sound" } else { "" }}) [$id].mp4"
 }
 

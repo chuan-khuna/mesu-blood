@@ -1,0 +1,302 @@
+/// How much noise each scalefactor band may have before it is heard.
+///
+/// This follows the second psychoacoustic model in the informative annex D of ISO/IEC 11172-3. For every granule 1024 samples
+/// go through a Fourier transform. The energies are grouped into parts of about a third of a Bark. What can be predicted
+/// from the two transforms before is taken for a tone, the rest for noise; tones cover less. Both spread to their
+/// neighbours, and the sum, lowered by an amount between those for tones and for noise, is what may be added unheard. The
+/// absolute size does not matter much: at a fixed bit rate the encoder scales all of it until the bits fit.
+namespace mp3
+
+pub const PARTS: u64 = 72
+const BINS: u64 = 513
+
+pub struct Ear {
+    /// For each bin and each line its part; the bins of each part; the influence of part q on part p at p * PARTS + q.
+    bin_part: Vec<u16>,
+    line_part: Vec<u16>,
+    size: Vec<f32>,
+    count: u64,
+    spread: Vec<f32>,
+    /// How many dB the threshold lies under noise and under a tone, and the threshold in quiet for one bin, for each part.
+    noise: Vec<f32>,
+    tone: Vec<f32>,
+    quiet: Vec<f32>,
+    /// For the thirteen bands of short blocks: influence at p * 13 + q, and quiet for one line.
+    short_spread: Vec<f32>,
+    short_quiet: Vec<f32>,
+    /// The window and the twiddle factors of the transform.
+    window: Vec<f32>,
+    turn_re: Vec<f32>,
+    turn_im: Vec<f32>,
+}
+
+/// Numbers that were chosen by trial: how many dB the threshold lies under noise and under a tone at 0 and at 24 Bark; the
+/// level of full scale; how high the threshold in quiet may rise; and the same step under noise for short blocks.
+const TUNE: [f64; 7] = [18.0, 2.0, 28.0, 12.0, 96.0, 3.0, 6.0]
+/// How much more than in the granule before may be covered, which keeps noise from running ahead of a loud sound.
+const RISE: f32 = 2.0
+
+/// When all masks are scaled by a factor, those of low bands are scaled by a lower power of it than those of high bands:
+/// with bits to spare the low bands are fine already, and without them their noise is the most annoying. Chosen by trial.
+const BEND: f64 = 0.3
+
+/// This power for each band of `b`.
+pub fn bends(b: Bands, rate: u64) -> [f32; 40] {
+    let out: [f32; 40] = [1.0; 40]
+    let start: u64 = 0
+    for i in 0..b.count {
+        // Lines of short blocks are three times as wide, and three windows lie one after the other.
+        let n = b.stops[i] - start
+        let mid = if b.long > 0 { (start.to_f64() + n.to_f64() / 2.0) / 1152.0 } else {
+            let s = i / 3
+            (start - (i - s * 3) * n).to_f64() / 1152.0 + n.to_f64() / 768.0
+        }
+        out[i] = (1.0 + BEND * (std.f64.min(bark(mid * rate.to_f64()) / 24.0, 1.0) - 0.5) * 2.0).to_f32()
+        start = b.stops[i]
+    }
+    out
+}
+
+priv fn under(k: u64, bark: f64) -> f64 { TUNE[k] + (TUNE[k + 1] - TUNE[k]) * std.f64.min(bark / 24.0, 1.0) }
+
+priv fn bark(hz: f64) -> f64 { 13.0 * std.f64.atan(0.00076 * hz) + 3.5 * std.f64.atan(hz / 7500.0 * (hz / 7500.0)) }
+
+/// The threshold in quiet as an energy, full scale being `TUNE[4]` dB (Terhardt 1979).
+priv fn quiet_at(hz: f64) -> f64 {
+    let k = std.f64.max(hz, 20.0) / 1000.0
+    let db = 3.64 * std.f64.pow(k, -0.8) - 6.5 * std.f64.exp(-0.6 * (k - 3.3) * (k - 3.3)) + 0.001 * k * k * k * k
+    std.f64.pow(10.0, (std.f64.min(db, TUNE[5]) - TUNE[4]) / 10.0)
+}
+
+/// The spreading function of Schroeder, Atal and Hall (1979); `d` is the distance upwards in Bark.
+priv fn spreading(d: f64) -> f64 {
+    let x = d + 0.474
+    std.f64.pow(10.0, (15.81 + 7.5 * x - 17.5 * std.f64.sqrt(1.0 + x * x)) / 10.0)
+}
+
+pub fn Ear.new(row: u64) -> Ear {
+    let e = Ear {
+        bin_part: Vec.filled(BINS, 0), line_part: Vec.filled(576, 0), size: Vec.filled(PARTS, 0.0), count: 0, spread: Vec.filled(PARTS * PARTS, 0.0),
+        noise: Vec.filled(PARTS, 0.0), tone: Vec.filled(PARTS, 0.0), quiet: Vec.filled(PARTS, 0.0),
+        short_spread: Vec.filled(169, 0.0), short_quiet: Vec.filled(13, 0.0), window: [], turn_re: [], turn_im: [],
+    }
+    let rate = RATES[row].to_f64()
+    let place: Vec<f64> = Vec.filled(PARTS, 0.0)
+    let start: f64 = 0.0
+    let p: u64 = 0
+    for k in 0..BINS {
+        let hz = k.to_f64() * rate / 1024.0
+        let b = bark(hz)
+        if b - start >= 0.33 && p + 1 < PARTS {
+            p += 1
+            start = b
+        }
+        e.bin_part[k] = p.to_u16()
+        e.size[p] += 1.0
+        place[p] += b
+        e.quiet[p] += quiet_at(hz).to_f32()
+    }
+    e.count = p + 1
+    for l in 0..576u64 { e.line_part[l] = e.bin_part[std.num.min(((l.to_f64() + 0.5) * 1024.0 / 1152.0 + 0.5).to_u64(), 512)] }
+    for i in 0..e.count {
+        place[i] = place[i] / e.size[i].to_f64()
+        e.quiet[i] = e.quiet[i] / e.size[i]
+        e.noise[i] = under(0, place[i]).to_f32()
+        e.tone[i] = under(2, place[i]).to_f32()
+    }
+    for i in 0..e.count {
+        let sum: f64 = 0.0
+        for q in 0..e.count { sum += spreading(place[i] - place[q]) }
+        for q in 0..e.count { e.spread[i * PARTS + q] = (spreading(place[i] - place[q]) / sum).to_f32() }
+    }
+    let at: [f64; 13] = [0.0; 13]
+    for i in 0..13u64 {
+        let mid = (SHORT_BANDS[row * 14 + i] + SHORT_BANDS[row * 14 + i + 1]).to_f64() / 2.0 * rate / 384.0
+        at[i] = bark(mid)
+        e.short_quiet[i] = quiet_at(mid).to_f32()
+    }
+    for i in 0..13u64 {
+        let sum: f64 = 0.0
+        for q in 0..13u64 { sum += spreading(at[i] - at[q]) }
+        for q in 0..13u64 { e.short_spread[i * 13 + q] = (spreading(at[i] - at[q]) / sum * std.f64.pow(10.0, -(under(0, at[q]) + TUNE[6]) / 10.0)).to_f32() }
+    }
+    for i in 0..1024u64 {
+        // The factor makes the energy of a bin as large as that of a line of the MDCT, for noise.
+        e.window.push(((0.5 - 0.5 * std.f64.cos(std.f64.TAU * (i.to_f64() + 0.5) / 1024.0)) * 0.0030).to_f32())
+        e.turn_re.push(std.f64.cos(std.f64.TAU * i.to_f64() / 1024.0).to_f32())
+        e.turn_im.push((-std.f64.sin(std.f64.TAU * i.to_f64() / 1024.0)).to_f32())
+    }
+    e
+}
+
+/// The Fourier transform of 1024 complex numbers, in place, after Stockham. `tr` and `ti` are room to work.
+@inline(never)
+@overflow(wrap)
+pub fn transform(e: Ear, mut re: [f32; 1024], mut im: [f32; 1024]) {
+    let tr: [f32; 1024] = [0.0; 1024]
+    let ti: [f32; 1024] = [0.0; 1024]
+    let turns_re = e.turn_re.view_of()[0..1024]
+    let turns_im = e.turn_im.view_of()[0..1024]
+    let s: u64 = 1
+    for _ in 0..5u64 {
+        pass(turns_re, turns_im, s, re, im, mut tr, mut ti)
+        pass(turns_re, turns_im, s * 2, tr, ti, mut re, mut im)
+        s = s * 4
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pass(turns_re: [f32], turns_im: [f32], s: u64, xr: [f32; 1024], xi: [f32; 1024], mut yr: [f32; 1024], mut yi: [f32; 1024]) {
+    let m = 512 / s
+    for p in 0..m {
+        let wr = turns_re[(p * s) & 1023]
+        let wi = turns_im[(p * s) & 1023]
+        let a = p * s
+        let b = a + 512
+        let to = 2 * a
+        if s >= 8 {
+            let vr = all(wr)
+            let vi = all(wi)
+            let q: u64 = 0
+            while q < s {
+                let ar = put(xr, a + q)
+                let ai = put(xi, a + q)
+                let br = put(xr, b + q)
+                let bi = put(xi, b + q)
+                ar.add(br).store_slice(mut yr, to + q)
+                ai.add(bi).store_slice(mut yi, to + q)
+                let dr = ar.sub(br)
+                let di = ai.sub(bi)
+                dr.mul(vr).sub(di.mul(vi)).store_slice(mut yr, to + s + q)
+                fma(dr, vi, di.mul(vr)).store_slice(mut yi, to + s + q)
+                q += 8
+            }
+        } else {
+            for q in 0..s {
+                let dr = xr[(a + q) & 1023] - xr[(b + q) & 1023]
+                let di = xi[(a + q) & 1023] - xi[(b + q) & 1023]
+                yr[(to + q) & 1023] = xr[(a + q) & 1023] + xr[(b + q) & 1023]
+                yi[(to + q) & 1023] = xi[(a + q) & 1023] + xi[(b + q) & 1023]
+                yr[(to + s + q) & 1023] = dr * wr - di * wi
+                yi[(to + s + q) & 1023] = dr * wi + di * wr
+            }
+        }
+    }
+}
+
+/// The transforms of the last three granules of one channel, and what the last one but this covered.
+pub struct Memory { re: Vec<f32>, im: Vec<f32>, now: u64, before: [f32; 128] }
+
+pub fn Memory.new() -> Memory { Memory { re: Vec.filled(3 * BINS, 0.0), im: Vec.filled(3 * BINS, 0.0), now: 0, before: [1.0e30; 128] } }
+
+/// Listens to one granule: `l` and `r` are 1024 samples of both channels; the noise that is covered for one line in each part
+/// goes to `out_l` and `out_r`.
+pub fn listen(e: Ear, l: [f32], r: [f32], both: bool, mut m: Vec<Memory>, mut out_l: [f32; 128], mut out_r: [f32; 128]) {
+    let re: [f32; 1024] = [0.0; 1024]
+    let im: [f32; 1024] = [0.0; 1024]
+    for i in 0..1024u64 {
+        re[i] = l[i] * e.window[i]
+        if both { im[i] = r[i] * e.window[i] }
+    }
+    transform(e, mut re, mut im)
+    for ch in 0..(if both { 2u64 } else { 1 }) {
+        let now = (m[ch].now + 1) % 3
+        m[ch].now = now
+        for k in 0..BINS {
+            let j = (1024 - k) & 1023
+            // Two real signals in one complex transform.
+            let (a, b) = if ch == 0 { ((re[k] + re[j]) * 0.5, (im[k] - im[j]) * 0.5) } else { ((im[k] + im[j]) * 0.5, (re[j] - re[k]) * 0.5) }
+            m[ch].re[now * BINS + k] = a
+            m[ch].im[now * BINS + k] = b
+        }
+        if ch == 0 { cover(e, mut m[ch], mut out_l) } else { cover(e, mut m[ch], mut out_r) }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn cover(e: Ear, mut m: Memory, mut out: [f32; 128]) {
+    let a = m.now * BINS
+    let b = (m.now + 2) % 3 * BINS
+    let c = (m.now + 1) % 3 * BINS
+    let sum: [f32; 128] = [0.0; 128]
+    let odd: [f32; 128] = [0.0; 128]
+    for k in 0..BINS {
+        let xr = m.re[a + k]
+        let xi = m.im[a + k]
+        let yr = m.re[b + k]
+        let yi = m.im[b + k]
+        let zr = m.re[c + k]
+        let zi = m.im[c + k]
+        let e0 = xr * xr + xi * xi
+        let s1 = std.f32.sqrt(yr * yr + yi * yi) + 1.0e-12
+        let s2 = std.f32.sqrt(zr * zr + zi * zi) + 1.0e-12
+        // A steady tone turns and grows as it did before: size 2 s1 - s2 and the angle of y * y / z.
+        let size = 2.0 * s1 - s2
+        let f = size / (s1 * s1 * s2)
+        let sr = yr * yr - yi * yi
+        let si = 2.0 * yr * yi
+        let pr = (sr * zr + si * zi) * f
+        let pi = (si * zr - sr * zi) * f
+        let d = std.f32.sqrt((xr - pr) * (xr - pr) + (xi - pi) * (xi - pi)) / (std.f32.sqrt(e0) + size.abs() + 1.0e-12)
+        let p = e.bin_part[k].to_u64() & 127
+        sum[p] += e0
+        odd[p] += e0 * std.f32.min(d, 1.0)
+    }
+    for p in 0..e.count {
+        let row = e.spread.view_of()[p * PARTS..p * PARTS + PARTS]
+        let s: f32 = 1.0e-20
+        let o: f32 = 0.0
+        for q in 0..e.count {
+            s += row[q] * sum[q]
+            o += row[q] * odd[q]
+        }
+        let tonal = std.f32.clamp(-0.299 - 0.43 * std.f32.ln(o / s + 1.0e-6), 0.0, 1.0)
+        let db = e.noise[p] + (e.tone[p] - e.noise[p]) * tonal
+        let level = s * std.f32.exp2(db * -0.33219280948873623) / e.size[p]
+        out[p] = std.f32.max(std.f32.min(level, m.before[p] * RISE), e.quiet[p])
+        m.before[p] = level
+    }
+}
+
+/// The allowed noise energy in each band of a long block.
+@inline(never)
+@overflow(wrap)
+pub fn long_masks(e: Ear, level: [f32; 128], b: Bands, mut out: [f32; 40]) {
+    let l: u64 = 0
+    for i in 0..b.count {
+        let s: f32 = 0.0
+        while l < b.stops[i] {
+            s += level[e.line_part[l].to_u64() & 127]
+            l += 1
+        }
+        out[i] = s
+    }
+}
+
+/// The same for the 39 bands of three short blocks. `x` is in coded order.
+@inline(never)
+pub fn short_masks(e: Ear, x: [f32; 640], b: Bands, mut out: [f32; 40]) {
+    let sum: [f32; 40] = [0.0; 40]
+    let size: [f32; 40] = [1.0; 40]
+    let l: u64 = 0
+    for i in 0..b.count {
+        size[i] = (b.stops[i] - l).to_f32()
+        while l < b.stops[i] {
+            sum[i] += x[l] * x[l]
+            l += 1
+        }
+    }
+    for w in 0..3u64 {
+        for i in 0..13u64 {
+            let s: f32 = 0.0
+            for q in 0..13u64 {
+                // What was loud a moment ago still covers a little.
+                let en = sum[q * 3 + w] + if w > 0 { sum[q * 3 + w - 1] * 0.2 } else { 0.0 }
+                s += e.short_spread[i * 13 + q] * en
+            }
+            out[i * 3 + w] = std.f32.max(s, e.short_quiet[i] * size[i * 3 + w])
+        }
+    }
+}

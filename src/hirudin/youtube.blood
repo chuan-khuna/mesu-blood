@@ -74,7 +74,7 @@ priv fn read_player(text: str) -> Post fails { std.json.Bad, Trouble } {
     while list.next_elem()? is .Some(f) { if read_format(f, seconds)? is .Some(format) { formats.push(format) } }
     // A client that YouTube closes still gets the list, but the addresses are gone from it.
     if formats.is_empty() { fail Trouble.Changed { lacks: "an address for any file" } }
-    Post { title: about.str_or("title", "")?, author: about.str_or("author", "")?, formats }
+    Post { title: about.str_or("title", "")?, author: about.str_or("author", "")?, seconds, formats }
 }
 
 /// Absent when this program cannot use the format.
@@ -105,7 +105,8 @@ priv fn read_format(f: std.json.Cursor, seconds: u64) -> Option<Format> fails { 
         id, address, is_video, bytes, worth,
         codec: between(kind, "codecs=\"", "\"") ?? "",
         quality: if is_video { std.num.min(f.u64_or("width", 0)?, f.u64_or("height", 0)?) } else { 0 },
-        bitrate: f.u64_or("bitrate", 0)?,
+        bitrate: f.u64_or("bitrate", 0)?
+        channels: if is_video { 0 } else { f.u64_or("audioChannels", 2)? }
     })
 }
 

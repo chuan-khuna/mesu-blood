@@ -1,0 +1,190 @@
+/// Finding the frames of a file.
+///
+/// The file is read once from start to end. Everything else - which frames there are, where their samples go in the output,
+/// how many samples to leave out at the ends - follows from this list.
+namespace mp3
+
+@derive(Copy)
+pub struct Spot { at: u64, head: u32 }
+
+pub struct Index {
+    frames: Vec<Spot>,
+    /// The first frame of sound; the others must have the same sampling rate.
+    first: Head,
+    /// The highest number of channels of any frame.
+    channels: u64,
+    /// Samples to leave out at the start and at the end.
+    skip: u64,
+    drop: u64,
+    /// Bytes that belonged to no frame and no tag.
+    junk: u64,
+}
+
+/// Frames in a row that must fit together before the first one is believed.
+const CHAIN: u64 = 3
+/// So many bytes without a frame at the start, and it is not taken for an MP3 file.
+const MOST_JUNK: u64 = 1048576
+const BLOCK: u64 = 1048576
+
+/// A window on the file that moves forward.
+pub struct Reader { size: u64, base: u64, buf: std.bytes.Bytes }
+
+pub fn Reader.new(size: u64) -> Reader { Reader { size, base: 0, buf: std.bytes.Bytes.with_capacity(BLOCK + 65536) } }
+
+/// Makes the bytes `at` to `at + len` present, as far as the file has them, and says how many of them there are.
+@inline
+priv fn Reader.need(mut r: Reader, fd: std.os.Fd, at: u64, len: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if at >= r.base && at + len <= r.base + r.buf.len() { return len }
+    r.refill(fd, at)?
+    let there = r.base + r.buf.len() - at
+    if there < len { there } else { len }
+}
+
+@inline(never)
+priv fn Reader.refill(mut r: Reader, fd: std.os.Fd, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    r.buf.clear()
+    r.base = at
+    while r.buf.len() < BLOCK && at + r.buf.len() < r.size {
+        let n = std.sys.Fs.read_at(fd, at + r.buf.len(), BLOCK - r.buf.len(), mut r.buf)?
+        if n == 0 { break }
+    }
+}
+
+/// Up to four bytes as a number, the first one highest.
+priv fn Reader.word(mut r: Reader, fd: std.os.Fd, at: u64) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if at >= r.size || r.need(fd, at, 4)? < 4 { return 0 }
+    std.bytes.load_u32_be(r.buf.view_of(), at - r.base)
+}
+
+/// The length of an ID3v2 or APE tag that starts at `at`, or 0. An ID3v1 tag has 128 bytes.
+priv fn Reader.tag(mut r: Reader, fd: std.os.Fd, at: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = r.need(fd, at, 32)?
+    let from = at - r.base
+    let b = r.buf.view_of()[from..from + n]
+    if n >= 10 && std.bytes.eq(b[0..3], b"ID3") && b[3] != 255 && b[4] != 255 && (b[6] | b[7] | b[8] | b[9]) < 128 {
+        let len = (b[6].to_u64() << 21) | (b[7].to_u64() << 14) | (b[8].to_u64() << 7) | b[9].to_u64()
+        return len + if (b[5] & 0x10) != 0 { 20 } else { 10 }
+    }
+    if n >= 3 && std.bytes.eq(b[0..3], b"TAG") && r.size - at == 128 { return 128 }
+    if n >= 32 && std.bytes.eq(b[0..8], b"APETAGEX") {
+        // The length counts the items and the footer; a header, if this is one, comes on top.
+        let len = std.bytes.load_u32_le(b, 12).to_u64()
+        return if (std.bytes.load_u32_le(b, 20) & 0x20000000) != 0 { len + 32 } else { 32 }
+    }
+    0
+}
+
+/// The same sampling rate and version.
+priv fn alike(a: Head, b: Head) -> bool { a.row == b.row }
+
+/// Whether a run of frames starts at `at`: `CHAIN` in a row, or fewer that end exactly with the file or before a tag.
+priv fn Reader.chain(mut r: Reader, fd: std.os.Fd, start: u64, like: Option<Head>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = start
+    let want = like
+    for i in 0..CHAIN {
+        if i > 0 && (at == r.size || (at < r.size && r.tag(fd, at)? > 0)) { return true }
+        let .Some(h) = read_head(r.word(fd, at)?) else { return false }
+        if want is .Some(w) && !alike(w, h) { return false }
+        want = .Some(h)
+        at += h.len
+    }
+    true
+}
+
+/// What the first frame of many files holds instead of sound: "Xing" or "Info" with the number of frames, and from some
+/// encoders the samples to leave out.
+@derive(Copy)
+priv struct Note { frames: Option<u64>, delay: Option<(u64, u64)> }
+
+priv fn read_note(h: Head, f: [u8]) -> Option<Note> {
+    // Some programs write a check sum into the header but do not leave room for it here.
+    let at = h.main_at()
+    if f.len() >= at + 8 && h.check == 2 && !is_note(f[at..at + 4]) { at -= 2 }
+    if f.len() >= HEAD + 32 + 26 && std.bytes.eq(f[36..40], b"VBRI") { return .Some(Note { frames: .Some(std.bytes.load_u32_be(f, 50).to_u64()), delay: .None }) }
+    if f.len() < at + 8 || !is_note(f[at..at + 4]) { return .None }
+    let flags = std.bytes.load_u32_be(f, at + 4)
+    let n = Note { frames: .None, delay: .None }
+    at += 8
+    if (flags & 1) != 0 {
+        if f.len() < at + 4 { return .Some(n) }
+        n.frames = .Some(std.bytes.load_u32_be(f, at).to_u64())
+        at += 4
+    }
+    if (flags & 2) != 0 { at += 4 }
+    if (flags & 4) != 0 { at += 100 }
+    if (flags & 8) != 0 { at += 4 }
+    // 9 bytes name of the encoder, 12 of other things, then twice 12 bits.
+    if f.len() >= at + 24 && f[at] != 0 {
+        let v = std.bytes.load_u24_be(f, at + 21).to_u64()
+        n.delay = .Some((v >> 12, v & 4095))
+    }
+    .Some(n)
+}
+
+priv fn is_note(b: [u8]) -> bool { std.bytes.eq(b, b"Xing") || std.bytes.eq(b, b"Info") }
+
+/// Samples by which every decoder of this kind is late: 528 and one.
+pub const LATE: u64 = 529
+
+/// Lists the frames of an open file.
+pub fn find_frames(fd: std.os.Fd) -> Index needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let size = std.sys.Fs.size(fd)?
+    let r = Reader.new(size)
+    let x = Index { frames: [], first: Head { row: 0, channels: 0, kbits: 0, len: 0, check: 0, middle_side: false, intensity: false }, channels: 0, skip: 0, drop: 0, junk: 0 }
+    let at: u64 = 0
+    let first: Option<Head> = .None
+    // Whether the last frame ended here, so that one good header is enough.
+    let sure = false
+    let looked = false
+    let promised: Option<u64> = .None
+    while at < size {
+        let w = r.word(fd, at)?
+        let good = false
+        if read_head(w) is .Some(h) {
+            good = if first is .Some(f) && sure { alike(f, h) } else { r.chain(fd, at, first)? }
+            if good {
+                if at + h.len > size { break }
+                if !looked {
+                    looked = true
+                    first = .Some(h)
+                    x.first = h
+                    let n = r.need(fd, at, h.len)?
+                    let from = at - r.base
+                    if read_note(h, r.buf.view_of()[from..from + n]) is .Some(note) {
+                        if note.delay is .Some((before, after)) {
+                            x.skip = before + LATE
+                            x.drop = if after > LATE { after - LATE } else { 0 }
+                        }
+                        promised = note.frames
+                        at += h.len
+                        sure = true
+                        continue
+                    }
+                }
+                x.frames.push(Spot { at, head: w })
+                if h.channels > x.channels { x.channels = h.channels }
+                at += h.len
+                sure = true
+                continue
+            }
+        }
+        sure = false
+        let tag = r.tag(fd, at)?
+        if tag > 0 {
+            if tag > size - at { break }
+            at += tag
+            sure = first is .Some(_)
+            continue
+        }
+        if first is .Some(f) && read_head(w) is .Some(h) && !alike(f, h) && r.chain(fd, at, .None)? {
+            fail Bad { why: "the sampling rate changes from ${f.rate()} to ${h.rate()} at byte $at" }
+        }
+        at += 1
+        x.junk += 1
+        if first is .None && x.junk > MOST_JUNK { fail Bad { why: "no MPEG Layer III frames in the first ${MOST_JUNK} bytes" } }
+    }
+    if x.frames.is_empty() { fail Bad { why: "no MPEG Layer III frames" } }
+    // The padding at the end is only there when the file is whole.
+    if promised is .Some(n) && n != x.frames.len() { x.drop = 0 }
+    x
+}

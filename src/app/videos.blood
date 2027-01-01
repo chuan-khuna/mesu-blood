@@ -1,5 +1,5 @@
-/// The YouTube tool, as one value inside `State`: a list of videos to save, the one that loads now, and what came of
-/// the others. The window keeps the list, and each run saves one video.
+/// The YouTube tool, as one value inside `State`: the links that the person looks at now, a list of videos to save, the
+/// one that loads, and what came of the others. The window keeps the list, and each run saves one video.
 namespace mesu
 
 @derive(Copy, Eq, Show)
@@ -18,11 +18,27 @@ pub enum VideoPhase {
 /// Whether a run can still change files.
 pub fn VideoPhase.is_active(p: VideoPhase) -> bool { !(p is .Idle) }
 
+/// What the field holds. The person chooses for it, and then it goes to the list.
+pub enum VideoLook {
+    /// No link, or something else beside it.
+    Nothing
+    /// YouTube is asked what it has.
+    Asking { link: mesu.hirudin.Link }
+    Known { info: mesu.hirudin.Info }
+    Failed { link: mesu.hirudin.Link, problem: str }
+    /// Nobody asks about each of them, so the person chooses for all without their sizes.
+    Several { links: Vec<mesu.hirudin.Link> }
+}
+
 pub struct Videos {
-    /// The links as they were typed. Start takes the good ones out.
+    /// The links as they were typed or pasted.
     pub links: str = ""
-    /// A sentence for the field, when Start cannot use what is in it.
+    /// A sentence for the field, when nothing can be found with what is in it.
     pub link_problem: Option<str> = .None
+    pub look: VideoLook = .Nothing
+    /// The picture that the person chose for `VideoLook.Known`. 0 when the video has none.
+    pub picked: u64 = 0
+    /// What the person chose last. It is the first offer for the next link.
     pub choices: VideoChoices = VideoChoices {}
     /// The folder `videos` beside the program.
     pub usual_folder: str
@@ -49,18 +65,28 @@ pub struct Videos {
 pub enum VideosMsg {
     // From the person.
     LinksEdited { text: str }
+    /// Asks about the link of the field again, or says what is wrong with it.
+    FindAsked
     Chosen { choice: VideoChoice }
+    /// Another picture for this video alone.
+    Picked { quality: u64 }
     FolderAsked
-    /// Adds the links of the field to the list, and begins with the first video when no run goes on.
-    StartAsked
+    /// Moves the videos of the field to the list, and begins with the first one when no run goes on.
+    DownloadAsked
+    /// The key Enter in the field: Download when that is possible, and else Find.
+    EnterPressed
+    ContinueAsked
     StopAsked
     /// Empties the list.
     ClearAsked
     RetryAsked
 
-    /// From the run.
+    // From the tasks.
+    Looked { link: mesu.hirudin.Link, looked: mesu.hirudin.Looked }
     Run { event: mesu.hirudin.Event }
 }
+
+pub fn Videos.is_looking(l: Videos) -> bool { l.look is .Asking { .. } }
 
 /// Where the next video goes.
 pub fn Videos.next_folder(l: Videos) -> str { if l.choices.folder.is_empty() { l.usual_folder.clone() } else { l.choices.folder.clone() } }
@@ -73,19 +99,18 @@ pub fn State.update_videos(mut s: State, move msg: VideosMsg, mut cmds: ui.Cmds<
         .LinksEdited { text } => {
             s.videos.links = text
             s.videos.link_problem = .None
+            s.read_video_links()
         }
+        .FindAsked => s.find_video(mut cmds)
         .Chosen { choice } => {
             s.videos.choices.take(choice)
             s.asks.push(.RememberVideos { choice })
         }
+        .Picked { quality } => s.videos.picked = quality
         .FolderAsked => s.asks.push(.PickPath { what: .VideosFolder })
-        .StartAsked => {
-            if s.is_closing { return }
-            s.notice = .None
-            s.videos.take_links()
-            if s.videos.link_problem.is_some() { cmds.focus(video_links_id()) }
-            s.next_video()
-        }
+        .DownloadAsked => s.download_videos(mut cmds)
+        .EnterPressed => if s.videos.can_download() { s.download_videos(mut cmds) } else if !s.videos.is_looking() { s.find_video(mut cmds) }
+        .ContinueAsked => { if !s.is_closing { s.next_video() } }
         .StopAsked => s.stop_videos()
         .ClearAsked => {
             s.videos.waiting.clear()
@@ -97,24 +122,105 @@ pub fn State.update_videos(mut s: State, move msg: VideosMsg, mut cmds: ui.Cmds<
             s.videos.files.begin_retry()
             s.next_video()
         }
+        .Looked { link, looked } => s.videos.hear_look(link, move looked)
         .Run { event } => s.hear_videos(event, mut cmds)
     }
 }
 
-/// Moves the links of the field to the list. What is no link stays in the field.
-priv fn Videos.take_links(mut l: Videos) {
-    let rest: Vec<str> = []
-    for word in std.text.split_whitespace(l.links) {
+/// Finds out what the field holds now. A single link that is complete asks YouTube at once.
+priv fn State.read_video_links(mut s: State) {
+    let links: Vec<mesu.hirudin.Link> = []
+    for word in std.text.split_whitespace(s.videos.links) {
         let .Ok(link) = try mesu.hirudin.Link.parse(word) else {
-            rest.push(word.clone())
-            continue
+            s.videos.look = .Nothing
+            return
         }
-        l.add(mesu.hirudin.Job { link, folder: l.next_folder(), wish: l.choices.wish, client: l.choices.client.clone() })
+        if !links.contains(link) { links.push(link) }
     }
-    l.link_problem = if !rest.is_empty() { .Some("This is no link to a YouTube video. Mesu takes single videos, and no channels or playlists.") }
-        else if l.links.trim().is_empty() && l.waiting.is_empty() && !l.phase.is_active() { .Some("Paste the link to a YouTube video first.") }
-        else { .None }
-    l.links = std.text.join(rest, " ")
+    if links.is_empty() { s.videos.look = .Nothing }
+    else if links.len() > 1 { s.videos.look = .Several { links } }
+    else if !s.videos.is_about(links[0]) { s.look_at(links[0]) }
+}
+
+/// Whether `look` already tells about this link.
+priv fn Videos.is_about(l: Videos, wanted: mesu.hirudin.Link) -> bool {
+    match l.look {
+        .Asking { link } => link == wanted
+        .Known { info } => info.link == wanted
+        .Failed { link, .. } => link == wanted
+        .Nothing | .Several { .. } => false
+    }
+}
+
+priv fn State.look_at(mut s: State, link: mesu.hirudin.Link) {
+    s.videos.look = .Asking { link: link.clone() }
+    s.asks.push(.LookAtVideo { link: link.clone(), client: s.videos.choices.client.clone() })
+}
+
+priv fn State.find_video(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.is_closing { return }
+    s.notice = .None
+    // Only a link that failed or is known needs another look. `read_video_links` already saw every other case.
+    let again: Option<mesu.hirudin.Link> = match s.videos.look {
+        .Known { info } => .Some(info.link.clone())
+        .Failed { link, .. } => .Some(link.clone())
+        .Nothing | .Asking { .. } | .Several { .. } => .None
+    }
+    if again is .Some(link) { s.look_at(link) }
+    if s.videos.look is .Nothing {
+        s.videos.link_problem = .Some(if s.videos.links.trim().is_empty() { "Paste the link to a YouTube video first." } else { "This is no link to a YouTube video. Mesu takes single videos, and no channels or playlists." })
+        cmds.focus(video_links_id())
+    }
+}
+
+/// Takes in what YouTube has, unless the person has gone on to another link.
+priv fn Videos.hear_look(mut l: Videos, asked: mesu.hirudin.Link, move looked: mesu.hirudin.Looked) {
+    let is_wanted = if l.look is .Asking { link } { link == asked } else { false }
+    if !is_wanted { return }
+    match move looked {
+        .Known { info } => {
+            l.picked = info.usual_quality(l.choices.most) ?? 0
+            l.look = .Known { info }
+        }
+        .Failed { trouble } => { l.look = .Failed { link: asked.clone(), problem: trouble_words(trouble) } }
+        .Stopped => { l.look = .Nothing }
+    }
+}
+
+/// Why the video of the field cannot be saved with these choices.
+pub fn Videos.gap(l: Videos) -> Option<str> {
+    let .Known { info } = l.look else { return .None }
+    let keep = l.choices.keep
+    if !(keep is .Sound) && info.pictures.is_empty() { return .Some("This video has no picture that Mesu can save. Choose Only sound.") }
+    if keep is .Picture { return .None }
+    let .Some(sound) = info.sound else { return .Some(if info.pictures.is_empty() { "This video has nothing that Mesu can save." } else { "This video has no sound. Choose Without sound." }) }
+    if keep is .Sound && l.choices.sound is .Mp3 { .. } && !sound.can_be_mp3 { return .Some("Mesu cannot make an MP3 file from the sound of this video. Choose M4A.") }
+    .None
+}
+
+pub fn Videos.can_download(l: Videos) -> bool { (l.look is .Known { .. } | .Several { .. }) && l.gap() is .None }
+
+/// What the choices mean for a run. What does not count stays as usual, so that two equal files have equal wishes.
+pub fn Videos.wish(l: Videos) -> mesu.hirudin.Wish {
+    let keep = l.choices.keep
+    if keep is .Sound { return mesu.hirudin.Wish { keep, sound: l.choices.sound } }
+    mesu.hirudin.Wish { keep, quality: if l.look is .Known { .. } { .Exactly { quality: l.picked } } else { .UpTo { most: l.choices.most } } }
+}
+
+priv fn State.download_videos(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.is_closing || !s.videos.can_download() { return }
+    s.notice = .None
+    let wish = s.videos.wish()
+    let links: Vec<mesu.hirudin.Link> = match s.videos.look {
+        .Known { info } => [info.link.clone()]
+        .Several { links } => links.clone()
+        .Nothing | .Asking { .. } | .Failed { .. } => []
+    }
+    for link in move links { s.videos.add(mesu.hirudin.Job { link, folder: s.videos.next_folder(), wish, client: s.videos.choices.client.clone() }) }
+    s.videos.links = ""
+    s.videos.look = .Nothing
+    cmds.focus(video_links_id())
+    s.next_video()
 }
 
 /// The same video twice in the list would load twice.

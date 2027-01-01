@@ -1,0 +1,295 @@
+/// Frames to samples.
+namespace mp3
+
+/// What all threads read.
+pub struct Tools { books: Books, gains: Vec<f32>, shapes: Shapes }
+
+pub fn Tools.new() -> Tools { Tools { books: Books.new(), gains: make_gains(), shapes: Shapes.new() } }
+
+/// What one thread needs to decode a stretch of frames.
+pub struct Decoder {
+    voices: Vec<Voice>,
+    /// The sound data of all frames so far, without headers and side information.
+    data: std.bytes.Bytes,
+    factors: Vec<Factors>,
+    raw: [f32; 640],
+    /// The spectrum of each channel.
+    left: [f32; 640],
+    right: [f32; 640],
+    rows: [f32; 640],
+    steps: [f32; 576],
+    /// The samples of one granule for each channel.
+    pcm: Vec<[f32; 576]>,
+    /// The band tables that were used last, for each channel: row * 3 + shape.
+    layouts: Vec<Bands>,
+    known: [u64; 2],
+    /// For short and mixed blocks: where in the rows a line goes.
+    places: Vec<u16>,
+    placed: u64,
+    /// The frame at hand: its side information, whether that was good, the next bit to read and the end of the sound data.
+    side: Side,
+    fine: bool,
+    at: u64,
+    limit: u64,
+    /// Granules of a channel that could not be read and became silence.
+    lost: u64,
+}
+
+const UNKNOWN: u64 = 1000
+
+/// Zeros behind the sound data, so that a damaged code never reads over the end.
+const MARGIN: u64 = 2048
+
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        voices: [Voice.new(), Voice.new()],
+        data: std.bytes.Bytes.new(),
+        factors: [Factors.new(), Factors.new()],
+        raw: [0.0; 640],
+        left: [0.0; 640],
+        right: [0.0; 640],
+        rows: [0.0; 640],
+        steps: [0.0; 576],
+        pcm: [[0.0; 576], [0.0; 576]],
+        layouts: [bands(0, 0), bands(0, 0)],
+        known: [UNKNOWN; 2],
+        places: Vec.filled(576, 0),
+        placed: UNKNOWN,
+        side: Side { back: 0, shared: [0; 2], parts: [Part {}; 4] },
+        fine: false,
+        at: 0,
+        limit: 0,
+        lost: 0,
+    }
+}
+
+/// Forgets everything that depends on earlier frames.
+pub fn Decoder.reset(mut d: Decoder) {
+    d.voices = [Voice.new(), Voice.new()]
+    d.data.clear()
+}
+
+/// Works out for the lines of short blocks, which come band by band and window by window, their row and column.
+priv fn place(b: Bands, mut out: Vec<u16>) {
+    let start: u64 = 0
+    for i in 0..b.count {
+        for l in start..b.stops[i] {
+            let p = if i < b.long { l } else {
+                // Three times the start of the band among the lines of one window is where its first window starts.
+                let first = start - (b.stops[i] - start) * b.window[i]
+                first + (l - start) * 3 + b.window[i]
+            }
+            out[l] = (p % 18 * 32 + p / 18).to_u16()
+        }
+        start = b.stops[i]
+    }
+}
+
+/// Multiplies each band of `raw` with its factor.
+@inline(never)
+@overflow(wrap)
+priv fn scale(raw: [f32; 640], b: Bands, gains: [f32; 40], end: u64, mut out: [f32; 640]) {
+    let l: u64 = 0
+    for i in 0..b.count {
+        if l >= end { break }
+        let g = std.simd.f32x8.splat(gains[i])
+        let stop = b.stops[i]
+        // What is written over the end of the band is written again by the next one.
+        while l < stop {
+            std.simd.f32x8.load_slice(raw, l).mul(g).store_slice(mut out, l)
+            l += 8
+        }
+        l = stop
+    }
+    while l < 576 {
+        std.simd.f32x8.splat(0.0).store_slice(mut out, l)
+        l += 8
+    }
+}
+
+/// Reads one granule of one channel; returns the line behind the last one that may not be 0.
+priv fn read_part(t: Tools, h: Head, g: u64, ch: u64, less: u64, mut d: Decoder) -> u64 {
+    let p = d.side.parts[g * 2 + ch]
+    let start = d.at
+    d.at += p.bits
+    let end = start + p.bits
+    for i in 0..80u64 { std.simd.f32x8.splat(0.0).store_slice(mut d.raw, i * 8) }
+    let layout = h.row * 3 + p.shape()
+    if d.known[ch] != layout {
+        d.layouts[ch] = bands(h.row, p.shape())
+        d.known[ch] = layout
+    }
+    let last: Option<u64> = .None
+    if end <= d.limit {
+        let at = read_factors(h, p, g == 1, d.side.shared[ch], ch == 1, d.data.view_of(), start, mut d.factors[ch])
+        if at <= end {
+            let first = d.layouts[ch].stops[std.num.min(p.region0, 39)]
+            let second = d.layouts[ch].stops[std.num.min(p.region0 + p.region1 + 1, 39)]
+            let stops = [std.num.min(first, p.pairs), std.num.min(second, p.pairs), p.pairs]
+            last = read_lines(t.books, d.data.view_of(), at, end, p.choices, stops, p.quads, mut d.raw)
+        }
+    } else {
+        d.factors[ch] = Factors.new()
+    }
+    let .Some(n) = last else {
+        d.lost += 1
+        if ch == 0 { d.left = [0.0; 640] } else { d.right = [0.0; 640] }
+        return 0
+    }
+    let gains: [f32; 40] = [0.0; 40]
+    band_gains(t.gains, p, d.layouts[ch], d.factors[ch], less, mut gains)
+    if ch == 0 { scale(d.raw, d.layouts[ch], gains, n, mut d.left) } else { scale(d.raw, d.layouts[ch], gains, n, mut d.right) }
+    n
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn sum_and_difference(mut l: [f32; 640], mut r: [f32; 640], end: u64) {
+    let i: u64 = 0
+    while i < end && i < 576 {
+        let a = std.simd.f32x8.load_slice(l, i)
+        let b = std.simd.f32x8.load_slice(r, i)
+        a.add(b).store_slice(mut l, i)
+        a.sub(b).store_slice(mut r, i)
+        i += 8
+    }
+}
+
+/// Intensity stereo: above the last line of the right channel that is not 0, each band is one sound with a place between left
+/// and right. Below it, and in bands without a place, middle and side are resolved if the frame uses them.
+priv fn intensity(h: Head, b: Bands, f: Factors, fine: bool, mut l: [f32; 640], mut r: [f32; 640]) {
+    // For each window (3 is long) the first band that is empty from there on.
+    let from: [u64; 4] = [0; 4]
+    let start: u64 = 0
+    for i in 0..b.count {
+        for k in start..b.stops[i] {
+            if r[k] != 0.0 {
+                from[b.window[i]] = i + 1
+                break
+            }
+        }
+        start = b.stops[i]
+    }
+    // In mixed blocks the long part is only free when the short part is.
+    if b.long < b.count && (from[0] > 0 || from[1] > 0 || from[2] > 0) { from[3] = b.long }
+    start = 0
+    for i in 0..b.count {
+        let w = b.window[i]
+        // The highest band has no place of its own and takes that of the band below it.
+        let top = if w == 3 { i == 21 } else { i + 3 >= b.count }
+        let j = if !top { i } else if w == 3 { 20u64 } else { i - 3 }
+        // In MPEG-2 the band below may be coded as usual. Then its number is no place, and the reference samples have the
+        // sound in the middle.
+        let pos = if top && !h.is_one() && j < from[w] { 0 } else { f.v[j] }
+        let left: f32 = 1.0
+        let right: f32 = 1.0
+        let placed = i >= from[w] && (pos != f.none[j] || (top && !h.is_one() && j < from[w]))
+        if placed {
+            if h.is_one() {
+                if pos > 6 { placed = false } else {
+                    let ratio = std.f64.tan(pos.to_f64() * std.f64.PI / 12.0)
+                    left = if pos == 6 { 1.0 } else { (ratio / (1.0 + ratio)).to_f32() }
+                    right = if pos == 6 { 0.0 } else { (1.0 / (1.0 + ratio)).to_f32() }
+                }
+            } else if pos > 0 {
+                let k = std.f64.exp2(((pos + 1) / 2).to_f64() / if fine { -4.0 } else { -2.0 }).to_f32()
+                if pos % 2 == 1 { left = k } else { right = k }
+            }
+        }
+        for k in start..b.stops[i] {
+            if placed {
+                r[k] = l[k] * right
+                l[k] = l[k] * left
+            } else if h.middle_side {
+                let a = l[k]
+                let c = r[k]
+                l[k] = (a + c) * 0.70710678118654752440
+                r[k] = (a - c) * 0.70710678118654752440
+            }
+        }
+        start = b.stops[i]
+    }
+}
+
+/// The spectrum of one channel to 576 samples in `d.pcm[ch]`.
+priv fn sound(t: Tools, h: Head, p: Part, ch: u64, end: u64, mut d: Decoder) {
+    let shape = p.shape()
+    let groups: u64 = 0
+    // In mixed blocks two subbands are long ones, at 8000 Hz four.
+    let plain: u64 = if !p.mixed { 0 } else if h.row == 8 { 4 } else { 2 }
+    if shape == 0 {
+        let top = if end == 0 { 0u64 } else if ch == 0 { unalias(t.shapes, mut d.left, end) } else { unalias(t.shapes, mut d.right, end) }
+        groups = std.num.min((top + 143) / 144, 4)
+        if ch == 0 { to_rows(d.left, groups, mut d.rows) } else { to_rows(d.right, groups, mut d.rows) }
+    } else if end > 0 {
+        if d.placed != d.known[ch] {
+            place(d.layouts[ch], mut d.places)
+            d.placed = d.known[ch]
+        }
+        d.rows = [0.0; 640]
+        let most: u64 = 0
+        let x: [f32; 640] = if ch == 0 { d.left } else { d.right }
+        for l in 0..std.num.min(end, 576) {
+            let q = d.places[l].to_u64()
+            d.rows[q] = x[l]
+            if (q & 31) > most { most = q & 31 }
+        }
+        // No alias reduction, not even between the long subbands of a mixed block: the reference samples of ISO/IEC 11172-4
+        // (he_mode) are without it.
+        groups = most / 8 + 1
+    }
+    unmix(t.shapes, d.rows, groups, p.kind, plain, mut d.voices[ch], mut d.steps)
+    polyphase(t.shapes, d.steps, mut d.voices[ch], mut d.pcm[ch])
+}
+
+/// Adds the sound data of a frame. `frame` is the whole frame.
+pub fn Decoder.add(mut d: Decoder, h: Head, frame: [u8]) { d.data.push_bytes(frame[h.main_at()..h.len]) }
+
+/// Reads the side information of a frame whose sound data have been added; `before` is where they start in `d.data`.
+priv fn Decoder.open_frame(mut d: Decoder, h: Head, frame: [u8], before: u64) {
+    let head: [u8; 48] = [0; 48]
+    for i in 0..h.side() { head[i] = frame[HEAD + h.check + i] }
+    d.limit = (before + h.len - h.main_at()) * 8
+    d.fine = false
+    d.side = Side { back: 0, shared: [0; 2], parts: [Part {}; 4] }
+    if read_side(h, head) is .Some(s) {
+        // Data from before the start of the file are not there.
+        if s.back <= before {
+            d.fine = true
+            d.at = (before - s.back) * 8
+            d.side = s
+        }
+    }
+}
+
+/// Decodes granule `g` of a frame, the first one first, into `d.pcm`. The sound data of the frame and at least 511 bytes
+/// before them, if there are so many, are in `d.data`, with `MARGIN` zeros behind them.
+pub fn Decoder.granule(mut d: Decoder, t: Tools, h: Head, frame: [u8], before: u64, g: u64) {
+    if g == 0 { d.open_frame(h, frame, before) }
+    let ends: [u64; 2] = [0; 2]
+    let both = h.middle_side && !h.intensity
+    for ch in 0..h.channels {
+        if d.fine {
+            ends[ch] = read_part(t, h, g, ch, if both { 2 } else { 0 }, mut d)
+        } else {
+            d.lost += 1
+            if ch == 0 { d.left = [0.0; 640] } else { d.right = [0.0; 640] }
+        }
+    }
+    if h.channels == 2 && (both || h.intensity) {
+        let end = std.num.max(ends[0], ends[1])
+        if both {
+            sum_and_difference(mut d.left, mut d.right, end)
+        } else if d.fine {
+            intensity(h, d.layouts[1], d.factors[1], (d.side.parts[g * 2 + 1].compress & 1) == 0, mut d.left, mut d.right)
+        }
+        ends = [end, end]
+    }
+    for ch in 0..h.channels { sound(t, h, d.side.parts[g * 2 + ch], ch, ends[ch], mut d) }
+}
+
+/// To be called behind the last granule of a frame.
+pub fn Decoder.end_frame(mut d: Decoder, h: Head) {
+    // A stereo frame may follow a mono one. Its right side starts from silence, whatever came before.
+    if h.channels == 1 { d.voices[1] = Voice.new() }
+}

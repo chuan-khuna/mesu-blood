@@ -1,0 +1,147 @@
+/// True peak: the highest point of the curve between the samples, found by adding points in between (BS.1770, annex 2).
+namespace loud
+
+/// Samples used for one point: 15 before it, the one before it, and 16 after it.
+pub const TAPS: u64 = 32
+pub const BEFORE: u64 = 15
+pub const AFTER: u64 = 16
+
+/// Filters for the points between two samples. `reach` is the most a point can be above the samples around it.
+pub struct Between { taps: [f32; 96], points: u64, reach: f32 }
+
+/// The modified Bessel function of order 0, for the Kaiser window.
+priv fn bessel(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    for k in 1..60u64 {
+        let h = x / (2.0 * k.to_f64())
+        term = term * h * h
+        sum = sum + term
+    }
+    sum
+}
+
+/// Three points between samples below 96 kHz, one below 192 kHz, none above: at least 176400 points per second for the
+/// usual rates.
+pub fn between(rate: u64) -> Between {
+    let points: u64 = if rate < 88200 { 3 } else if rate < 176400 { 1 } else { 0 }
+    let b = Between { taps: [0.0; 96], points, reach: 1.0 }
+    let beta: f64 = 8.0
+    for p in 0..points {
+        let t = (p + 1).to_f64() / (points + 1).to_f64()
+        let h: [f64; 32] = [0.0; 32]
+        let sum: f64 = 0.0
+        for j in 0..TAPS {
+            let u = j.to_f64() - BEFORE.to_f64() - t
+            let v = u / 16.0
+            let a = std.f64.PI * u
+            let w = if v.abs() < 1.0 { bessel(beta * std.f64.sqrt(1.0 - v * v)) / bessel(beta) } else { 0.0 }
+            h[j] = std.f64.sin(a) / a * w
+            sum = sum + h[j]
+        }
+        let most: f64 = 0.0
+        for j in 0..TAPS {
+            let c = (h[j] / sum).to_f32()
+            b.taps[p * TAPS + j] = c
+            most = most + c.to_f64().abs()
+        }
+        // A little more, for rounding in f32.
+        let r = (most * 1.0001).to_f32()
+        if r > b.reach { b.reach = r }
+    }
+    b
+}
+
+@inline(always)
+priv fn highest(x: [f32], from: u64, to: u64) -> f32 {
+    let m = std.simd.f32x8.splat(0.0)
+    let i = from
+    while i + 8 <= to {
+        m = m.max(std.simd.f32x8.load_slice(x, i).abs())
+        i += 8
+    }
+    let top = m.reduce_max()
+    while i < to {
+        if x[i].abs() > top { top = x[i].abs() }
+        i += 1
+    }
+    top
+}
+
+/// The highest of sample `at + 15` and the points up to the next sample, for eight samples in a row.
+@inline(always)
+priv fn eight(b: Between, x: [f32], at: u64) -> simd<f32, 8> {
+    let top = std.simd.f32x8.load_slice(x, at + BEFORE).abs()
+    if b.points == 3 {
+        let u = std.simd.f32x8.splat(0.0)
+        let v = std.simd.f32x8.splat(0.0)
+        let w = std.simd.f32x8.splat(0.0)
+        for j in 0..TAPS {
+            let s = std.simd.f32x8.load_slice(x, at + j)
+            u = std.simd.f32x8.fma(s, std.simd.f32x8.splat(b.taps[j]), u)
+            v = std.simd.f32x8.fma(s, std.simd.f32x8.splat(b.taps[32 + j]), v)
+            w = std.simd.f32x8.fma(s, std.simd.f32x8.splat(b.taps[64 + j]), w)
+        }
+        top = top.max(u.abs()).max(v.abs()).max(w.abs())
+    } else if b.points == 1 {
+        let u = std.simd.f32x8.splat(0.0)
+        for j in 0..TAPS {
+            u = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, at + j), std.simd.f32x8.splat(b.taps[j]), u)
+        }
+        top = top.max(u.abs())
+    }
+    top
+}
+
+/// Steps in which places that cannot matter are skipped.
+const RUN: u64 = 64
+/// `x` must be this much longer than the samples looked at: 31 for the filters, 7 to fill the last vector.
+pub const MARGIN: u64 = 38
+
+/// Raises each `out[i]` to the highest point from sample `i` (that is `x[i + 15]`) up to the next one, wherever that can
+/// be above `floor`. Elsewhere `out` stays as it is.
+@inline(never)
+pub fn raise_points(b: Between, x: [f32], floor: f32, mut out: [f32]) {
+    assert x.len() >= out.len() + MARGIN
+    let at: u64 = 0
+    while at < out.len() {
+        let to = if out.len() - at < RUN { out.len() } else { at + RUN }
+        if highest(x, at, to + TAPS - 1) * b.reach > floor {
+            let i = at
+            while i + 8 <= to {
+                eight(b, x, i).max(std.simd.f32x8.load_slice(out, i)).store_slice(mut out, i)
+                i += 8
+            }
+            if i < to {
+                let v = eight(b, x, i).to_array()
+                for k in i..to { if v[k - i] > out[k] { out[k] = v[k - i] } }
+            }
+        }
+        at = to
+    }
+}
+
+/// The highest point of `n` samples, or `top` if that is higher.
+@inline(never)
+pub fn highest_point(b: Between, x: [f32], n: u64, top: f32) -> f32 {
+    assert x.len() >= n + MARGIN
+    let best = top
+    let at: u64 = 0
+    while at < n {
+        let to = if n - at < RUN { n } else { at + RUN }
+        if highest(x, at, to + TAPS - 1) * b.reach > best {
+            let i = at
+            while i + 8 <= to {
+                let v = eight(b, x, i).reduce_max()
+                if v > best { best = v }
+                i += 8
+            }
+            if i < to {
+                let v = eight(b, x, i).to_array()
+                for k in 0..to - i { if v[k] > best { best = v[k] } }
+            }
+        }
+        at = to
+    }
+    best
+}

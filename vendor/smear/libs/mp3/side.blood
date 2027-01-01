@@ -1,0 +1,220 @@
+/// Side information, scalefactors, and from both the loudness of every scalefactor band.
+namespace mp3
+
+/// What the side information says about one granule of one channel.
+@derive(Copy)
+pub struct Part {
+    /// Bits of scalefactors and spectrum together.
+    bits: u64 = 0,
+    /// Lines that are coded in pairs.
+    pairs: u64 = 0,
+    gain: u64 = 0,
+    compress: u64 = 0,
+    /// 0 long, 1 start, 2 short, 3 stop.
+    kind: u64 = 0,
+    mixed: bool = false,
+    choices: [u64; 3] = [0; 3],
+    window_gain: [u64; 3] = [0; 3],
+    /// The last band of the first region, and how many bands later the second one ends.
+    region0: u64 = 0,
+    region1: u64 = 0,
+    preflag: bool = false,
+    /// 2 or 4 quarters of a factor of two for each step of a scalefactor.
+    step: u64 = 2,
+    quads: u64 = 0,
+}
+
+pub struct Side {
+    /// Bytes the sound data start before this frame.
+    back: u64,
+    /// One bit for each of four groups of bands: the second granule takes the scalefactors of the first.
+    shared: [u64; 2],
+    /// Granule * 2 + channel.
+    parts: [Part; 4],
+}
+
+/// Reads bits from the highest on.
+@derive(Copy)
+struct Taker { at: u64 }
+
+@inline(always)
+@overflow(wrap)
+priv fn take(d: [u8], mut t: Taker, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let w = std.bytes.load_u64_be(d, t.at >> 3) << (t.at & 7)
+    t.at += n
+    w >> (64 - n)
+}
+
+/// Reads the side information at the start of `d`, which goes on for at least 8 bytes behind it. Nothing for impossible values.
+pub fn read_side(h: Head, d: [u8]) -> Option<Side> {
+    let s = Side { back: 0, shared: [0; 2], parts: [Part {}; 4] }
+    let t = Taker { at: 0 }
+    let one = h.is_one()
+    let alone = h.channels == 1
+    s.back = take(d, mut t, if one { 9 } else { 8 })
+    // Private bits.
+    t.at += if one { if alone { 5 } else { 3 } } else { if alone { 1 } else { 2 } }
+    if one { for ch in 0..h.channels { s.shared[ch] = take(d, mut t, 4) } }
+    for g in 0..h.granules() {
+        for ch in 0..h.channels {
+            let p = Part {}
+            p.bits = take(d, mut t, 12)
+            p.pairs = take(d, mut t, 9) * 2
+            p.gain = take(d, mut t, 8)
+            p.compress = take(d, mut t, if one { 4 } else { 9 })
+            if take(d, mut t, 1) == 1 {
+                p.kind = take(d, mut t, 2)
+                p.mixed = take(d, mut t, 1) == 1
+                p.choices[0] = take(d, mut t, 5)
+                p.choices[1] = take(d, mut t, 5)
+                for w in 0..3u64 { p.window_gain[w] = take(d, mut t, 3) }
+                if p.kind == 0 { return .None }
+                p.region0 = if p.kind == 2 && !p.mixed { 8 } else { 7 }
+                p.region1 = 36
+            } else {
+                for r in 0..3u64 { p.choices[r] = take(d, mut t, 5) }
+                p.region0 = take(d, mut t, 4)
+                p.region1 = take(d, mut t, 3)
+            }
+            if one { p.preflag = take(d, mut t, 1) == 1 }
+            p.step = 2 + 2 * take(d, mut t, 1)
+            p.quads = take(d, mut t, 1)
+            if p.pairs > 576 { return .None }
+            s.parts[g * 2 + ch] = p
+        }
+    }
+    .Some(s)
+}
+
+/// 0 for long blocks, 1 for short ones, 2 for mixed ones.
+pub fn Part.shape(p: Part) -> u64 { if p.kind != 2 { 0 } else if p.mixed { 2 } else { 1 } }
+
+/// The bands of a granule in the order in which their lines are coded. In short blocks every band comes three times, once
+/// for each window. `stops` is the line behind each band, `window` is 0 to 2 for short bands and 3 for long ones. The first
+/// `long` bands are long ones.
+pub struct Bands { count: u64, stops: [u64; 40], window: [u64; 40], long: u64 }
+
+pub fn bands(row: u64, shape: u64) -> Bands {
+    let b = Bands { count: 0, stops: [576; 40], window: [3; 40], long: 0 }
+    b.long = if shape == 0 { 22 } else if shape == 1 { 0 } else if row < 3 { 8 } else { 6 }
+    for i in 0..b.long { b.stops[i] = LONG_BANDS[row * 23 + i + 1] }
+    b.count = b.long
+    if shape != 0 {
+        let first: u64 = if shape == 1 { 0 } else { 3 }
+        let at: u64 = if shape == 1 { 0 } else { b.stops[b.long - 1] }
+        for i in first..13 {
+            for w in 0..3u64 {
+                at += SHORT_BANDS[row * 14 + i + 1] - SHORT_BANDS[row * 14 + i]
+                b.stops[b.count] = at
+                b.window[b.count] = w
+                b.count += 1
+            }
+        }
+    }
+    b
+}
+
+/// Bits of a scalefactor in MPEG-1 in the lower bands, then those in the upper ones.
+const LENGTHS: [u8; 32] = [0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3]
+/// Added to the scalefactors when `preflag` is set.
+const LIFT: [u64; 22] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0]
+/// The four groups of scalefactors in MPEG-2, for the six ways of coding them and for long, short and mixed blocks.
+const GROUPS: [u64; 72] = [
+    6, 5, 5, 5, 9, 9, 9, 9, 6, 9, 9, 9,
+    6, 5, 7, 3, 9, 9, 12, 6, 6, 9, 12, 6,
+    11, 10, 0, 0, 18, 18, 0, 0, 15, 18, 0, 0,
+    7, 7, 7, 0, 12, 12, 12, 0, 6, 15, 12, 0,
+    6, 6, 6, 3, 12, 9, 9, 6, 6, 12, 9, 6,
+    8, 8, 5, 0, 15, 12, 9, 0, 6, 18, 9, 0,
+]
+
+/// Scalefactors in the order of `Bands`. For intensity stereo they are positions, and `none` is the value that stands for
+/// "this band is coded as usual".
+pub struct Factors { v: [u64; 40], none: [u64; 40], lift: bool }
+
+pub fn Factors.new() -> Factors { Factors { v: [0; 40], none: [7; 40], lift: false } }
+
+/// Reads the scalefactors at bit `at`; returns the place behind them. For the second granule of MPEG-1 `f` holds those of
+/// the first.
+pub fn read_factors(h: Head, p: Part, second: bool, shared: u64, right: bool, d: [u8], at: u64, mut f: Factors) -> u64 {
+    let t = Taker { at }
+    let shape = p.shape()
+    if h.is_one() {
+        let low = LENGTHS[p.compress].to_u64()
+        let high = LENGTHS[p.compress + 16].to_u64()
+        f.lift = p.preflag
+        let n: u64 = if shape == 0 { 21 } else if shape == 1 { 36 } else { 35 }
+        // The bands from here on use the second length.
+        let turn: u64 = if shape == 0 { 11 } else { n - 18 }
+        for i in 0..n {
+            if shape == 0 && second {
+                let group: u64 = if i < 6 { 0 } else if i < 11 { 1 } else if i < 16 { 2 } else { 3 }
+                if (shared >> (3 - group) & 1) == 1 { continue }
+            }
+            f.v[i] = take(d, mut t, if i < turn { low } else { high })
+        }
+        for i in n..40 { f.v[i] = 0 }
+        return t.at
+    }
+    let c = p.compress
+    let way: u64 = 0
+    let len: [u64; 4] = [0; 4]
+    f.lift = false
+    if right && h.intensity {
+        c = c >> 1
+        if c < 180 {
+            way = 3
+            len = [c / 36, c % 36 / 6, c % 6, 0]
+        } else if c < 244 {
+            way = 4
+            len = [(c - 180) >> 4, (c - 180) >> 2 & 3, (c - 180) & 3, 0]
+        } else {
+            way = 5
+            len = [(c - 244) / 3, (c - 244) % 3, 0, 0]
+        }
+    } else if c < 400 {
+        len = [(c >> 4) / 5, (c >> 4) % 5, c >> 2 & 3, c & 3]
+    } else if c < 500 {
+        way = 1
+        len = [((c - 400) >> 2) / 5, ((c - 400) >> 2) % 5, (c - 400) & 3, 0]
+    } else {
+        way = 2
+        len = [(c - 500) / 3, (c - 500) % 3, 0, 0]
+        f.lift = true
+    }
+    let i: u64 = 0
+    for g in 0..4u64 {
+        for _ in 0..GROUPS[way * 12 + shape * 4 + g] {
+            f.v[i] = take(d, mut t, len[g])
+            f.none[i] = if len[g] == 0 { 255 } else { (1 << len[g]) - 1 }
+            i += 1
+        }
+    }
+    for k in i..40 {
+        f.v[k] = 0
+        f.none[k] = 255
+    }
+    t.at
+}
+
+/// `gains[q + 512]` is 2 to the power of q / 4. Below -240 dB it is 0, so that nothing ever works with the very smallest
+/// numbers, which are slow.
+pub fn make_gains() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..1024u64 { out.push(if i < 512 - 160 { 0.0 } else { std.f64.exp2((i.to_f64() - 512.0) / 4.0).to_f32() }) }
+    out
+}
+
+/// The factor of every band. `less` is subtracted from the exponent, in quarters.
+pub fn band_gains(gains: [f32], p: Part, b: Bands, f: Factors, less: u64, mut out: [f32; 40]) {
+    // At least 512 - 212 - 56 - 4 * 34.
+    let base: u64 = 512 + p.gain - 210 - less
+    for i in 0..b.count {
+        let v = f.v[i]
+        if i < b.long && f.lift { v += LIFT[i] }
+        let q = base - p.step * v
+        if b.window[i] < 3 { q -= 8 * p.window_gain[b.window[i]] }
+        out[i] = gains[q]
+    }
+}

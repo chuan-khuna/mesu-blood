@@ -1,7 +1,7 @@
 /// Opens the window, and joins it to the run and to the tasks that may wait.
 ///
 /// The window's thread owns the state. It sends work to tasks and never waits for them: one for the runs of each tool, one
-/// that asks Windows and the disk, and two that make small pictures.
+/// that asks YouTube about a link, one that asks Windows and the disk, and two that make small pictures.
 namespace mesu
 
 /// What performs a run. A test may put a scripted run in its place.
@@ -48,14 +48,19 @@ pub layer LikesEngine.Real: LikesEngine needs { tls.Tls, std.sys.Fs, std.sys.Clo
     }
 }
 
-/// What saves a video. A test may put a scripted run in its place.
+/// What finds and saves a video. A test may put a scripted run in its place.
 pub service VideoEngine {
+    /// Like `mesu.hirudin.look`.
+    fn look(link: mesu.hirudin.Link, client: mesu.hirudin.Client, stop: std.sync.Channel<()>) -> mesu.hirudin.Looked
     /// Like `mesu.hirudin.run`.
     fn run(job: mesu.hirudin.Job, stop: std.sync.Channel<()>, events: std.sync.Channel<mesu.hirudin.Event>)
 }
 
 /// The YouTube tool's own way to the network, through Windows.
-pub layer VideoEngine.Real: VideoEngine needs { mesu.hirudin.WinHttp, std.sys.Fs, std.sys.Clock } {
+pub layer VideoEngine.Real: VideoEngine needs { mesu.hirudin.WinHttp, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fn look(link: mesu.hirudin.Link, client: mesu.hirudin.Client, stop: std.sync.Channel<()>) -> mesu.hirudin.Looked {
+        provide { mesu.hirudin.WindowsWeb } { mesu.hirudin.look(link, client, stop) }
+    }
     fn run(job: mesu.hirudin.Job, stop: std.sync.Channel<()>, events: std.sync.Channel<mesu.hirudin.Event>) {
         provide { mesu.hirudin.WindowsWeb } { mesu.hirudin.run(job, stop, events) }
     }
@@ -109,6 +114,8 @@ pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |
     let video_jobs = std.sync.Channel.new<mesu.hirudin.Job>(0)
     let video_stop = std.sync.Channel.new<()>(0)
     let video_events = std.sync.Channel.new<mesu.hirudin.Event>(EVENT_ROOM)
+    let looks = std.sync.Channel.new<Ask>(0)
+    let look_stop = std.sync.Channel.new<()>(0)
     let chores = std.sync.Channel.new<Ask>(0)
     let pictures = std.sync.Channel.new<Ask>(0)
     let notes = std.sync.Channel.new<Note>(0)
@@ -117,14 +124,18 @@ pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |
         let scraper = fork { run_page_jobs(page_jobs, halt, page_events) }
         let liker = fork { run_likes_jobs(likes_jobs, likes_commands, likes_events, notes) }
         let saver = fork { run_video_jobs(video_jobs, video_stop, video_events) }
+        let finder = fork { look_at_videos(looks, look_stop, notes) }
         let helper = fork { do_chores(chores, notes, settings_path) }
         let painter_1 = fork { make_pictures(pictures, notes) }
         let painter_2 = fork { make_pictures(pictures, notes) }
-        drive(mut r, State.new(downloads_beside(program), pages_beside(program), likes_beside(program), videos_beside(program)), jobs, commands, events, page_jobs, halt, page_events, likes_jobs, likes_commands, likes_events, video_jobs, video_stop, video_events, chores, pictures, notes, more_input)
+        drive(mut r, State.new(downloads_beside(program), pages_beside(program), likes_beside(program), videos_beside(program)), jobs, commands, events, page_jobs, halt, page_events, likes_jobs, likes_commands, likes_events, video_jobs, video_stop, video_events, looks, chores, pictures, notes, more_input)
         // A run may still wait for a retry, or for room for its last messages.
         let _ = commands.send(.Stop)
         let _ = likes_commands.send(.Stop)
         let _ = video_stop.send(())
+        // Nobody reads the answers any more. The stop is for the look that goes on.
+        let _ = looks.drain(mut [])
+        let _ = look_stop.send(())
         std.sync.Channel.close(likes_commands)
         std.sync.Channel.close(likes_jobs)
         std.sync.Channel.close(commands)
@@ -132,6 +143,7 @@ pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |
         std.sync.Channel.close(halt)
         std.sync.Channel.close(page_jobs)
         std.sync.Channel.close(video_jobs)
+        std.sync.Channel.close(looks)
         std.sync.Channel.close(chores)
         std.sync.Channel.close(pictures)
         loop { let _ = events.recv() catch { std.sync.ChannelClosed {} => break } }
@@ -142,6 +154,7 @@ pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |
         std.tasks.Task.join_ok(move scraper)
         std.tasks.Task.join_ok(move liker)
         std.tasks.Task.join_ok(move saver)
+        std.tasks.Task.join_ok(move finder)
         std.tasks.Task.join_ok(move helper)
         std.tasks.Task.join_ok(move painter_1)
         std.tasks.Task.join_ok(move painter_2)
@@ -158,6 +171,8 @@ pub fn serve(mut r: ui.app.Runner<ui.app.Main, Msg>, program: str, more_input: |
     std.sync.Channel.release(move video_jobs)
     std.sync.Channel.release(move video_stop)
     std.sync.Channel.release(move video_events)
+    std.sync.Channel.release(move looks)
+    std.sync.Channel.release(move look_stop)
     std.sync.Channel.release(move chores)
     std.sync.Channel.release(move pictures)
     std.sync.Channel.release(move notes)
@@ -179,6 +194,7 @@ priv fn drive(
     video_jobs: std.sync.Channel<mesu.hirudin.Job>,
     video_stop: std.sync.Channel<()>,
     video_events: std.sync.Channel<mesu.hirudin.Event>,
+    looks: std.sync.Channel<Ask>,
     chores: std.sync.Channel<Ask>,
     pictures: std.sync.Channel<Ask>,
     notes: std.sync.Channel<Note>,
@@ -273,6 +289,7 @@ priv fn drive(
                 .Copy { text } => { let _ = ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), text) }
                 .Paste => { if ui.engine.host_clipboard_read(r.window_handle(ui.app.MAIN)) is .Some(text) { tell(mut r, mut s, .Pasted(text)) } }
                 .Release { image } => { let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(image) } }
+                .LookAtVideo { .. } => { if looks.send(ask.clone()).is_ok() { open_asks += 1 } }
                 .LoadThumb { .. } => { if pictures.send(ask.clone()).is_ok() { open_asks += 1 } }
                 _ => { if chores.send(ask.clone()).is_ok() { open_asks += 1 } }
             }
@@ -368,6 +385,14 @@ priv fn run_video_jobs(jobs: std.sync.Channel<mesu.hirudin.Job>, stop: std.sync.
     loop {
         let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
         VideoEngine.run(job, stop, events)
+    }
+}
+
+/// Asks YouTube about one link after the other.
+priv fn look_at_videos(looks: std.sync.Channel<Ask>, stop: std.sync.Channel<()>, notes: std.sync.Channel<Note>) needs { VideoEngine } {
+    loop {
+        let ask = looks.recv() catch { std.sync.ChannelClosed {} => break }
+        if ask is .LookAtVideo { link, client } { let _ = notes.send(.Say { msg: .Videos(.Looked { link: link.clone(), looked: VideoEngine.look(link, client, stop) }) }) }
     }
 }
 
