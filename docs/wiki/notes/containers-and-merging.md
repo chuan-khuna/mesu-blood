@@ -20,7 +20,8 @@ two of them:
 3. Sort all pairs by their start (`tfdt` divided by the scale of the track), and number them again in `mfhd`.
 4. Leave out `sidx`. Copy everything else as it is.
 
-A Python script did this on 2027-01-01 in about 50 lines. ffmpeg decoded the result without an error, and both streams had the
+A Python script did this on 2027-01-01 in about 50 lines, and then
+[Blood in about 150](../raw/blood-youtube-trials-2027-01-01.md), in 12 ms for 42 MB. ffmpeg decoded the result without an error, and both streams had the
 same checksums as before. The script and its limits are in [the probes](../raw/media-downloader-probes-2027-01-01.md).
 Positions in the file must be relative to the `moof`. The script stops if they are not.
 

@@ -3,8 +3,10 @@
 Can cobalt or yt-dlp be written again in Blood, with a window? This note answers that and sums up the others.
 
 **cobalt: yes.** It is 21 sites and one clear path from link to file. It fits Mesu as a fourth tool. Only MP3, GIF
-and other new codecs stay out of reach without ffmpeg. **All of yt-dlp: no.** Its core would fit, but it has 2,040 extractors, and hundreds of commits a
-year keep them alive. Blood is not the obstacle there. The sites are.
+and other new codecs stay out of reach without ffmpeg. **yt-dlp: its core yes, its sites one by one.**
+On 2027-01-01 the person said that the goal is a rewrite of yt-dlp in Blood, not a window around it. The core can be written. Its 2,040
+extractors are too many to take over at once, and hundreds of commits a year keep them alive. Blood is not the obstacle there. The
+sites are. [Hirudin](hirudin.md) says in which order.
 
 ## What decides it
 
@@ -12,18 +14,18 @@ year keep them alive. Blood is not the obstacle there. The sites are.
 | --- | --- | --- |
 | Load pages, APIs and files | has it | `http`, and the download code of `src/x/` |
 | Queue, pause, stop, window | has it | the pattern of [the other tools](architecture.md) |
-| Sites with only TLS 1.2 (Streamable) | not in `http` | `tls12` in `vendor/` |
+| Sites that refuse Blood's TLS (YouTube) or have only TLS 1.2 (Streamable) | not in `http` | [WinHTTP of Windows](hirudin.md), tried from Blood |
 | One finished file | has it | enough for 13 of cobalt's 21 sites |
-| [Join video and sound](containers-and-merging.md) | nothing | write it: a test script did it in about 50 lines |
+| [Join video and sound](containers-and-merging.md) | nothing | write it: about 150 lines of Blood did it |
 | [HLS and DASH](fragment-downloads.md) | nothing | write the parsers; AES-CBC from Windows |
-| [YouTube](youtube.md) | no JavaScript | a client that needs none. It worked on 2027-01-01 |
-| MP3, GIF, other codecs | nothing | keep the original sound (m4a, opus), or use ffmpeg |
+| [YouTube](youtube.md) | no JavaScript yet | a client that needs none. It worked from Blood on 2027-01-01 |
+| MP3, GIF, other codecs | nothing | keep the original sound (m4a, opus) |
 | [Look like a browser](browser-impersonation.md) | no | leave such sites out |
 | [Logins](browser-cookies.md) | has SQLite, AES-GCM | public content first, a cookie file later |
 
 ## Shape
 
-An engine package, for example `src/media/`, that knows nothing of the window, as `src/x/` does:
+An engine package that knows nothing of the window, as `src/x/` does. [Hirudin](hirudin.md) is the design in detail.
 
 1. [Link](link-matching.md): any form of a link becomes one site and one id.
 2. [Extractor](extractor-contract.md): a site and an id become a description with formats. It [finds the data](page-data.md).
@@ -35,27 +37,19 @@ An engine package, for example `src/media/`, that knows nothing of the window, a
 
 Steps 1 and 3 are pure functions. Steps 2, 4 and 5 can be tested against a simulated site.
 
-## Order
+The order of the work is in [Hirudin](hirudin.md#order).
 
-Each step gives something that works:
+## Decisions
 
-1. Links, queue, and one site with finished files, for example clips of Twitch. Then more of these 13 sites are cheap.
-2. Joining, and with it YouTube through the client `visionos`. It needs no fragments.
-3. Reddit, whose video and sound are separate files too.
-4. HLS, with Bluesky.
-5. More sites, one file each. X already has [its engine](x-likes.md). Streamable also needs TLS 1.2.
-
-## Open decisions
-
-- **May the app start other programs?** An optional `ffmpeg.exe` would give MP3 and every container. An optional
-  `yt-dlp.exe` would open every other site. For [Firecrawl](firecrawl.md) the person wanted no other program.
-- **Should YouTube be in it?** No other site needs so many repairs in yt-dlp: 77 of 291 commits for extractors in 2026. Its terms
+- **No other programs.** This follows from the goal of a rewrite. So there is no MP3 and no GIF for now.
+- **YouTube is in it**, as the person wants it [to work reliably](youtube-reliability.md). No other site needs so many repairs in yt-dlp: 77 of 291 commits for extractors in 2026. Its terms
   of service also do not allow downloads in general.
-- **Who repairs it?** Each site can change on any day. Only sites that the person really uses are worth it.
+- **Who repairs it?** Each site can change on any day. yt-dlp's repairs are public domain: after each of its releases, look at the
+  changes in the extractors that Hirudin has, and port them.
 
 ## What was not checked
 
-No Blood code was written or compiled for this. Blood's own TLS was tried only with the image servers of some of
-these sites. The test of YouTube was one video
-on one day. Sources: [cobalt](../raw/cobalt-source-2027-01-01.md), [yt-dlp](../raw/yt-dlp-source-2027-01-01.md),
+A [spike in Blood](../raw/blood-spike-2027-01-01.md) went from a link to the first bytes for a clip of Twitch.
+[Trials](../raw/blood-youtube-trials-2027-01-01.md) loaded and joined one whole video of YouTube and opened 12. All of this was on one
+day from one address. Other sites, the queue and the window were not tried. The joined file was played only by ffmpeg. Sources: [cobalt](../raw/cobalt-source-2027-01-01.md), [yt-dlp](../raw/yt-dlp-source-2027-01-01.md),
 [probes](../raw/media-downloader-probes-2027-01-01.md), [Blood](../raw/blood-capabilities-2027-01-01.md).

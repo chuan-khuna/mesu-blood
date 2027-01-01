@@ -8,7 +8,8 @@
 
 ## Media downloaders
 
-- [A media downloader in Blood](media-downloader-in-blood.md) - the answer: cobalt yes, all of yt-dlp no; what is missing in Blood, the shape, the order, and the open decisions
+- [A media downloader in Blood](media-downloader-in-blood.md) - the answer: the core of yt-dlp yes, its sites one by one; what is missing in Blood, the shape, and the open decisions
+- [Hirudin](hirudin.md) - the proposed package `mesu.hirudin`: its name, files, types, the way to the network through Windows, and the order
 - [cobalt](cobalt.md) - summary: one input, 21 sites, separate steps, and which half a desktop program does not need
 - [yt-dlp](yt-dlp.md) - summary: a strict contract, 2,040 extractors, and what their upkeep costs
 - [Link matching](link-matching.md) - any form of a link becomes one site and one id
@@ -21,7 +22,8 @@
 - [Fragment downloads](fragment-downloads.md) - HLS and DASH, keys, order, missing pieces
 - [Link expiry](link-expiry.md) - keep the request and not the address; renew after a 403
 - [YouTube](youtube.md) - clients, challenges, tokens, and the way without JavaScript that worked on 2027-01-01
-- [Browser impersonation](browser-impersonation.md) - TLS fingerprints, which Blood cannot copy, and which hosts need TLS 1.2
+- [Reliable YouTube](youtube-reliability.md) - the rules for each download, limited visitor ids, clients as data, a JavaScript interpreter as the second way, and early warning
+- [Browser impersonation](browser-impersonation.md) - TLS fingerprints, why YouTube refuses Blood's TLS, and the TLS of Windows as the way around
 - [Browser cookies](browser-cookies.md) - logins through a cookie file or the browser's own store
 - [Download queue](download-queue.md) - the window: one input, states, steps, progress, another try
 - [File names](file-names.md) - full-width twins, length, and names that come from strangers
