@@ -1,0 +1,27 @@
+# The window of a downloader
+
+Ideas from [cobalt](cobalt.md), whose page has one input and little else.
+
+- **One input.** Paste a link and it starts. In Mesu, several lines at once come for free, because the box of the image tool
+  takes them.
+- **Three choices stay visible**: video, only sound, video without sound. The rest is in the settings and has good defaults.
+- **The state is shown where the person looks**: the input itself says checking, found or error.
+
+An item in the queue has exactly one state, and each holds only what it needs:
+
+| State | Holds |
+| --- | --- |
+| waiting | the request |
+| running | the steps, and the progress of each |
+| done | the file, its size, "show in folder" |
+| failed | the reason, and whether another try can help |
+
+- **An item is a small pipeline**: load video, load sound, join. Steps without a dependency run together. cobalt works on one item
+  at a time, which keeps the order clear and the site calm.
+- **Progress is the mean of the steps**, with a small bar for each. Without a known size, show the bytes and no percentage.
+- **Try again keeps the place and the id**, and [asks the site again](link-expiry.md).
+- **Clean up** parts after success. After a failure keep them if they can [go on](resumable-downloads.md).
+- **A post with many files** opens a dialog with previews. All is the default.
+
+In Mesu: commands on one channel, events on another, as for [the other tools](architecture.md). `app/gallery.blood` already shows
+arriving, saved and failed files. A tool is one line in `TOOLS` and one drawing.
